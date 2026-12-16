@@ -1,0 +1,424 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/GBerghoff/es9s/internal/redact"
+	"github.com/GBerghoff/es9s/internal/render"
+)
+
+func (m Model) renderHeader() string {
+	w := max(20, m.width)
+	st := m.styles
+	s := redact.SanitizeTerminal
+
+	cluster := "connecting..."
+	flavorVer := ""
+	status := "unknown"
+	nodesStr := "Nodes: -"
+	shardsStr := "Shards: -"
+	heapStr := "Heap: -"
+	diskStr := "Disk: -"
+
+	if m.info != nil {
+		cluster = s(m.info.ClusterName)
+		if cluster == "" {
+			cluster = s(m.info.Name)
+		}
+		flavorVer = fmt.Sprintf("%s %s", s(string(m.info.Flavor)), s(m.info.Version))
+	}
+	if m.health != nil {
+		if m.health.ClusterName != "" {
+			cluster = s(m.health.ClusterName)
+		}
+		status = m.health.Status
+		nodesStr = fmt.Sprintf("Nodes: %d (%dd)", m.health.NumberOfNodes, m.health.NumberOfDataNodes)
+		shardsStr = fmt.Sprintf("Shards: %d (%du)", m.health.ActiveShards, m.health.UnassignedShards)
+	}
+	if m.doctorRep != nil {
+		heapStr = fmt.Sprintf("Heap: %.0f%%", m.doctorRep.Summary.MaxHeapPercent)
+		diskStr = fmt.Sprintf("Disk: %.1f%%", m.doctorRep.Summary.MaxDiskUsedPercent)
+	}
+
+	modeBadge := st.BadgeRO.Render("[RO]")
+	if !m.readOnly {
+		modeBadge = st.BadgeRW.Render("[RW]")
+	}
+
+	topLine := fmt.Sprintf("%s  %s (%s)  %s  %s  %s  %s  %s  %s",
+		st.Title.Render("es9s"),
+		cluster,
+		flavorVer,
+		modeBadge,
+		st.HealthBadge(status),
+		nodesStr,
+		shardsStr,
+		heapStr,
+		diskStr,
+	)
+
+	// Tab strip.
+	tabs := make([]string, 0, 6)
+	views := []ViewID{ViewDoctor, ViewIndices, ViewShards, ViewNodes, ViewTasks, ViewQuery}
+	for i, v := range views {
+		label := fmt.Sprintf("[%d] %s", i+1, v.String())
+		if v == m.activeView {
+			tabs = append(tabs, st.TabActive.Render(label))
+		} else {
+			tabs = append(tabs, st.TabInactive.Render(label))
+		}
+	}
+
+	tabLine := strings.Join(tabs, " ")
+	if f := m.currentFilter(); f != "" {
+		tabLine += "  " + st.Warn.Render("filter="+s(f))
+	}
+	if m.activeView == ViewShards && m.unassignedOnly {
+		tabLine += "  " + st.Warn.Render("[unassigned-only]")
+	}
+	if m.activeView == ViewIndices && m.showSystem {
+		tabLine += "  " + st.Accent.Render("[+system]")
+	}
+
+	divider := st.Divider.Render(strings.Repeat("-", max(0, w)))
+	return topLine + "\n" + tabLine + "\n" + divider
+}
+
+func (m Model) renderFooter() string {
+	st := m.styles
+	s := redact.SanitizeTerminal
+
+	switch m.overlay {
+	case OverlayCommand:
+		return st.Accent.Render(":" + m.commandInput + "_") + "   " + st.Dim.Render("(Enter run | Esc cancel)")
+	case OverlayFilter:
+		return st.Accent.Render("/" + m.filterInput + "_") + "   " + st.Dim.Render("(live filter | Enter keep | Esc clear)")
+	case OverlayDetail:
+		return st.Dim.Render("[j/k/PgUp/PgDn] scroll  [g/G] top/bottom  [Esc/q] close")
+	case OverlayHelp:
+		return st.Dim.Render("[Esc/?/q] close help")
+	case OverlayConfirmWrite:
+		return st.Warn.Render("[y] confirm write  [n/Esc] cancel")
+	}
+
+	if m.errMsg != "" {
+		return st.Fail.Render("Error: " + render.Truncate(s(m.errMsg), max(10, m.width-8)))
+	}
+
+	hints := m.viewHints()
+	if m.statusMsg != "" {
+		return st.Pass.Render(s(m.statusMsg)) + "  " + st.Dim.Render(hints)
+	}
+	return st.Dim.Render(hints)
+}
+
+func (m Model) viewHints() string {
+	switch m.activeView {
+	case ViewDoctor:
+		return "[1-6] views  [:] cmd  [r] refresh  [?] help  [q] quit"
+	case ViewIndices:
+		return "[Enter/d] docs  [m] mappings  [s] settings  [h] shards  [.] system  [/] filter  [o/O] sort"
+	case ViewShards:
+		return "[Enter/e] explain  [u] unassigned-only  [/] filter  [o/O] sort  [?] help"
+	case ViewNodes, ViewTasks:
+		return "[/] filter  [o/O] sort  [r] refresh  [:] cmd  [?] help"
+	case ViewQuery:
+		if m.queryEditing {
+			return "[EDITING] [Tab] next field  [Ctrl+R] execute  [Esc] finish editing"
+		}
+		return "[i] edit  [m] toggle Search/REST  [Ctrl+R] run  [j/k] scroll response  [?] help"
+	default:
+		return "[1-6] views  [:] cmd  [/] filter  [?] help  [q] quit"
+	}
+}
+
+func (m Model) renderBody(bodyHeight int) string {
+	switch m.overlay {
+	case OverlayHelp:
+		return m.renderHelpOverlay(bodyHeight)
+	case OverlayDetail:
+		return m.renderDetailOverlay(bodyHeight)
+	case OverlayConfirmWrite:
+		return m.renderConfirmOverlay(bodyHeight)
+	}
+
+	switch m.activeView {
+	case ViewDoctor:
+		return m.renderDoctorView(bodyHeight)
+	case ViewIndices:
+		rows := m.filteredIndices()
+		cols := []Column{
+			{Title: "HEALTH", MinWidth: 7, Weight: 0},
+			{Title: "STATUS", MinWidth: 6, Weight: 0},
+			{Title: "INDEX", MinWidth: 16, Weight: 4},
+			{Title: "PRI", MinWidth: 4, Weight: 0, RightAlign: true},
+			{Title: "REP", MinWidth: 4, Weight: 0, RightAlign: true},
+			{Title: "DOCS", MinWidth: 9, Weight: 1, RightAlign: true},
+			{Title: "SIZE", MinWidth: 9, Weight: 1, RightAlign: true},
+		}
+		tableRows := make([][]string, 0, len(rows))
+		for _, idx := range rows {
+			tableRows = append(tableRows, []string{
+				idx.Health,
+				idx.Status,
+				redact.SanitizeTerminal(idx.Index),
+				fmt.Sprintf("%d", idx.Primary),
+				fmt.Sprintf("%d", idx.Replica),
+				fmt.Sprintf("%d", idx.DocsCount),
+				render.FormatBytes(idx.StoreBytes),
+			})
+		}
+		return renderTable(cols, tableRows, m.tableStates[ViewIndices], m.width, bodyHeight, m.styles)
+
+	case ViewShards:
+		rows := m.filteredShards()
+		cols := []Column{
+			{Title: "INDEX", MinWidth: 16, Weight: 3},
+			{Title: "SHARD", MinWidth: 5, Weight: 0, RightAlign: true},
+			{Title: "P/R", MinWidth: 3, Weight: 0},
+			{Title: "STATE", MinWidth: 12, Weight: 1},
+			{Title: "DOCS", MinWidth: 8, Weight: 1, RightAlign: true},
+			{Title: "SIZE", MinWidth: 9, Weight: 1, RightAlign: true},
+			{Title: "NODE", MinWidth: 12, Weight: 2},
+			{Title: "REASON", MinWidth: 14, Weight: 2},
+		}
+		tableRows := make([][]string, 0, len(rows))
+		for _, sh := range rows {
+			tableRows = append(tableRows, []string{
+				redact.SanitizeTerminal(sh.Index),
+				fmt.Sprintf("%d", sh.Shard),
+				sh.PriRep,
+				sh.State,
+				fmt.Sprintf("%d", sh.Docs),
+				render.FormatBytes(sh.StoreBytes),
+				redact.SanitizeTerminal(sh.Node),
+				redact.SanitizeTerminal(sh.UnassignedReason),
+			})
+		}
+		return renderTable(cols, tableRows, m.tableStates[ViewShards], m.width, bodyHeight, m.styles)
+
+	case ViewNodes:
+		rows := m.filteredNodes()
+		cols := []Column{
+			{Title: "NODE", MinWidth: 14, Weight: 3},
+			{Title: "IP", MinWidth: 12, Weight: 2},
+			{Title: "ROLES", MinWidth: 8, Weight: 1},
+			{Title: "M", MinWidth: 2, Weight: 0},
+			{Title: "CPU%", MinWidth: 5, Weight: 0, RightAlign: true},
+			{Title: "LOAD", MinWidth: 5, Weight: 0, RightAlign: true},
+			{Title: "HEAP%", MinWidth: 6, Weight: 0, RightAlign: true},
+			{Title: "RAM%", MinWidth: 5, Weight: 0, RightAlign: true},
+			{Title: "DISK%", MinWidth: 6, Weight: 0, RightAlign: true},
+			{Title: "SHARDS", MinWidth: 6, Weight: 0, RightAlign: true},
+		}
+		tableRows := make([][]string, 0, len(rows))
+		for _, n := range rows {
+			master := ""
+			if n.Master {
+				master = "*"
+			}
+			tableRows = append(tableRows, []string{
+				redact.SanitizeTerminal(n.Name),
+				redact.SanitizeTerminal(n.IP),
+				redact.SanitizeTerminal(n.Role),
+				master,
+				fmt.Sprintf("%.0f", n.CPUPercent),
+				fmt.Sprintf("%.2f", n.Load1m),
+				fmt.Sprintf("%.0f", n.HeapPercent),
+				fmt.Sprintf("%.0f", n.RAMPercent),
+				fmt.Sprintf("%.1f", n.DiskUsedPercent),
+				fmt.Sprintf("%d", n.ShardCount),
+			})
+		}
+		return renderTable(cols, tableRows, m.tableStates[ViewNodes], m.width, bodyHeight, m.styles)
+
+	case ViewTasks:
+		rows := m.filteredTasks()
+		cols := []Column{
+			{Title: "NODE", MinWidth: 12, Weight: 2},
+			{Title: "ACTION", MinWidth: 20, Weight: 3},
+			{Title: "TYPE", MinWidth: 10, Weight: 1},
+			{Title: "RUNNING", MinWidth: 9, Weight: 0, RightAlign: true},
+			{Title: "TASK_ID", MinWidth: 14, Weight: 2},
+			{Title: "DESCRIPTION", MinWidth: 16, Weight: 3},
+		}
+		tableRows := make([][]string, 0, len(rows))
+		for _, t := range rows {
+			tableRows = append(tableRows, []string{
+				redact.SanitizeTerminal(t.Node),
+				redact.SanitizeTerminal(t.Action),
+				redact.SanitizeTerminal(t.Type),
+				redact.SanitizeTerminal(t.RunningTime),
+				redact.SanitizeTerminal(t.TaskID),
+				redact.SanitizeTerminal(t.Description),
+			})
+		}
+		return renderTable(cols, tableRows, m.tableStates[ViewTasks], m.width, bodyHeight, m.styles)
+
+	case ViewQuery:
+		return m.renderQueryView(bodyHeight)
+	}
+	return ""
+}
+
+func (m Model) renderDoctorView(bodyHeight int) string {
+	if m.doctorRep == nil {
+		if m.loading {
+			return m.styles.Dim.Render("Fetching cluster diagnostics...")
+		}
+		return m.styles.Dim.Render("No diagnostics loaded yet. Press r to refresh.")
+	}
+
+	text := render.DoctorText(m.doctorRep, m.styles)
+	if f := strings.ToLower(strings.TrimSpace(m.currentFilter())); f != "" {
+		lines := strings.Split(text, "\n")
+		filtered := make([]string, 0, len(lines))
+		for _, line := range lines {
+			if strings.Contains(strings.ToLower(line), f) {
+				filtered = append(filtered, line)
+			}
+		}
+		text = strings.Join(filtered, "\n")
+	}
+
+	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+	return sliceScrollableLines(lines, m.doctorScroll, bodyHeight)
+}
+
+func (m Model) renderQueryView(bodyHeight int) string {
+	st := m.styles
+	var b strings.Builder
+
+	modeLabel := "Search (_search)"
+	if m.queryRestMode {
+		modeLabel = "REST Request"
+	}
+	fmt.Fprintf(&b, "%s %s\n", st.Section.Render("MODE:"), st.Accent.Render(modeLabel))
+
+	if !m.queryRestMode {
+		b.WriteString(m.renderInputLine(0, "Index:", m.queryIndex))
+		b.WriteString(m.renderInputLine(1, "Query:", m.queryInput))
+	} else {
+		b.WriteString(m.renderInputLine(0, "Method:", m.restMethod))
+		b.WriteString(m.renderInputLine(1, "Path:", m.restPath))
+		b.WriteString(m.renderInputLine(2, "Body:", m.restBody))
+	}
+
+	b.WriteString(st.Divider.Render(strings.Repeat("-", max(0, m.width))) + "\n")
+
+	usedLines := 4
+	if m.queryRestMode {
+		usedLines = 5
+	}
+	respHeight := max(1, bodyHeight-usedLines)
+	if len(m.queryOutput) == 0 {
+		b.WriteString(st.Dim.Render("Press [i] to edit fields and [Ctrl+R] (or Enter in single-line field) to run."))
+		return b.String()
+	}
+
+	b.WriteString(sliceScrollableLines(m.queryOutput, m.queryRespScroll, respHeight))
+	return b.String()
+}
+
+func (m Model) renderInputLine(fieldIdx int, label, val string) string {
+	st := m.styles
+	active := m.queryEditing && m.queryFocus == fieldIdx
+	cursor := ""
+	if active {
+		cursor = "_"
+	}
+	prefix := "  "
+	if active {
+		prefix = "> "
+	}
+	lbl := st.Key.Render(fmt.Sprintf("%-8s", label))
+	if active {
+		lbl = st.SelectedRow.Render(fmt.Sprintf("%-8s", label))
+	}
+	return fmt.Sprintf("%s%s %s%s\n", prefix, lbl, redact.SanitizeTerminal(val), cursor)
+}
+
+func (m Model) renderHelpOverlay(bodyHeight int) string {
+	st := m.styles
+	var b strings.Builder
+	b.WriteString(st.Title.Render("Keybindings") + "\n\n")
+	b.WriteString(st.Section.Render("GLOBAL") + "\n")
+	for _, r := range globalHelpRows {
+		fmt.Fprintf(&b, "  %-22s %s\n", st.Key.Render(r.Key), r.Desc)
+	}
+	b.WriteString("\n" + st.Section.Render("VIEWS") + "\n")
+	for _, r := range viewHelpRows {
+		fmt.Fprintf(&b, "  %-22s %s\n", st.Key.Render(r.Key), r.Desc)
+	}
+	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
+	return sliceScrollableLines(lines, 0, bodyHeight)
+}
+
+func (m Model) renderDetailOverlay(bodyHeight int) string {
+	st := m.styles
+	var b strings.Builder
+	b.WriteString(st.Title.Render(redact.SanitizeTerminal(m.detailTitle)) + "\n")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", max(0, m.width))) + "\n")
+	respHeight := max(1, bodyHeight-2)
+	b.WriteString(sliceScrollableLines(m.detailLines, m.detailScroll, respHeight))
+	return b.String()
+}
+
+func (m Model) renderConfirmOverlay(bodyHeight int) string {
+	st := m.styles
+	var b strings.Builder
+	b.WriteString(st.Warn.Render("Confirm Write Request") + "\n\n")
+	fmt.Fprintf(&b, "  Method: %s\n", redact.SanitizeTerminal(m.pendingMethod))
+	fmt.Fprintf(&b, "  Path:   %s\n", redact.SanitizeTerminal(m.pendingPath))
+	if strings.TrimSpace(m.pendingBody) != "" {
+		fmt.Fprintf(&b, "  Body:   %s\n", render.Truncate(redact.SanitizeTerminal(m.pendingBody), max(20, m.width-14)))
+	}
+	b.WriteString("\nPress [y] to execute or [n]/[Esc] to cancel.\n")
+	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
+	return sliceScrollableLines(lines, 0, bodyHeight)
+}
+
+func sliceScrollableLines(lines []string, offset, height int) string {
+	if height <= 0 || len(lines) == 0 {
+		return ""
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(lines) {
+		offset = max(0, len(lines)-1)
+	}
+	end := min(len(lines), offset+height)
+	return strings.Join(lines[offset:end], "\n")
+}
+
+func severityRank(health string) int {
+	switch strings.ToLower(strings.TrimSpace(health)) {
+	case "red":
+		return 0
+	case "yellow":
+		return 1
+	case "green":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func matchesFilter(filter string, fields ...string) bool {
+	if filter == "" {
+		return true
+	}
+	needle := strings.ToLower(filter)
+	for _, f := range fields {
+		if strings.Contains(strings.ToLower(f), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemIndex(name string) bool {
+	return strings.HasPrefix(name, ".")
+}

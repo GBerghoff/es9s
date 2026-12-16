@@ -1,0 +1,205 @@
+package tui
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/config"
+	"github.com/GBerghoff/es9s/internal/ui"
+)
+
+func newTUIMockServer() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/":
+			_, _ = w.Write([]byte(`{"name":"es1","cluster_name":"tui-es","version":{"number":"8.17.0"}}`))
+		case r.Method == "GET" && r.URL.Path == "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"tui-es","status":"yellow","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":2,"active_shards":2,"unassigned_shards":1}`))
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/_cat/indices"):
+			_, _ = w.Write([]byte(`[
+				{"health":"yellow","status":"open","index":"app-logs","pri":"1","rep":"1","docs.count":"12","docs.deleted":"0","store.size":"4096"},
+				{"health":"green","status":"open","index":".kibana","pri":"1","rep":"0","docs.count":"5","docs.deleted":"0","store.size":"2048"}
+			]`))
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/_cat/shards"):
+			_, _ = w.Write([]byte(`[
+				{"index":"app-logs","shard":"0","prirep":"p","state":"STARTED","docs":"12","store":"4096","node":"es1","unassigned.reason":null},
+				{"index":"app-logs","shard":"0","prirep":"r","state":"UNASSIGNED","docs":null,"store":null,"node":null,"unassigned.reason":"INDEX_CREATED"}
+			]`))
+		case r.Method == "GET" && r.URL.Path == "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"es1","ip":"127.0.0.1","node.role":"cdfhilmrstw","master":"*","cpu":"12","load_1m":"0.5","heap.percent":"50","ram.percent":"60","disk.used_percent":"35.0","disk.avail":"1000","disk.total":"2000"}]`))
+		case r.Method == "GET" && r.URL.Path == "/_cat/tasks":
+			_, _ = w.Write([]byte(`[{"action":"indices:data/read/search","task_id":"es1:1","type":"transport","running_time":"1.2s","node":"es1","description":"search"}]`))
+		case r.URL.Path == "/_cluster/allocation/explain":
+			_, _ = w.Write([]byte(`{
+				"index":"app-logs","shard":0,"primary":false,"current_state":"unassigned","can_allocate":"no",
+				"allocate_explanation":"cannot allocate",
+				"unassigned_info":{"reason":"INDEX_CREATED"},
+				"node_allocation_decisions":[{"node_name":"es1","node_decision":"no","deciders":[{"decider":"same_shard","decision":"NO","explanation":"already on node"}]}]
+			}`))
+		case r.URL.Path == "/app-logs/_mapping":
+			_, _ = w.Write([]byte(`{"app-logs":{"mappings":{"properties":{"status":{"type":"integer"}}}}}`))
+		case r.URL.Path == "/app-logs/_settings":
+			_, _ = w.Write([]byte(`{"app-logs":{"settings":{"index":{"number_of_replicas":"1"}}}}`))
+		case strings.HasSuffix(r.URL.Path, "/_search"):
+			_, _ = w.Write([]byte(`{"took":2,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"app-logs","_id":"doc1","_source":{"status":500}}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+func pressText(s string) []tea.KeyPressMsg {
+	msgs := make([]tea.KeyPressMsg, 0, len(s))
+	for _, r := range s {
+		msgs = append(msgs, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	return msgs
+}
+
+func runModelCmd(t *testing.T, m Model, cmd tea.Cmd) Model {
+	t.Helper()
+	if cmd == nil {
+		return m
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, sub := range batch {
+			if sub == nil {
+				continue
+			}
+			// Skip infinite tick timer calls in unit tests.
+			next, nextCmd := m.Update(sub())
+			m = next.(Model)
+			_ = nextCmd
+		}
+		return m
+	}
+	next, _ := m.Update(msg)
+	return next.(Model)
+}
+
+func TestTUIWorkflowAndNarrowResize(t *testing.T) {
+	srv := newTUIMockServer()
+	defer srv.Close()
+
+	c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewModel(c, ui.NewStyles(false))
+	m = runModelCmd(t, m, m.fetchClusterCmd())
+
+	viewStr := m.View().Content
+	if !strings.Contains(viewStr, "tui-es") || !strings.Contains(viewStr, "YELLOW") || !strings.Contains(viewStr, "SINGLE_NODE_REPLICA") {
+		t.Fatalf("unexpected initial Doctor view:\n%s", viewStr)
+	}
+	if !strings.Contains(viewStr, "[RO]") {
+		t.Fatalf("expected [RO] badge in header:\n%s", viewStr)
+	}
+
+	// Switch to Indices via ':' command palette.
+	var next tea.Model
+	var cmd tea.Cmd
+	next, _ = m.Update(tea.KeyPressMsg{Code: ':', Text: ":"})
+	m = next.(Model)
+	for _, kp := range pressText("indices") {
+		next, _ = m.Update(kp)
+		m = next.(Model)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.activeView != ViewIndices {
+		t.Fatalf("expected ViewIndices, got %v", m.activeView)
+	}
+	idxView := m.View().Content
+	if !strings.Contains(idxView, "app-logs") || strings.Contains(idxView, ".kibana") {
+		t.Fatalf("expected app-logs visible and .kibana hidden by default:\n%s", idxView)
+	}
+
+	// Toggle system indices with '.'.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '.', Text: "."})
+	m = next.(Model)
+	if !strings.Contains(m.View().Content, ".kibana") {
+		t.Fatalf("expected .kibana visible after '.' toggle")
+	}
+
+	// Live '/' filter to "app".
+	next, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m = next.(Model)
+	for _, kp := range pressText("app") {
+		next, _ = m.Update(kp)
+		m = next.(Model)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if strings.Contains(m.View().Content, ".kibana") || !strings.Contains(m.View().Content, "app-logs") {
+		t.Fatalf("expected live filter to keep only app-logs")
+	}
+
+	// Inspect mappings via 'm', then close overlay via Esc.
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	m = runModelCmd(t, next.(Model), cmd)
+	if m.overlay != OverlayDetail || !strings.Contains(m.View().Content, "status") {
+		t.Fatalf("expected mappings detail overlay, got overlay=%v view=%s", m.overlay, m.View().Content)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+
+	// Switch to Shards via '3' and run live explain via 'e'.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '3', Text: "3"})
+	m = next.(Model)
+	if m.activeView != ViewShards {
+		t.Fatalf("expected ViewShards, got %v", m.activeView)
+	}
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	m = runModelCmd(t, next.(Model), cmd)
+	if m.overlay != OverlayDetail || !strings.Contains(m.View().Content, "SINGLE_NODE_REPLICA") {
+		t.Fatalf("expected shard explain overlay, got:\n%s", m.View().Content)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+
+	// Help overlay toggle '?'.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
+	m = next.(Model)
+	if m.overlay != OverlayHelp || !strings.Contains(m.View().Content, "Keybindings") {
+		t.Fatalf("expected help overlay")
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+
+	// Switch to Query view via '6', execute Search, then test RO block on REST DELETE.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '6', Text: "6"})
+	m = next.(Model)
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+	m = runModelCmd(t, next.(Model), cmd)
+	if !strings.Contains(m.View().Content, "500") {
+		t.Fatalf("expected search hit 500 in Query view:\n%s", m.View().Content)
+	}
+
+	// Switch to REST mode and block DELETE in RO mode.
+	m.queryRestMode = true
+	m.restMethod = "DELETE"
+	m.restPath = "/app-logs"
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if cmd != nil {
+		m = runModelCmd(t, m, cmd)
+	}
+	if !strings.Contains(m.errMsg, "read-only mode blocked DELETE") {
+		t.Fatalf("expected read-only guard error, got errMsg=%q", m.errMsg)
+	}
+
+	// Narrow terminal resize must never panic.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 20, Height: 6})
+	m = next.(Model)
+	_ = m.View()
+}
