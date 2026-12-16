@@ -1,0 +1,247 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/GBerghoff/es9s/internal/exitcode"
+)
+
+type mockCLIServerOpts struct {
+	flavor     string
+	status     string
+	requireKey string
+}
+
+func newCLIMockServer(opts mockCLIServerOpts) *httptest.Server {
+	if opts.flavor == "" {
+		opts.flavor = "elasticsearch"
+	}
+	if opts.status == "" {
+		opts.status = "green"
+	}
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if opts.requireKey != "" && r.Header.Get("Authorization") != opts.requireKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"unauthorized"}}`))
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/":
+			if opts.flavor == "opensearch" {
+				_, _ = w.Write([]byte(`{"name":"os1","cluster_name":"os-cli","version":{"distribution":"opensearch","number":"2.17.1"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"name":"es1","cluster_name":"es-cli","version":{"number":"8.17.0"}}`))
+		case r.Method == "GET" && r.URL.Path == "/_cluster/health":
+			unass := 0
+			if opts.status == "yellow" {
+				unass = 1
+			} else if opts.status == "red" {
+				unass = 2
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cluster_name":          "cli-cluster",
+				"status":                opts.status,
+				"number_of_nodes":       1,
+				"number_of_data_nodes":  1,
+				"active_primary_shards": 1,
+				"active_shards":         1,
+				"unassigned_shards":     unass,
+			})
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/_cat/nodes"):
+			disk := "40.0"
+			if opts.status == "red" {
+				disk = "96.5"
+			}
+			_, _ = w.Write([]byte(`[{"name":"n1","ip":"127.0.0.1","node.role":"cdfhilmrstw","master":"*","cpu":"10","load_1m":"0.3","heap.percent":"45","ram.percent":"60","disk.used_percent":"` + disk + `","disk.avail":"100","disk.total":"1000"}]`))
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/_cat/shards"):
+			if opts.status == "green" {
+				_, _ = w.Write([]byte(`[{"index":"app-logs","shard":"0","prirep":"p","state":"STARTED","docs":"5","store":"4096","node":"n1","unassigned.reason":null}]`))
+				return
+			}
+			if opts.status == "red" {
+				_, _ = w.Write([]byte(`[{"index":"app-logs","shard":"0","prirep":"p","state":"UNASSIGNED","docs":null,"store":null,"node":null,"unassigned.reason":"ALLOCATION_FAILED"}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[
+				{"index":"app-logs","shard":"0","prirep":"p","state":"STARTED","docs":"5","store":"4096","node":"n1","unassigned.reason":null},
+				{"index":"app-logs","shard":"0","prirep":"r","state":"UNASSIGNED","docs":null,"store":null,"node":null,"unassigned.reason":"INDEX_CREATED"}
+			]`))
+		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/_cat/indices"):
+			_, _ = w.Write([]byte(`[
+				{"health":"` + opts.status + `","status":"open","index":"app-logs","pri":"1","rep":"1","docs.count":"5","docs.deleted":"0","store.size":"4096"},
+				{"health":"green","status":"open","index":".internal","pri":"1","rep":"0","docs.count":"1","docs.deleted":"0","store.size":"512"}
+			]`))
+		case r.URL.Path == "/_cluster/allocation/explain":
+			if opts.status == "green" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"illegal_argument_exception","reason":"unable to find any unassigned shards to explain"}}`))
+				return
+			}
+			if opts.status == "red" {
+				_, _ = w.Write([]byte(`{"index":"app-logs","shard":0,"primary":true,"current_state":"unassigned","can_allocate":"no","allocate_explanation":"disk flood stage","unassigned_info":{"reason":"ALLOCATION_FAILED"},"node_allocation_decisions":[{"node_name":"n1","node_decision":"no","deciders":[{"decider":"disk_threshold","decision":"NO","explanation":"above flood stage watermark [95%]"}]}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"index":"app-logs","shard":0,"primary":false,"current_state":"unassigned","can_allocate":"no","allocate_explanation":"same shard","unassigned_info":{"reason":"INDEX_CREATED"},"node_allocation_decisions":[{"node_name":"n1","node_decision":"no","deciders":[{"decider":"same_shard","decision":"NO","explanation":"a copy is already on this node"}]}]}`))
+		case r.URL.Path == "/app-logs/_mapping":
+			_, _ = w.Write([]byte(`{"app-logs":{"mappings":{"properties":{"status":{"type":"integer"},"message":{"type":"text"}}}}}`))
+		case r.URL.Path == "/app-logs/_settings":
+			_, _ = w.Write([]byte(`{"app-logs":{"settings":{"index":{"number_of_shards":"1","number_of_replicas":"1"}}}}`))
+		case strings.HasSuffix(r.URL.Path, "/_search"):
+			_, _ = w.Write([]byte(`{"took":3,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"app-logs","_id":"1","_source":{"status":500,"message":"err"}}]}}`))
+		case r.Method == "DELETE" && r.URL.Path == "/app-logs":
+			_, _ = w.Write([]byte(`{"acknowledged":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"type":"index_not_found_exception","reason":"no such index"}}`))
+		}
+	}))
+}
+
+func runTestCLI(cfgPath string, tty bool, args ...string) (stdout string, stderr string, code int) {
+	var outBuf, errBuf bytes.Buffer
+	rt := &cliRuntime{
+		stdin:  strings.NewReader(""),
+		stdout: &outBuf,
+		stderr: &errBuf,
+		env:    func(string) string { return "" },
+		isTTY:  func(any) bool { return tty },
+	}
+	fullArgs := append([]string{"--config", cfgPath}, args...)
+	err := executeCLI(rt, fullArgs)
+	return outBuf.String(), errBuf.String(), exitcode.CodeOf(err)
+}
+
+func TestCLIDoctorExitCodesAndFlavors(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "missing.yaml")
+
+	t.Run("green ES exits 0", func(t *testing.T) {
+		srv := newCLIMockServer(mockCLIServerOpts{flavor: "elasticsearch", status: "green"})
+		defer srv.Close()
+
+		out, _, code := runTestCLI(cfgPath, false, "doctor", "--url", srv.URL)
+		if code != exitcode.OK {
+			t.Fatalf("expected exit 0, got %d (out=%s)", code, out)
+		}
+		var rep map[string]any
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("auto-JSON failed when piped: %v\n%s", err, out)
+		}
+		if rep["flavor"] != "elasticsearch" || rep["status"] != "green" {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+	})
+
+	t.Run("yellow OpenSearch exits 1", func(t *testing.T) {
+		srv := newCLIMockServer(mockCLIServerOpts{flavor: "opensearch", status: "yellow"})
+		defer srv.Close()
+
+		out, _, code := runTestCLI(cfgPath, true, "doctor", "--url", srv.URL, "--json")
+		if code != exitcode.Warning {
+			t.Fatalf("expected exit 1, got %d", code)
+		}
+		var rep map[string]any
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep["flavor"] != "opensearch" || rep["status"] != "yellow" {
+			t.Fatalf("unexpected report: %+v", rep)
+		}
+	})
+
+	t.Run("red ES exits 2", func(t *testing.T) {
+		srv := newCLIMockServer(mockCLIServerOpts{flavor: "elasticsearch", status: "red"})
+		defer srv.Close()
+
+		_, _, code := runTestCLI(cfgPath, true, "doctor", "--url", srv.URL, "--text")
+		if code != exitcode.Critical {
+			t.Fatalf("expected exit 2, got %d", code)
+		}
+	})
+
+	t.Run("connection error exits 3", func(t *testing.T) {
+		_, _, code := runTestCLI(cfgPath, false, "doctor", "--url", "http://127.0.0.1:1")
+		if code != exitcode.Connection {
+			t.Fatalf("expected exit 3, got %d", code)
+		}
+	})
+
+	t.Run("auth 401 exits 4", func(t *testing.T) {
+		srv := newCLIMockServer(mockCLIServerOpts{requireKey: "Bearer expected"})
+		defer srv.Close()
+
+		_, _, code := runTestCLI(cfgPath, false, "doctor", "--url", srv.URL)
+		if code != exitcode.Auth {
+			t.Fatalf("expected exit 4, got %d", code)
+		}
+	})
+}
+
+func TestCLISubcommandsAndWriteGuard(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	srv := newCLIMockServer(mockCLIServerOpts{flavor: "elasticsearch", status: "yellow"})
+	defer srv.Close()
+
+	// Bare invocation without TTY exits 5 cleanly.
+	_, _, code := runTestCLI(cfgPath, false)
+	if code != exitcode.BadRequest {
+		t.Fatalf("bare non-TTY invocation exit = %d, want 5", code)
+	}
+
+	// Indices --unhealthy excludes .internal and green indices.
+	out, _, code := runTestCLI(cfgPath, false, "indices", "--url", srv.URL, "--unhealthy")
+	if code != 0 {
+		t.Fatalf("indices exit = %d", code)
+	}
+	if !strings.Contains(out, "app-logs") || strings.Contains(out, ".internal") {
+		t.Fatalf("unexpected indices output:\n%s", out)
+	}
+
+	// Explain auto-discovers shard 0 on app-logs.
+	out, _, code = runTestCLI(cfgPath, false, "explain", "--url", srv.URL, "--index", "app-logs")
+	if code != 0 || !strings.Contains(out, "SINGLE_NODE_REPLICA") {
+		t.Fatalf("explain failed (code=%d):\n%s", code, out)
+	}
+
+	// Inspect flattens mappings and fetches sample docs.
+	out, _, code = runTestCLI(cfgPath, false, "inspect", "app-logs", "--url", srv.URL, "--mappings", "--sample", "1")
+	if code != 0 || !strings.Contains(out, "status") || !strings.Contains(out, "sample_docs") {
+		t.Fatalf("inspect failed (code=%d):\n%s", code, out)
+	}
+
+	// Query returns hits.
+	out, _, code = runTestCLI(cfgPath, false, "query", "app-logs", "--url", srv.URL, "-q", "status:500")
+	if code != 0 || !strings.Contains(out, `"status": 500`) {
+		t.Fatalf("query failed (code=%d):\n%s", code, out)
+	}
+
+	// Req write-guard blocks DELETE unless --allow-write is set.
+	_, _, code = runTestCLI(cfgPath, false, "req", "DELETE", "/app-logs", "--url", srv.URL)
+	if code != exitcode.BadRequest {
+		t.Fatalf("expected exit 5 when write guard blocks DELETE, got %d", code)
+	}
+
+	out, _, code = runTestCLI(cfgPath, false, "req", "DELETE", "/app-logs", "--url", srv.URL, "--allow-write")
+	if code != exitcode.OK || !strings.Contains(out, `"acknowledged": true`) {
+		t.Fatalf("expected DELETE success with --allow-write, code=%d out=%s", code, out)
+	}
+
+	// Profile add/list/show/use redacts password.
+	_, _, code = runTestCLI(cfgPath, false, "profile", "add", "dev", "--url", srv.URL, "--user", "elastic", "--password", "supersecret", "--use")
+	if code != 0 {
+		t.Fatalf("profile add failed: code=%d", code)
+	}
+	out, _, code = runTestCLI(cfgPath, true, "profile", "show", "dev")
+	if code != 0 || strings.Contains(out, "supersecret") || !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("profile show leaked or missed redaction (code=%d):\n%s", code, out)
+	}
+}

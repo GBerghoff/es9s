@@ -1,0 +1,74 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/GBerghoff/es9s/internal/render"
+)
+
+func newReqCmd(rt *cliRuntime) *cobra.Command {
+	var bodyRaw string
+
+	cmd := &cobra.Command{
+		Use:   "req <METHOD> <PATH>",
+		Short: "Send a raw REST request (mutating methods require --allow-write)",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			method := strings.ToUpper(strings.TrimSpace(args[0]))
+			path := strings.TrimSpace(args[1])
+
+			bodyBytes, err := readDataOrFile(bodyRaw)
+			if err != nil {
+				return err
+			}
+
+			c, cfg, err := rt.buildClient(cmd)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
+			defer cancel()
+
+			resp, reqErr := c.RawRequest(ctx, method, path, bodyBytes)
+			if resp != nil && len(bytes.TrimSpace(resp.Body)) > 0 {
+				if rt.useJSON() {
+					trimmed := bytes.TrimSpace(resp.Body)
+					if json.Valid(trimmed) {
+						var v any
+						if uerr := json.Unmarshal(trimmed, &v); uerr == nil {
+							_ = render.WriteJSON(rt.stdout, v)
+						}
+					} else {
+						_ = render.WriteJSON(rt.stdout, map[string]any{
+							"status_code": resp.StatusCode,
+							"body":        string(trimmed),
+						})
+					}
+				} else if reqErr == nil {
+					_, werr := cmd.OutOrStdout().Write([]byte(render.RawText(resp, rt.styles())))
+					return werr
+				}
+			}
+
+			if reqErr != nil {
+				return reqErr
+			}
+			if resp != nil && len(bytes.TrimSpace(resp.Body)) == 0 {
+				if rt.useJSON() {
+					return render.WriteJSON(rt.stdout, resp)
+				}
+				_, werr := cmd.OutOrStdout().Write([]byte(render.RawText(resp, rt.styles())))
+				return werr
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&bodyRaw, "data", "d", "", "JSON request body or @file path")
+	return cmd
+}
