@@ -81,6 +81,18 @@ func newCLIMockServer(opts mockCLIServerOpts) *httptest.Server {
 				{"health":"` + opts.status + `","status":"open","index":"app-logs","pri":"1","rep":"1","docs.count":"5","docs.deleted":"0","store.size":"4096"},
 				{"health":"green","status":"open","index":".internal","pri":"1","rep":"0","docs.count":"1","docs.deleted":"0","store.size":"512"}
 			]`))
+		case r.Method == "GET" && r.URL.Path == "/_cat/aliases":
+			_, _ = w.Write([]byte(`[
+				{"alias":"logs-write","index":"app-logs","filter":"-","routing.index":"-","routing.search":"-","is_write_index":"true"},
+				{"alias":"logs-read","index":"app-logs","filter":"*","routing.index":"-","routing.search":"-","is_write_index":"false"}
+			]`))
+		case r.Method == "GET" && r.URL.Path == "/_cat/thread_pool":
+			_, _ = w.Write([]byte(`[
+				{"node_name":"n1","name":"search","active":"2","queue":"4","rejected":"1","completed":"100","size":"8"}
+			]`))
+		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/hot_threads"):
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("::: {n1}{id1}{127.0.0.1}\n   55.0% cpu usage by thread 'search[T#1]'\n"))
 		case r.URL.Path == "/_cluster/allocation/explain":
 			if opts.status == "green" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -243,5 +255,39 @@ func TestCLISubcommandsAndWriteGuard(t *testing.T) {
 	out, _, code = runTestCLI(cfgPath, true, "profile", "show", "dev")
 	if code != 0 || strings.Contains(out, "supersecret") || !strings.Contains(out, "[REDACTED]") {
 		t.Fatalf("profile show leaked or missed redaction (code=%d):\n%s", code, out)
+	}
+
+	// Aliases command (--json and --write-only).
+	out, _, code = runTestCLI(cfgPath, false, "aliases", "--url", srv.URL, "--write-only")
+	if code != 0 {
+		t.Fatalf("aliases --write-only exit = %d", code)
+	}
+	var aliasList []map[string]any
+	if err := json.Unmarshal([]byte(out), &aliasList); err != nil || len(aliasList) != 1 || aliasList[0]["alias"] != "logs-write" {
+		t.Fatalf("unexpected aliases output: %s (err=%v)", out, err)
+	}
+
+	// Nodes command (default, --thread-pools, --hot-threads).
+	out, _, code = runTestCLI(cfgPath, false, "nodes", "--url", srv.URL)
+	if code != 0 || !strings.Contains(out, `"name": "n1"`) {
+		t.Fatalf("nodes failed (code=%d):\n%s", code, out)
+	}
+	out, _, code = runTestCLI(cfgPath, false, "nodes", "--url", srv.URL, "--thread-pools")
+	if code != 0 || !strings.Contains(out, `"rejected": 1`) {
+		t.Fatalf("nodes --thread-pools failed (code=%d):\n%s", code, out)
+	}
+	out, _, code = runTestCLI(cfgPath, false, "nodes", "--url", srv.URL, "--hot-threads")
+	if code != 0 || !strings.Contains(out, "55.0% cpu usage") {
+		t.Fatalf("nodes --hot-threads failed (code=%d):\n%s", code, out)
+	}
+
+	// Demo command (--doctor and non-TTY auto-doctor).
+	out, _, code = runTestCLI(cfgPath, false, "demo", "--doctor")
+	if code != exitcode.Warning || !strings.Contains(out, "acme-prod-search") || !strings.Contains(out, "DISK_WATERMARK_ALLOCATION") {
+		t.Fatalf("demo --doctor failed (code=%d):\n%s", code, out)
+	}
+	out, _, code = runTestCLI(cfgPath, false, "demo")
+	if code != exitcode.Warning || !strings.Contains(out, "acme-prod-search") {
+		t.Fatalf("non-TTY demo auto-doctor failed (code=%d):\n%s", code, out)
 	}
 }

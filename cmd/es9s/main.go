@@ -33,11 +33,15 @@ subcommands such as 'es9s doctor --json' for deterministic diagnostics.`,
 					nil,
 				)
 			}
-			c, _, err := rt.buildClient(cmd)
+			c, resolved, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
 			}
-			prog := tea.NewProgram(tui.NewModel(c, rt.styles()))
+			cfgPath, _ := rt.effectiveConfigPath()
+			prog := tea.NewProgram(tui.NewModelWithOptions(c, rt.styles(), tui.Options{
+				ConfigPath:  cfgPath,
+				ProfileName: resolved.ProfileName,
+			}))
 			_, err = prog.Run()
 			return err
 		},
@@ -54,11 +58,14 @@ subcommands such as 'es9s doctor --json' for deterministic diagnostics.`,
 	rt.registerFlags(cmd)
 	cmd.AddCommand(newDoctorCmd(rt))
 	cmd.AddCommand(newIndicesCmd(rt))
+	cmd.AddCommand(newAliasesCmd(rt))
+	cmd.AddCommand(newNodesCmd(rt))
 	cmd.AddCommand(newExplainCmd(rt))
 	cmd.AddCommand(newInspectCmd(rt))
 	cmd.AddCommand(newQueryCmd(rt))
 	cmd.AddCommand(newReqCmd(rt))
 	cmd.AddCommand(newProfileCmd(rt))
+	cmd.AddCommand(newDemoCmd(rt))
 
 	return cmd
 }
