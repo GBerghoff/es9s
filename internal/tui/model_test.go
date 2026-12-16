@@ -3,6 +3,7 @@ package tui
 import (
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,17 @@ func newTUIMockServer() *httptest.Server {
 			_, _ = w.Write([]byte(`[{"name":"es1","ip":"127.0.0.1","node.role":"cdfhilmrstw","master":"*","cpu":"12","load_1m":"0.5","heap.percent":"50","ram.percent":"60","disk.used_percent":"35.0","disk.avail":"1000","disk.total":"2000"}]`))
 		case r.Method == "GET" && r.URL.Path == "/_cat/tasks":
 			_, _ = w.Write([]byte(`[{"action":"indices:data/read/search","task_id":"es1:1","type":"transport","running_time":"1.2s","node":"es1","description":"search"}]`))
+		case r.Method == "GET" && r.URL.Path == "/_cat/aliases":
+			_, _ = w.Write([]byte(`[
+				{"alias":"payments-write","index":"app-logs","filter":"-","routing.index":"-","routing.search":"-","is_write_index":"true"}
+			]`))
+		case r.Method == "GET" && r.URL.Path == "/_cat/thread_pool":
+			_, _ = w.Write([]byte(`[
+				{"node_name":"es1","name":"search","active":"4","queue":"9","rejected":"2","completed":"500","size":"8"}
+			]`))
+		case r.Method == "GET" && r.URL.Path == "/_nodes/es1/hot_threads":
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("::: {es1}{id1}{127.0.0.1}\n   75.0% cpu usage by thread 'search[T#1]'\n"))
 		case r.URL.Path == "/_cluster/allocation/explain":
 			_, _ = w.Write([]byte(`{
 				"index":"app-logs","shard":0,"primary":false,"current_state":"unassigned","can_allocate":"no",
@@ -202,4 +214,115 @@ func TestTUIWorkflowAndNarrowResize(t *testing.T) {
 	next, _ = m.Update(tea.WindowSizeMsg{Width: 20, Height: 6})
 	m = next.(Model)
 	_ = m.View()
+}
+
+func TestTUIAliasesNodesDrillDownHistoryAndContextSwitch(t *testing.T) {
+	srvA := newTUIMockServer()
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"os2","cluster_name":"cluster-b","version":{"distribution":"opensearch","number":"2.17.1"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"cluster-b","status":"green","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":1,"active_shards":1,"unassigned_shards":0}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srvB.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.Save(cfgPath, &config.File{
+		ActiveProfile: "alpha",
+		Profiles: map[string]config.Profile{
+			"alpha": {URL: srvA.URL},
+			"beta":  {URL: srvB.URL},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := client.New(config.Resolved{ProfileName: "alpha", URL: srvA.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := NewModelWithOptions(c, ui.NewStyles(false), Options{ConfigPath: cfgPath, ProfileName: "alpha"})
+	m = runModelCmd(t, m, m.fetchClusterCmd())
+
+	// 1. Aliases view via '7' and jump to index via Enter.
+	next, _ := m.Update(tea.KeyPressMsg{Code: '7', Text: "7"})
+	m = next.(Model)
+	if m.activeView != ViewAliases || !strings.Contains(m.View().Content, "payments-write") {
+		t.Fatalf("expected ViewAliases with payments-write:\n%s", m.View().Content)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.activeView != ViewIndices || m.filters[ViewIndices] != "app-logs" {
+		t.Fatalf("expected Enter on alias to jump to ViewIndices filtered to app-logs")
+	}
+
+	// 2. Nodes view drill-downs: 'p' thread pools and 't' hot threads.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '4', Text: "4"})
+	m = next.(Model)
+	var cmd tea.Cmd
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	m = runModelCmd(t, next.(Model), cmd)
+	if m.overlay != OverlayDetail || !strings.Contains(m.View().Content, "search") || !strings.Contains(m.View().Content, "2") {
+		t.Fatalf("expected thread pools overlay:\n%s", m.View().Content)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 't', Text: "t"})
+	m = runModelCmd(t, next.(Model), cmd)
+	if m.overlay != OverlayDetail || !strings.Contains(m.View().Content, "75.0%") {
+		t.Fatalf("expected hot threads overlay:\n%s", m.View().Content)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+
+	// 3. Query history recording & cycling.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '6', Text: "6"})
+	m = next.(Model)
+	m.queryIndex = "app-logs"
+	m.queryInput = "status:500"
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+	m = runModelCmd(t, next.(Model), cmd)
+
+	m.queryRestMode = true
+	m.restMethod = "GET"
+	m.restPath = "/_cluster/health"
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+	m = runModelCmd(t, next.(Model), cmd)
+
+	if len(m.queryHistory) != 2 {
+		t.Fatalf("expected 2 query history entries, got %d", len(m.queryHistory))
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: '[', Text: "["})
+	m = next.(Model)
+	if m.queryRestMode || m.queryInput != "status:500" {
+		t.Fatalf("expected '[' to cycle back to Search entry, got rest=%v q=%q", m.queryRestMode, m.queryInput)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: ']', Text: "]"})
+	m = next.(Model)
+	if !m.queryRestMode || m.restPath != "/_cluster/health" {
+		t.Fatalf("expected ']' to cycle forward to REST entry, got rest=%v path=%q", m.queryRestMode, m.restPath)
+	}
+
+	// 4. Context / profile switcher via 'c'.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	m = next.(Model)
+	if m.overlay != OverlayProfiles || !strings.Contains(m.View().Content, "beta") {
+		t.Fatalf("expected OverlayProfiles listing beta:\n%s", m.View().Content)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m = next.(Model)
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = runModelCmd(t, next.(Model), cmd)
+	if m.overlay != OverlayNone || m.profileName != "beta" || !strings.Contains(m.View().Content, "cluster-b") {
+		t.Fatalf("expected profile switch to beta / cluster-b, got profile=%q view:\n%s", m.profileName, m.View().Content)
+	}
 }

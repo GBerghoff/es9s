@@ -17,6 +17,7 @@ const (
 	ViewNodes
 	ViewTasks
 	ViewQuery
+	ViewAliases
 )
 
 func (v ViewID) String() string {
@@ -33,6 +34,8 @@ func (v ViewID) String() string {
 		return "Tasks"
 	case ViewQuery:
 		return "Query"
+	case ViewAliases:
+		return "Aliases"
 	default:
 		return "Unknown"
 	}
@@ -48,6 +51,7 @@ const (
 	OverlayFilter
 	OverlayDetail
 	OverlayConfirmWrite
+	OverlayProfiles
 )
 
 type helpRow struct {
@@ -56,8 +60,9 @@ type helpRow struct {
 }
 
 var globalHelpRows = []helpRow{
-	{"1 - 6", "Switch view (Doctor, Indices, Shards, Nodes, Tasks, Query)"},
-	{":", "Open command palette (:indices, :shards, :nodes, :tasks, :query, :health, :q)"},
+	{"1 - 7", "Switch view (Doctor, Indices, Shards, Nodes, Tasks, Query, Aliases)"},
+	{":", "Command palette (:indices, :shards, :nodes, :tasks, :query, :aliases, :ctx, :q)"},
+	{"c", "Open profile/context switcher (~/.config/es9s/config.yaml)"},
 	{"/", "Filter rows in current view (Esc clears)"},
 	{"j / k / Up / Down", "Move selection or scroll"},
 	{"g / G / PgUp / PgDn", "Jump to top, bottom, or page"},
@@ -74,8 +79,12 @@ var viewHelpRows = []helpRow{
 	{"Indices: .", "Toggle hidden dot/system indices"},
 	{"Shards: Enter / e", "Run live _cluster/allocation/explain on selected shard"},
 	{"Shards: u", "Toggle unassigned-only shards filter"},
-	{"Query: i / Enter", "Edit query fields (Search mode vs REST mode via m or Tab)"},
+	{"Nodes: Enter / p", "Inspect thread-pool queues and rejections for selected node"},
+	{"Nodes: t", "Inspect _nodes/<node>/hot_threads for selected node"},
+	{"Aliases: Enter / d / m", "Jump to target index, sample docs (d), or mappings (m)"},
+	{"Query: i / Enter", "Edit query fields (toggle Search vs REST via m or Tab)"},
 	{"Query: Ctrl+R", "Execute search or REST request (write guard enforced)"},
+	{"Query: Alt+Up/Dn or [/]", "Cycle session query history"},
 }
 
 func printableText(msg tea.KeyPressMsg) string {
