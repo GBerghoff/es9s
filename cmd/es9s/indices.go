@@ -1,0 +1,104 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/render"
+)
+
+func newIndicesCmd(rt *cliRuntime) *cobra.Command {
+	var (
+		pattern       string
+		unhealthy     bool
+		includeSystem bool
+		sortBy        string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "indices",
+		Short: "List cluster indices with health, doc counts, and store size",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, cfg, err := rt.buildClient(cmd)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
+			defer cancel()
+
+			indices, err := c.CatIndices(ctx, pattern)
+			if err != nil {
+				return err
+			}
+
+			filtered := make([]client.IndexInfo, 0, len(indices))
+			explicitDotPattern := strings.HasPrefix(strings.TrimSpace(pattern), ".")
+			for _, idx := range indices {
+				if !includeSystem && !explicitDotPattern && strings.HasPrefix(idx.Index, ".") {
+					continue
+				}
+				if unhealthy && idx.Health == "green" {
+					continue
+				}
+				filtered = append(filtered, idx)
+			}
+
+			if err := sortIndices(filtered, sortBy); err != nil {
+				return err
+			}
+
+			if rt.useJSON() {
+				return render.WriteJSON(rt.stdout, filtered)
+			}
+			_, err = cmd.OutOrStdout().Write([]byte(render.IndicesText(filtered, rt.styles())))
+			return err
+		},
+	}
+
+	cmd.Flags().StringVar(&pattern, "pattern", "", "Optional index name or glob pattern")
+	cmd.Flags().BoolVar(&unhealthy, "unhealthy", false, "Show only yellow or red indices")
+	cmd.Flags().BoolVar(&includeSystem, "include-system", false, "Include dot-prefixed system indices")
+	cmd.Flags().StringVar(&sortBy, "sort", "name", "Sort order: name, docs, size, health")
+	return cmd
+}
+
+func sortIndices(items []client.IndexInfo, by string) error {
+	switch strings.ToLower(strings.TrimSpace(by)) {
+	case "", "name":
+		sort.SliceStable(items, func(i, j int) bool { return items[i].Index < items[j].Index })
+	case "docs":
+		sort.SliceStable(items, func(i, j int) bool { return items[i].DocsCount > items[j].DocsCount })
+	case "size":
+		sort.SliceStable(items, func(i, j int) bool { return items[i].StoreBytes > items[j].StoreBytes })
+	case "health":
+		rank := func(h string) int {
+			switch h {
+			case "red":
+				return 0
+			case "yellow":
+				return 1
+			case "green":
+				return 2
+			default:
+				return 3
+			}
+		}
+		sort.SliceStable(items, func(i, j int) bool {
+			ri, rj := rank(items[i].Health), rank(items[j].Health)
+			if ri != rj {
+				return ri < rj
+			}
+			return items[i].Index < items[j].Index
+		})
+	default:
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid --sort %q (expected name, docs, size, or health)", by), nil)
+	}
+	return nil
+}

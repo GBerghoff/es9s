@@ -41,7 +41,7 @@ func (e *CodedError) Error() string {
 	case e.Err != nil:
 		return e.Err.Error()
 	default:
-		return "unknown error"
+		return ""
 	}
 }
 

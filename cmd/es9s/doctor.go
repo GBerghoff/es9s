@@ -1,0 +1,48 @@
+package main
+
+import (
+	"context"
+
+	"github.com/spf13/cobra"
+
+	"github.com/GBerghoff/es9s/internal/doctor"
+	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/render"
+)
+
+func newDoctorCmd(rt *cliRuntime) *cobra.Command {
+	return &cobra.Command{
+		Use:   "doctor",
+		Short: "Diagnose cluster health, unassigned shards, and node thresholds",
+		Long:  "Queries cluster health, node stats, shards, and allocation explain to report root causes and fixes.",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, cfg, err := rt.buildClient(cmd)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout*2)
+			defer cancel()
+
+			rep, err := doctor.Diagnose(ctx, c)
+			if err != nil {
+				return err
+			}
+
+			if rt.useJSON() {
+				if err := render.WriteJSON(rt.stdout, rep); err != nil {
+					return err
+				}
+			} else {
+				if _, err := cmd.OutOrStdout().Write([]byte(render.DoctorText(rep, rt.styles()))); err != nil {
+					return err
+				}
+			}
+
+			if rep.ExitCode != exitcode.OK {
+				return exitcode.New(rep.ExitCode, "", nil)
+			}
+			return nil
+		},
+	}
+}
