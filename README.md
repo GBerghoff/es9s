@@ -19,10 +19,14 @@ CGO_ENABLED=0 go install ./cmd/es9s
 ## Quick Start
 
 ```sh
-# Launch the interactive TUI (connects to http://localhost:9200 by default)
-es9s
+# Instant simulated cluster + interactive TUI (no Docker required)
+es9s demo
 
-# Connect to a self-signed local Docker ES 8+ or OpenSearch node
+# Serve the simulated cluster on localhost to test CLI commands in another terminal
+es9s demo --serve --addr 127.0.0.1:19200
+
+# Connect to a real cluster (defaults to http://localhost:9200)
+es9s
 es9s --url https://localhost:9200 -u elastic -p changeme --insecure
 
 # Run headless cluster diagnostics
@@ -35,8 +39,11 @@ es9s doctor --json
 | Command | Purpose |
 |---------|---------|
 | `es9s` | Launch interactive TUI (requires a TTY) |
+| `es9s demo` | Start an in-process simulated Elasticsearch 8.17 cluster (`--serve`, `--addr`, `--doctor`) |
 | `es9s doctor` | Diagnose cluster health, node thresholds, and unassigned shards with plain-English fixes |
 | `es9s indices` | List indices (`--pattern`, `--unhealthy`, `--include-system`, `--sort name\|docs\|size\|health`) |
+| `es9s aliases` | List alias-to-index mappings (`--pattern`, `--write-only`) |
+| `es9s nodes` | List nodes (`--node`), thread-pool queues/rejections (`--thread-pools`), and `--hot-threads` |
 | `es9s explain` | Explain unassigned shard allocation (`--index`, `--shard`, `--primary`) |
 | `es9s inspect <index>` | Show flattened field mappings (`--mappings`), settings (`--settings`), and sample docs (`--sample N`) |
 | `es9s query [index]` | Search via Lucene (`-q`) or JSON DSL (`-d`), bounded by `--size` (default 10) and `--fields` |
@@ -76,15 +83,18 @@ CA certificate files are only loaded for `https://` URLs when `--insecure` is fa
 
 | Key | Action |
 |-----|--------|
-| `1`-`6` | Switch views: Doctor, Indices, Shards, Nodes, Tasks, Query |
-| `:` | Open command palette (`:health`, `:indices`, `:shards`, `:nodes`, `:tasks`, `:query`, `:q`) |
+| `1`-`7` | Switch views: Doctor, Indices, Shards, Nodes, Tasks, Query, Aliases |
+| `:` | Open command palette (`:health`, `:indices`, `:shards`, `:nodes`, `:tasks`, `:query`, `:aliases`, `:ctx`, `:q`) |
+| `c` | Open live profile/context switcher without restarting |
 | `/` | Live filter current view |
 | `j`/`k`, `g`/`G`, `PgUp`/`PgDn` | Navigate rows or scroll detail/doctor text |
 | `o` / `O` | Cycle sort column / reverse sort direction |
 | `r` | Refresh now (auto-refreshes every 5s when idle) |
 | `Enter` / `d`, `m`, `s`, `h`, `.` | Indices: sample docs, mappings, settings, jump to shards, toggle `.system` |
 | `Enter` / `e`, `u` | Shards: live allocation explain, toggle unassigned-only |
-| `i`, `m`, `Ctrl+R`, `Esc` | Query: edit inputs, toggle Search/REST mode, execute, scroll output |
+| `Enter` / `p`, `t` | Nodes: thread-pool queues/rejections (`p`), hot threads (`t`) |
+| `Enter`, `d`, `m` | Aliases: jump to target index, sample docs, or mappings |
+| `i`, `m`, `Ctrl+R`, `Alt+Up/Dn`, `[`/`]` | Query: edit inputs, toggle Search/REST mode, execute, cycle session history |
 | `?` / `q` | Toggle help / quit |
 
 ## Read-Only Safety
@@ -99,9 +109,10 @@ Add this snippet to teach coding agents to use `es9s` safely:
 ### Searching and debugging Elasticsearch / OpenSearch
 Use `es9s` with `--json` instead of raw `curl` or dumping full index states:
 1. Run `es9s doctor --json` first to check cluster status (exit 0 green, 1 yellow, 2 red) and shard allocation root causes.
-2. Run `es9s inspect <index> --mappings --json` to read flattened field types before writing queries.
-3. Query bounded logs with `es9s query <index> -q '<lucene>' --size 10 --json`.
-4. Never pass `--allow-write` to `es9s req` without explicit user approval.
+2. Run `es9s aliases --json` and `es9s inspect <index> --mappings --json` to resolve write aliases and field types before writing queries.
+3. Check node saturation with `es9s nodes --thread-pools --json` or `es9s nodes --hot-threads --json`.
+4. Query bounded logs with `es9s query <index> -q '<lucene>' --size 10 --json`.
+5. Never pass `--allow-write` to `es9s req` without explicit user approval.
 ```
 
 See [skills/es9s/SKILL.md](skills/es9s/SKILL.md) for the full agent skill.

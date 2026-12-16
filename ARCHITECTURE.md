@@ -26,10 +26,10 @@
                                |
                                v
                   +---------------------------+
-                  |     internal/client       |
-                  |  Raw net/http + RO guard  |
-                  +------------+--------------+
-                               |
+                  |     internal/client       |     +---------------------------+
+                  |  Raw net/http + RO guard  |....>|       internal/demo       |
+                  +------------+--------------+     |  In-proc ES 8.17 cluster  |
+                               |                    +---------------------------+
               +----------------+----------------+
               v                                 v
 +---------------------------+     +---------------------------+
@@ -40,15 +40,16 @@
 
 ## Package Layout
 
-- `cmd/es9s/`: Cobra entry point, flag resolution, auto-JSON detection when stdout is piped, subcommands (`doctor`, `indices`, `explain`, `inspect`, `query`, `req`, `profile`), and terminal launch guard for bare `es9s`.
+- `cmd/es9s/`: Cobra entry point, flag resolution, auto-JSON detection when stdout is piped, subcommands (`doctor`, `indices`, `aliases`, `nodes`, `explain`, `inspect`, `query`, `req`, `profile`, `demo`), and terminal launch guard for bare `es9s`.
 - `internal/exitcode/`: Typed `CodedError` mapping outcomes to semantic exit codes (`0` OK, `1` warning/yellow, `2` critical/red/5xx, `3` connection/TLS, `4` auth, `5` bad request or blocked write).
 - `internal/redact/`: Secret scrubbing for URLs, HTTP headers, and error messages, plus `SanitizeTerminal` to strip ANSI escape sequences and C0 control characters from cluster payloads.
 - `internal/config/`: Profile loading/saving (`~/.config/es9s/config.yaml`) and precedence resolution (`CLI flags > env vars > active profile > defaults`).
-- `internal/client/`: Raw JSON `net/http` client, flavor detection, tolerant `_cat` JSON decoding, read-only request guard, and TLS setup.
+- `internal/client/`: Raw JSON `net/http` client, flavor detection, tolerant `_cat` JSON decoding, plain-text `_nodes/hot_threads` parsing, read-only request guard, and TLS setup.
 - `internal/doctor/`: Cluster diagnostics combining `_cluster/health`, `_cat/nodes`, `_cat/shards`, and `_cluster/allocation/explain` into deduped findings with fixes.
+- `internal/demo/`: Stateful in-process simulated Elasticsearch 8.17 HTTP cluster (`internal/demo`) for zero-Docker TUI and CLI demos (`es9s demo` and `es9s demo --serve`).
 - `internal/ui/`: Shared Lipgloss v2 color tokens and badge styles.
 - `internal/render/`: Compact text, pretty colored JSON, and flattened mapping schema renderers.
-- `internal/tui/`: Six-view Bubble Tea v2 application (`Doctor`, `Indices`, `Shards`, `Nodes`, `Tasks`, `Query`) with live filtering, sorting, command palette, and detail overlays.
+- `internal/tui/`: Seven-view Bubble Tea v2 application (`Doctor`, `Indices`, `Shards`, `Nodes`, `Tasks`, `Query`, `Aliases`) with live filtering, sorting, command palette, profile switcher, query history, and detail overlays.
 
 ## Design Decisions
 
@@ -68,4 +69,7 @@
    A yellow cluster with 500 unassigned shards from one broken index should not trigger 500 `_cluster/allocation/explain` calls or flood an agent's context window. `doctor` groups unassigned shards by index, primary/replica role, and `unassigned.reason`, explaining up to five distinct groups. Similarly, `inspect --mappings` flattens nested `properties` into sorted `field -> type` lines instead of emitting raw mapping boilerplate.
 
 6. **Terminal output sanitization.**
-   Cluster names, node names, index names, error messages, and document fields come from external servers. Text renderers and TUI views pass cluster strings through `SanitizeTerminal` so crafted cluster data cannot inject terminal escape sequences.
+   Cluster names, node names, index names, error messages, hot-threads stacks, and document fields come from external servers. Text renderers and TUI views pass cluster strings through `SanitizeTerminal` so crafted cluster data cannot inject terminal escape sequences.
+
+7. **Negotiated `Accept` headers for plain-text diagnostics.**
+   Most cluster endpoints return JSON, but `_nodes/hot_threads` returns `text/plain`. `Client.NodeHotThreads` uses `Accept: text/plain, application/json;q=0.5` and splits `::: {node}` blocks into structured sections alongside raw output.

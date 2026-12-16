@@ -18,9 +18,12 @@ Always pass `--json` (stdout auto-switches to JSON when piped) and never invoke 
 
 | Task | Command |
 |------|---------|
+| Run diagnostics against built-in demo cluster | `es9s demo --doctor --json` |
 | Diagnose cluster health, disk/heap watermarks, and unassigned shards | `es9s doctor --json` |
 | List indices (excludes `.system` indices by default) | `es9s indices --json` |
 | Show only yellow or red indices sorted by size | `es9s indices --unhealthy --sort size --json` |
+| List alias-to-index mappings and write-index flags | `es9s aliases --json` |
+| Inspect node metrics, thread-pool rejections, or hot threads | `es9s nodes --thread-pools --json` / `es9s nodes --hot-threads --json` |
 | Explain why an unassigned shard will not allocate | `es9s explain --index <idx> --json` |
 | Inspect flattened mappings before writing a query | `es9s inspect <idx> --mappings --json` |
 | Inspect settings and 3 sample documents | `es9s inspect <idx> --settings --sample 3 --json` |
