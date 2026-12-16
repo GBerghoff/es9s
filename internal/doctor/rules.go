@@ -1,0 +1,268 @@
+// Package doctor diagnoses Elasticsearch and OpenSearch cluster health
+// and translates allocation explain decisions into plain-English findings.
+package doctor
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/GBerghoff/es9s/internal/client"
+)
+
+// Severity classifies diagnostic urgency.
+type Severity string
+
+const (
+	SeverityInfo     Severity = "info"
+	SeverityWarning  Severity = "warning"
+	SeverityCritical Severity = "critical"
+)
+
+// Finding describes a concrete cluster issue and recommended remediation.
+type Finding struct {
+	Code        string   `json:"code"`
+	Severity    Severity `json:"severity"`
+	Title       string   `json:"title"`
+	Explanation string   `json:"explanation"`
+	Fix         string   `json:"fix,omitempty"`
+	Indices     []string `json:"indices,omitempty"`
+	Nodes       []string `json:"nodes,omitempty"`
+	ShardCount  int      `json:"shard_count,omitempty"`
+	RawDecider  string   `json:"raw_decider,omitempty"`
+}
+
+// TranslateExplain converts a raw `_cluster/allocation/explain` payload into a Finding.
+func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount int, indices []string) Finding {
+	if exp == nil {
+		return Finding{}
+	}
+	if len(indices) == 0 && exp.Index != "" {
+		indices = []string{exp.Index}
+	}
+	if shardCount <= 0 {
+		shardCount = 1
+	}
+
+	targetIndex := exp.Index
+	if len(indices) > 1 {
+		targetIndex = strings.Join(indices, ",")
+	}
+	if targetIndex == "" {
+		targetIndex = "<index>"
+	}
+
+	decider, deciderExpl, deniedNodes := pickPrimaryDecider(exp)
+	lowerDecider := strings.ToLower(decider)
+	lowerExpl := strings.ToLower(exp.AllocateExplanation + " " + deciderExpl)
+
+	reason := ""
+	details := ""
+	if exp.UnassignedInfo != nil {
+		reason = strings.ToUpper(strings.TrimSpace(exp.UnassignedInfo.Reason))
+		details = strings.TrimSpace(exp.UnassignedInfo.Details)
+	}
+
+	if reason == "NODE_LEFT" && strings.Contains(lowerExpl, "delay") {
+		return Finding{
+			Code:        "DELAYED_NODE_LEFT",
+			Severity:    SeverityWarning,
+			Title:       "Shard allocation delayed after a node left",
+			Explanation: "Replicas are waiting out index.unassigned.node_left.delayed_timeout before re-allocating elsewhere.",
+			Fix:         fmt.Sprintf("Wait for the node to rejoin, or lower delay: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"unassigned\":{\"node_left\":{\"delayed_timeout\":\"0\"}}}}'", targetIndex),
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  decider,
+		}
+	}
+
+	switch {
+	case lowerDecider == "same_shard":
+		if dataNodes <= 1 {
+			return Finding{
+				Code:        "SINGLE_NODE_REPLICA",
+				Severity:    SeverityWarning,
+				Title:       "Replica shards unassigned on single-node cluster",
+				Explanation: "Primary and replica copies of the same shard cannot live on the same data node (cluster has 1 data node).",
+				Fix:         fmt.Sprintf("Set replicas to 0 for single-node clusters: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"number_of_replicas\":0}}'", targetIndex),
+				Indices:     indices,
+				Nodes:       deniedNodes,
+				ShardCount:  shardCount,
+				RawDecider:  decider,
+			}
+		}
+		return Finding{
+			Code:        "EXCESS_REPLICAS",
+			Severity:    SeverityWarning,
+			Title:       "Replica count exceeds available data nodes",
+			Explanation: fmt.Sprintf("Cluster has %d data nodes, which is not enough to hold all replica copies without co-locating with an existing shard copy.", dataNodes),
+			Fix:         fmt.Sprintf("Add data nodes or reduce number_of_replicas below %d: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"number_of_replicas\":%d}}'", dataNodes, targetIndex, max(0, dataNodes-1)),
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  decider,
+		}
+
+	case lowerDecider == "disk_threshold":
+		sev := SeverityWarning
+		if exp.Primary || strings.Contains(lowerExpl, "flood") || strings.Contains(lowerExpl, "high disk") {
+			sev = SeverityCritical
+		}
+		return Finding{
+			Code:        "DISK_WATERMARK_ALLOCATION",
+			Severity:    sev,
+			Title:       "Shard blocked by disk watermark threshold",
+			Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "Target data nodes exceeded disk watermark thresholds."),
+			Fix:         "Free disk space on affected nodes or delete old indices; if flood-stage triggered read_only_allow_delete, clear the block after freeing space.",
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  decider,
+		}
+
+	case lowerDecider == "max_retry":
+		sev := SeverityWarning
+		if exp.Primary {
+			sev = SeverityCritical
+		}
+		expl := "Shard exceeded index.allocation.max_retries after repeated allocation failures."
+		if details != "" {
+			expl += " Last failure: " + details
+		}
+		return Finding{
+			Code:        "MAX_ALLOCATION_RETRIES",
+			Severity:    sev,
+			Title:       "Shard stopped allocating after max retries",
+			Explanation: expl,
+			Fix:         "Inspect node logs for the underlying shard failure, then retry allocation: es9s req POST '/_cluster/reroute?retry_failed=true' --allow-write",
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  decider,
+		}
+
+	case lowerDecider == "data_tier" || lowerDecider == "filter" || lowerDecider == "awareness":
+		sev := SeverityWarning
+		if exp.Primary {
+			sev = SeverityCritical
+		}
+		return Finding{
+			Code:        "ROUTING_OR_TIER_MISMATCH",
+			Severity:    sev,
+			Title:       "Shard routing, tier, or awareness filter mismatch",
+			Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "No online data node satisfies the index routing or tier preferences."),
+			Fix:         fmt.Sprintf("Inspect index routing settings: es9s inspect %s --settings", indices[0]),
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  decider,
+		}
+
+	case lowerDecider == "node_version":
+		sev := SeverityWarning
+		if exp.Primary {
+			sev = SeverityCritical
+		}
+		return Finding{
+			Code:        "NODE_VERSION_MISMATCH",
+			Severity:    sev,
+			Title:       "Shard version incompatible with available nodes",
+			Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "Shard was created by a newer node version than the candidate nodes."),
+			Fix:         "Upgrade remaining nodes or bring back a node running the newer search version.",
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  decider,
+		}
+
+	case lowerDecider == "shards_limit":
+		sev := SeverityWarning
+		if exp.Primary {
+			sev = SeverityCritical
+		}
+		return Finding{
+			Code:        "MAX_SHARDS_PER_NODE",
+			Severity:    sev,
+			Title:       "Node shard limit reached",
+			Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "Nodes have reached cluster.max_shards_per_node or index shard limits."),
+			Fix:         "Delete unused indices, consolidate tiny indices, or add data nodes.",
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  decider,
+		}
+	}
+
+	sev := SeverityWarning
+	if exp.Primary {
+		sev = SeverityCritical
+	}
+	return Finding{
+		Code:        "ALLOCATION_BLOCKED",
+		Severity:    sev,
+		Title:       "Unassigned shard could not be allocated",
+		Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "Cluster allocation deciders prevented shard placement."),
+		Fix:         fmt.Sprintf("Run detailed explain: es9s explain --index %s --json", indices[0]),
+		Indices:     indices,
+		Nodes:       deniedNodes,
+		ShardCount:  shardCount,
+		RawDecider:  decider,
+	}
+}
+
+var deciderPriority = map[string]int{
+	"disk_threshold": 100,
+	"max_retry":      95,
+	"node_version":   90,
+	"data_tier":      85,
+	"filter":         80,
+	"awareness":      75,
+	"shards_limit":   70,
+	"same_shard":     65,
+}
+
+func pickPrimaryDecider(exp *client.AllocationExplain) (decider string, expl string, nodes []string) {
+	bestPriority := -1
+	nodeSet := map[string]bool{}
+
+	for _, nd := range exp.NodeAllocationDecisions {
+		if strings.EqualFold(nd.NodeDecision, "no") || strings.EqualFold(nd.NodeDecision, "throttled") {
+			if nd.NodeName != "" {
+				nodeSet[nd.NodeName] = true
+			}
+		}
+		for _, d := range nd.Deciders {
+			dec := strings.ToUpper(strings.TrimSpace(d.Decision))
+			if dec != "NO" && dec != "THROTTLED" {
+				continue
+			}
+			p := deciderPriority[strings.ToLower(strings.TrimSpace(d.Decider))]
+			if p == 0 {
+				p = 10
+			}
+			if p > bestPriority {
+				bestPriority = p
+				decider = d.Decider
+				expl = d.Explanation
+			}
+		}
+	}
+
+	nodes = make([]string, 0, len(nodeSet))
+	for n := range nodeSet {
+		nodes = append(nodes, n)
+	}
+	sort.Strings(nodes)
+	return decider, expl, nodes
+}
+
+func firstSentence(parts ...string) string {
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s != "" {
+			return s
+		}
+	}
+	return ""
+}
