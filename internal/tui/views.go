@@ -91,9 +91,9 @@ func (m Model) renderFooter() string {
 
 	switch m.overlay {
 	case OverlayCommand:
-		return st.Accent.Render(":" + m.commandInput + "_") + "   " + st.Dim.Render("(Enter run | Esc cancel)")
+		return st.Accent.Render(":"+m.commandInput+"_") + "   " + st.Dim.Render("(Enter run | Esc cancel)")
 	case OverlayFilter:
-		return st.Accent.Render("/" + m.filterInput + "_") + "   " + st.Dim.Render("(live filter | Enter keep | Esc clear)")
+		return st.Accent.Render("/"+m.filterInput+"_") + "   " + st.Dim.Render("(live filter | Enter keep | Esc clear)")
 	case OverlayDetail:
 		return st.Dim.Render("[j/k/PgUp/PgDn] scroll  [g/G] top/bottom  [Esc/q] close")
 	case OverlayHelp:

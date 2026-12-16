@@ -90,15 +90,15 @@ func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, e
 	}
 
 	var rows []struct {
-		Health        FlexString `json:"health"`
-		Status        FlexString `json:"status"`
-		Index         FlexString `json:"index"`
-		Pri           FlexString `json:"pri"`
-		Rep           FlexString `json:"rep"`
-		DocsCount     FlexString `json:"docs.count"`
-		DocsDeleted   FlexString `json:"docs.deleted"`
-		StoreSize     FlexString `json:"store.size"`
-		PriStoreSize  FlexString `json:"pri.store.size"`
+		Health       FlexString `json:"health"`
+		Status       FlexString `json:"status"`
+		Index        FlexString `json:"index"`
+		Pri          FlexString `json:"pri"`
+		Rep          FlexString `json:"rep"`
+		DocsCount    FlexString `json:"docs.count"`
+		DocsDeleted  FlexString `json:"docs.deleted"`
+		StoreSize    FlexString `json:"store.size"`
+		PriStoreSize FlexString `json:"pri.store.size"`
 	}
 	if err := json.Unmarshal(body, &rows); err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, "decode _cat/indices response", err)
