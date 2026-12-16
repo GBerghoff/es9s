@@ -1,0 +1,25 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    - misspell
+    - unconvert
+    - unparam
+    - gosec
+    - prealloc
+  exclusions:
+    rules:
+      # G304: File path from variable - expected for CLI that reads user-specified files
+      - linters: [gosec]
+        text: "G304"
+      # G703: Path traversal via taint - expected for CLI that writes to user-specified paths
+      - linters: [gosec]
+        text: "G703"
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
