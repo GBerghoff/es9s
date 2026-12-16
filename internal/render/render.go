@@ -433,6 +433,143 @@ func RawText(res *client.RawResponse, st ui.Styles) string {
 	return b.String()
 }
 
+// AliasesText renders alias-to-index mappings as a fixed-width table.
+func AliasesText(aliases []client.AliasInfo, st ui.Styles) string {
+	if len(aliases) == 0 {
+		return st.Dim.Render("No aliases matched.") + "\n"
+	}
+	var b strings.Builder
+	s := redact.SanitizeTerminal
+
+	fmt.Fprintf(&b, "%-28s %-32s %-6s %-6s %-12s %-12s\n",
+		"ALIAS", "INDEX", "WRITE", "FILTER", "IDX_ROUTE", "SRCH_ROUTE")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", 100)) + "\n")
+
+	for _, a := range aliases {
+		writeCell := fmt.Sprintf("%-6s", "no")
+		if a.IsWriteIndex {
+			writeCell = st.Pass.Render(fmt.Sprintf("%-6s", "yes"))
+		}
+		fltCell := "no"
+		if a.HasFilter {
+			fltCell = "yes"
+		}
+		fmt.Fprintf(&b, "%-28s %-32s %s %-6s %-12s %-12s\n",
+			Truncate(s(a.Alias), 28),
+			Truncate(s(a.Index), 32),
+			writeCell,
+			fltCell,
+			Truncate(s(a.RoutingIndex), 12),
+			Truncate(s(a.RoutingSearch), 12),
+		)
+	}
+	return b.String()
+}
+
+// NodesText renders cluster nodes and resource usage as a table.
+func NodesText(nodes []client.NodeInfo, st ui.Styles) string {
+	if len(nodes) == 0 {
+		return st.Dim.Render("No nodes matched.") + "\n"
+	}
+	var b strings.Builder
+	s := redact.SanitizeTerminal
+
+	fmt.Fprintf(&b, "%-22s %-15s %-12s %-2s %5s %6s %6s %5s %6s %6s\n",
+		"NODE", "IP", "ROLES", "M", "CPU%", "LOAD", "HEAP%", "RAM%", "DISK%", "SHARDS")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", 96)) + "\n")
+
+	for _, n := range nodes {
+		master := ""
+		if n.Master {
+			master = "*"
+		}
+		heapCell := fmt.Sprintf("%5.0f%%", n.HeapPercent)
+		switch {
+		case n.HeapPercent >= 92:
+			heapCell = st.Fail.Render(heapCell)
+		case n.HeapPercent >= 85:
+			heapCell = st.Warn.Render(heapCell)
+		}
+		diskCell := fmt.Sprintf("%5.1f%%", n.DiskUsedPercent)
+		switch {
+		case n.DiskUsedPercent >= 90:
+			diskCell = st.Fail.Render(diskCell)
+		case n.DiskUsedPercent >= 85:
+			diskCell = st.Warn.Render(diskCell)
+		}
+
+		fmt.Fprintf(&b, "%-22s %-15s %-12s %-2s %4.0f%% %6.2f %s %4.0f%% %s %6d\n",
+			Truncate(s(n.Name), 22),
+			Truncate(s(n.IP), 15),
+			Truncate(s(n.Role), 12),
+			master,
+			n.CPUPercent,
+			n.Load1m,
+			heapCell,
+			n.RAMPercent,
+			diskCell,
+			n.ShardCount,
+		)
+	}
+	return b.String()
+}
+
+// ThreadPoolsText renders thread-pool queue and rejection metrics as a table.
+func ThreadPoolsText(pools []client.ThreadPoolInfo, st ui.Styles) string {
+	if len(pools) == 0 {
+		return st.Dim.Render("No thread pool entries matched.") + "\n"
+	}
+	var b strings.Builder
+	s := redact.SanitizeTerminal
+
+	fmt.Fprintf(&b, "%-22s %-22s %7s %7s %9s %11s %6s\n",
+		"NODE", "POOL", "ACTIVE", "QUEUE", "REJECTED", "COMPLETED", "SIZE")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", 90)) + "\n")
+
+	for _, tp := range pools {
+		queueCell := fmt.Sprintf("%7d", tp.Queue)
+		if tp.Queue > 0 {
+			queueCell = st.Warn.Render(queueCell)
+		}
+		rejCell := fmt.Sprintf("%9d", tp.Rejected)
+		if tp.Rejected > 0 {
+			rejCell = st.Fail.Render(rejCell)
+		}
+		fmt.Fprintf(&b, "%-22s %-22s %7d %s %s %11d %6d\n",
+			Truncate(s(tp.NodeName), 22),
+			Truncate(s(tp.Name), 22),
+			tp.Active,
+			queueCell,
+			rejCell,
+			tp.Completed,
+			tp.Size,
+		)
+	}
+	return b.String()
+}
+
+// HotThreadsText renders formatted hot-threads sections for one or more nodes.
+func HotThreadsText(res *client.HotThreadsResult, st ui.Styles) string {
+	if res == nil || strings.TrimSpace(res.Raw) == "" {
+		return st.Dim.Render("No hot threads reported.") + "\n"
+	}
+	s := redact.SanitizeTerminal
+	if len(res.Sections) == 0 {
+		return s(res.Raw) + "\n"
+	}
+	var b strings.Builder
+	for i, sec := range res.Sections {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(st.Section.Render(s(sec.Header)) + "\n")
+		if sec.Body != "" {
+			b.WriteString(s(sec.Body) + "\n")
+		}
+	}
+	return b.String()
+}
+
 func indentLines(s, prefix string) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	for i := range lines {

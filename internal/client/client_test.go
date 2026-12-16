@@ -122,6 +122,35 @@ func TestFlavorDetectionAndCatParsing(t *testing.T) {
 				t.Fatalf("expected longest task first, got: %+v", tasks)
 			}
 
+			aliases, err := c.CatAliases(ctx, "")
+			if err != nil {
+				t.Fatalf("CatAliases failed: %v", err)
+			}
+			if len(aliases) != 2 || aliases[0].Alias != "logs-read" || !aliases[0].HasFilter || !aliases[1].IsWriteIndex {
+				t.Fatalf("unexpected aliases: %+v", aliases)
+			}
+
+			filteredAliases, err := c.CatAliases(ctx, "pay*")
+			if err != nil || len(filteredAliases) != 1 || filteredAliases[0].Alias != "payments-write" {
+				t.Fatalf("unexpected filtered aliases: %+v err=%v", filteredAliases, err)
+			}
+
+			pools, err := c.CatThreadPool(ctx, "es-node-1")
+			if err != nil {
+				t.Fatalf("CatThreadPool failed: %v", err)
+			}
+			if len(pools) != 1 || pools[0].Rejected != 5 || pools[0].Queue != 4 {
+				t.Fatalf("unexpected thread pools: %+v", pools)
+			}
+
+			hot, err := c.NodeHotThreads(ctx, "es-node-1")
+			if err != nil {
+				t.Fatalf("NodeHotThreads failed: %v", err)
+			}
+			if len(hot.Sections) != 1 || hot.Sections[0].Node != "es-node-1" || !strings.Contains(hot.Sections[0].Body, "82.4%") {
+				t.Fatalf("unexpected hot threads: %+v", hot)
+			}
+
 			exp, err := c.AllocationExplain(ctx, nil)
 			if err != nil {
 				t.Fatalf("AllocationExplain failed: %v", err)

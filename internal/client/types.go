@@ -200,6 +200,40 @@ type RawResponse struct {
 	Body       []byte      `json:"-"`
 }
 
+// AliasInfo represents a parsed entry from `/_cat/aliases`.
+type AliasInfo struct {
+	Alias         string `json:"alias"`
+	Index         string `json:"index"`
+	IsWriteIndex  bool   `json:"is_write_index"`
+	HasFilter     bool   `json:"has_filter"`
+	RoutingIndex  string `json:"routing_index,omitempty"`
+	RoutingSearch string `json:"routing_search,omitempty"`
+}
+
+// ThreadPoolInfo represents a parsed entry from `/_cat/thread_pool`.
+type ThreadPoolInfo struct {
+	NodeName  string `json:"node_name"`
+	Name      string `json:"name"`
+	Active    int64  `json:"active"`
+	Queue     int64  `json:"queue"`
+	Rejected  int64  `json:"rejected"`
+	Completed int64  `json:"completed"`
+	Size      int64  `json:"size"`
+}
+
+// HotThreadSection holds hot thread lines for one cluster node.
+type HotThreadSection struct {
+	Node   string `json:"node"`
+	Header string `json:"header"`
+	Body   string `json:"body"`
+}
+
+// HotThreadsResult models `/_nodes/hot_threads`.
+type HotThreadsResult struct {
+	Raw      string             `json:"raw"`
+	Sections []HotThreadSection `json:"sections"`
+}
+
 func parseInt64(s FlexString) int64 {
 	v := strings.TrimSpace(string(s))
 	if v == "" || v == "?" || v == "-" || v == "null" {

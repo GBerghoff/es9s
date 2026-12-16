@@ -110,4 +110,35 @@ func TestRenderFormatsAndSanitization(t *testing.T) {
 	if !strings.Contains(idxOut, "app-logs") || !strings.Contains(idxOut, "2.0 KB") {
 		t.Fatalf("unexpected IndicesText:\n%s", idxOut)
 	}
+
+	aliasOut := AliasesText([]client.AliasInfo{
+		{Alias: "payments-write", Index: "payments-2026", IsWriteIndex: true, HasFilter: false},
+	}, plain)
+	if !strings.Contains(aliasOut, "payments-write") || !strings.Contains(aliasOut, "yes") {
+		t.Fatalf("unexpected AliasesText:\n%s", aliasOut)
+	}
+
+	nodesOut := NodesText([]client.NodeInfo{
+		{Name: "es-01\x1b[31m", IP: "10.0.0.1", Role: "dm", Master: true, CPUPercent: 45, Load1m: 1.2, HeapPercent: 88, RAMPercent: 75, DiskUsedPercent: 87.2, ShardCount: 12},
+	}, plain)
+	if strings.Contains(nodesOut, "\x1b") || !strings.Contains(nodesOut, "es-01") || !strings.Contains(nodesOut, "87.2%") {
+		t.Fatalf("unexpected NodesText:\n%s", nodesOut)
+	}
+
+	tpOut := ThreadPoolsText([]client.ThreadPoolInfo{
+		{NodeName: "es-01", Name: "search", Active: 3, Queue: 10, Rejected: 2, Completed: 99, Size: 8},
+	}, plain)
+	if !strings.Contains(tpOut, "search") || !strings.Contains(tpOut, "10") || !strings.Contains(tpOut, "2") {
+		t.Fatalf("unexpected ThreadPoolsText:\n%s", tpOut)
+	}
+
+	htOut := HotThreadsText(&client.HotThreadsResult{
+		Raw: "::: {es-01}\n  80% cpu",
+		Sections: []client.HotThreadSection{
+			{Node: "es-01", Header: "::: {es-01}", Body: "80% cpu"},
+		},
+	}, plain)
+	if !strings.Contains(htOut, "es-01") || !strings.Contains(htOut, "80% cpu") {
+		t.Fatalf("unexpected HotThreadsText:\n%s", htOut)
+	}
 }

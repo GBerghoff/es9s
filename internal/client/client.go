@@ -145,6 +145,10 @@ func (c *Client) scrub(s string) string {
 }
 
 func (c *Client) doHTTP(ctx context.Context, method, rawPath string, body []byte) (int, http.Header, []byte, int64, error) {
+	return c.doHTTPWithAccept(ctx, method, rawPath, body, "application/json")
+}
+
+func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, body []byte, accept string) (int, http.Header, []byte, int64, error) {
 	m := strings.ToUpper(strings.TrimSpace(method))
 	if err := CheckWriteGuard(m, rawPath, c.cfg.AllowWrite); err != nil {
 		return 0, nil, nil, 0, err
@@ -165,7 +169,10 @@ func (c *Client) doHTTP(ctx context.Context, method, rawPath string, body []byte
 		return 0, nil, nil, 0, exitcode.New(exitcode.BadRequest, fmt.Sprintf("build %s request for %s", m, rawPath), errors.New(c.scrub(err.Error())))
 	}
 
-	req.Header.Set("Accept", "application/json")
+	if accept == "" {
+		accept = "application/json"
+	}
+	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "es9s")
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
