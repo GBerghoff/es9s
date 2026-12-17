@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
+  <img alt="es9s — Elasticsearch &amp; OpenSearch in your terminal" src="assets/banner.png">
+</picture>
+
 # es9s
 
 A `k9s`-style terminal UI and read-safe CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Built for debugging clusters over SSH or `kubectl port-forward`, and for coding agents that need compact diagnostics instead of megabytes of raw cluster JSON.
