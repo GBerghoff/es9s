@@ -1,33 +1,47 @@
 # es9s
 
-A `k9s`-style terminal UI and agent-friendly CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Built for terminal debugging over SSH or `kubectl port-forward`, and for coding agents that need deterministic JSON diagnostics without pulling megabytes of raw cluster state.
+A `k9s`-style terminal UI and read-safe CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Built for debugging clusters over SSH or `kubectl port-forward`, and for coding agents that need compact diagnostics instead of megabytes of raw cluster JSON.
 
 ## Install
 
-Build locally with Go 1.25+:
+```bash
+# Homebrew (macOS / Linux)
+brew install GBerghoff/tap/es9s
 
-```sh
-CGO_ENABLED=0 go build ./cmd/es9s
+# Shell script (Linux / macOS; pass INSTALL_DIR=~/.local/bin for rootless installs)
+curl -fsSL https://raw.githubusercontent.com/GBerghoff/es9s/main/install.sh | sh
+
+# Go (1.26+)
+CGO_ENABLED=0 go install github.com/GBerghoff/es9s/cmd/es9s@latest
 ```
 
-Or install into `GOBIN`:
-
-```sh
-CGO_ENABLED=0 go install ./cmd/es9s
+```powershell
+# Windows PowerShell
+irm https://raw.githubusercontent.com/GBerghoff/es9s/main/install.ps1 | iex
 ```
 
 ## Quick Start
 
-```sh
-# Launch the interactive TUI (connects to http://localhost:9200 by default)
-es9s
-
-# Connect to a self-signed local Docker ES 8+ or OpenSearch node
+```bash
+es9s                                                       # launch interactive TUI (http://localhost:9200)
 es9s --url https://localhost:9200 -u elastic -p changeme --insecure
+es9s doctor --short --no-color                             # ~60-token cluster triage
+es9s doctor --json                                         # full JSON diagnostics
+es9s inspect payments-2026 --mappings --json               # flattened field schema
+es9s query payments-write -q 'status:500' --size 10 --json # bounded search
+es9s shards --unassigned --short                           # unassigned shard summary
+es9s req POST /_query -d '{"query":"FROM payments-2026 | LIMIT 10"}' --json
+```
 
-# Run headless cluster diagnostics
-es9s doctor
-es9s doctor --json
+## Example
+
+```text
+$ es9s doctor --short --no-color
+cluster: prod-search (elasticsearch 8.17.0)
+status:  YELLOW (exit=1)
+summary: nodes=1(1 data) shards=8(4 pri, 1 unass) heap=62% disk=44.2%
+issue:   [WARN] Replica shards unassigned on single-node cluster (SINGLE_NODE_REPLICA)
+fix:     Set replicas to 0 for single-node clusters: es9s req PUT /payments-2026/_settings --allow-write -d '{"index":{"number_of_replicas":0}}'
 ```
 
 ## CLI Subcommands
@@ -35,19 +49,23 @@ es9s doctor --json
 | Command | Purpose |
 |---------|---------|
 | `es9s` | Launch interactive TUI (requires a TTY) |
-| `es9s doctor` | Diagnose cluster health, node thresholds, and unassigned shards with plain-English fixes |
-| `es9s indices` | List indices (`--pattern`, `--unhealthy`, `--include-system`, `--sort name\|docs\|size\|health`) |
-| `es9s explain` | Explain unassigned shard allocation (`--index`, `--shard`, `--primary`) |
-| `es9s inspect <index>` | Show flattened field mappings (`--mappings`), settings (`--settings`), and sample docs (`--sample N`) |
-| `es9s query [index]` | Search via Lucene (`-q`) or JSON DSL (`-d`), bounded by `--size` (default 10) and `--fields` |
-| `es9s req <METHOD> <PATH>` | Send a REST request (`-d`); mutating requests blocked unless `--allow-write` is passed |
-| `es9s profile <subcommand>` | Manage profiles (`list`, `show`, `add`, `use`) in `~/.config/es9s/config.yaml` |
+| `es9s doctor` | Diagnose cluster health, node thresholds, and unassigned shards with fixes |
+| `es9s indices` | List indices (shows `.ds-*` data streams; excludes `.system` indices by default) |
+| `es9s shards` | List shard states and unassigned reasons (`--index`, `--unassigned`) |
+| `es9s aliases` | List alias-to-index mappings (`--pattern`, `--write-only`) |
+| `es9s nodes` | List nodes (`--node`), `--thread-pools`, and `--hot-threads` |
+| `es9s tasks` | List active cluster tasks (`--node`, `--action`) |
+| `es9s explain` | Explain unassigned shard allocation (`--index`, `--shard`, `--primary`, `--raw`) |
+| `es9s inspect <index>` | Show flattened field mappings (`--mappings`), `--settings`, and `--sample N` docs |
+| `es9s query [index]` | Search via Lucene (`-q`) or JSON DSL (`-d`), bounded by `--size` and `--fields` |
+| `es9s req <METHOD> <PATH>` | Send a REST request (`-d`); mutating requests blocked unless `--allow-write` is set |
+| `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add`, `use`, `rm`) in `~/.config/es9s/config.yaml` |
 
-Stdout automatically switches to JSON when piped unless `--text` is passed.
+Pass `--short` (`-s`) for compact 4-8 line triage output, `--json` for JSON, or `--text` for table output when piped. Stdout switches to JSON automatically when piped unless `--text` or `--short` is passed.
 
-### Connection Precedence
+### Connection Precedence & Exit Codes
 
-`CLI flags > environment variables > active profile > http://localhost:9200`
+Precedence: `CLI flags > environment variables > active profile > http://localhost:9200`.
 
 Supported environment variables:
 - `ES9S_URL`, `ES_URL`, `ELASTICSEARCH_URL`, `OPENSEARCH_URL`
@@ -55,53 +73,35 @@ Supported environment variables:
 - `ES9S_PASSWORD`, `ES_PASSWORD`, `ELASTICSEARCH_PASSWORD`, `OPENSEARCH_PASSWORD`
 - `ES9S_API_KEY`, `ES_API_KEY`, `ELASTICSEARCH_API_KEY`
 - `ES9S_BEARER_TOKEN`, `ES_BEARER_TOKEN`, `OPENSEARCH_BEARER_TOKEN`
-- `ES9S_CACERT`, `ES_CACERT`, `ELASTICSEARCH_CACERT`
-- `ES9S_INSECURE`, `ES_INSECURE`
+- `ES9S_CACERT`, `ES_CACERT`, `ELASTICSEARCH_CACERT`, `ES9S_INSECURE`, `ES_INSECURE`
 - `ES9S_PROFILE`, `ES9S_CONFIG`, `ES9S_TIMEOUT`
 
-CA certificate files are only loaded for `https://` URLs when `--insecure` is false. Config saves resolve symlinks first so dotfiles links stay intact.
-
-### Exit Codes
+CA certs load only for `https://` when `--insecure` is false, and config saves preserve symlinks.
 
 | Code | Meaning |
 |------|---------|
-| `0` | Cluster green / request succeeded |
-| `1` | Cluster yellow or warnings found |
-| `2` | Cluster red, critical diagnosis, or HTTP 5xx |
-| `3` | Connection, timeout, or TLS error |
-| `4` | Authentication or authorization error (HTTP 401/403) |
-| `5` | Invalid input, HTTP 4xx, or write blocked by read-only mode |
+| `0` / `1` / `2` | Green (OK) / Yellow or warning / Red, critical finding, or HTTP 5xx |
+| `3` / `4` / `5` | Connection, TLS, or size limit / HTTP 401 or 403 / Bad flags, HTTP 4xx, or blocked write |
 
 ## TUI Keybindings
 
 | Key | Action |
 |-----|--------|
-| `1`-`6` | Switch views: Doctor, Indices, Shards, Nodes, Tasks, Query |
-| `:` | Open command palette (`:health`, `:indices`, `:shards`, `:nodes`, `:tasks`, `:query`, `:q`) |
-| `/` | Live filter current view |
-| `j`/`k`, `g`/`G`, `PgUp`/`PgDn` | Navigate rows or scroll detail/doctor text |
-| `o` / `O` | Cycle sort column / reverse sort direction |
-| `r` | Refresh now (auto-refreshes every 5s when idle) |
+| `1`-`7` / `:` / `/` / `c` | Switch views (Doctor, Indices, Shards, Nodes, Tasks, Query, Aliases) / palette / filter / profiles (`[RO]`) |
+| `j`/`k`, `g`/`G`, `PgUp`/`PgDn` | Navigate rows or scroll detail, doctor, and help screens |
+| `o` / `O` / `r` / `?` / `q` | Cycle sort / reverse sort / refresh (5s auto) / scrollable help / quit |
 | `Enter` / `d`, `m`, `s`, `h`, `.` | Indices: sample docs, mappings, settings, jump to shards, toggle `.system` |
 | `Enter` / `e`, `u` | Shards: live allocation explain, toggle unassigned-only |
-| `i`, `m`, `Ctrl+R`, `Esc` | Query: edit inputs, toggle Search/REST mode, execute, scroll output |
-| `?` / `q` | Toggle help / quit |
+| `Enter` / `p`, `t` | Nodes: thread-pool queues/rejections (`p`), hot threads (`t`) |
+| `Enter`, `d`, `m` | Aliases: jump to target index, sample docs, or mappings |
+| `i`, `m`, `Ctrl+R`, `[`/`]` | Query: edit inputs, toggle Search/REST mode, execute, cycle session history |
 
-## Read-Only Safety
+## Read-Only Safety & AI Agents
 
-`es9s` runs in read-only mode (`[RO]`) by default across both TUI and CLI. `GET`, `HEAD`, `OPTIONS`, and allowlisted read-only `POST` endpoints (`_search`, `_msearch`, `_count`, `_explain`, `_sql`, `_ppl`, `_analyze`, `_field_caps`, `_validate/query`, `_cluster/allocation/explain`, `_render/search_template`) are permitted. `PUT`, `DELETE`, `PATCH`, and mutating `POST` operations such as `_delete_by_query`, `_bulk`, or `_reindex` fail with exit code `5` unless `--allow-write` (or `--read-write`) is passed. HTTP redirects are not followed so credentials cannot leak across hosts.
+`es9s` defaults to read-only mode (`[RO]`) in both the TUI and CLI. `GET`, `HEAD`, `OPTIONS`, and read-only `POST` endpoints (`_search`, `_msearch`, `_count`, `_explain`, `_sql`, `_ppl`, `_query` ES|QL, `_analyze`, `_field_caps`, `_rank_eval`, `_search_shards`, `_terms_enum`, `_validate/query`, `_cluster/allocation/explain`, `_render/search_template`) are allowed. Path encoding/traversal tricks and `PUT`/`DELETE`/`PATCH`/mutating `POST` endpoints fail with exit `5` unless `--allow-write` is passed. Redirects are disabled so credentials cannot leak across hosts.
 
-## Coding Agent Snippet (`AGENTS.md` / `CLAUDE.md`)
-
-Add this snippet to teach coding agents to use `es9s` safely:
-
-```markdown
-### Searching and debugging Elasticsearch / OpenSearch
-Use `es9s` with `--json` instead of raw `curl` or dumping full index states:
-1. Run `es9s doctor --json` first to check cluster status (exit 0 green, 1 yellow, 2 red) and shard allocation root causes.
-2. Run `es9s inspect <index> --mappings --json` to read flattened field types before writing queries.
-3. Query bounded logs with `es9s query <index> -q '<lucene>' --size 10 --json`.
-4. Never pass `--allow-write` to `es9s req` without explicit user approval.
+```bash
+npx skills add GBerghoff/es9s
 ```
 
-See [skills/es9s/SKILL.md](skills/es9s/SKILL.md) for the full agent skill.
+Start agents with `es9s doctor --short --no-color` (~60 tokens) or `--json` instead of raw `curl`. Credentials in URLs, headers, and errors are redacted as `[REDACTED]`, and terminal escapes in cluster strings are stripped. See [`skills/es9s/SKILL.md`](skills/es9s/SKILL.md).

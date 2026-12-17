@@ -83,6 +83,11 @@ type IndexInfo struct {
 	PriStoreBytes int64  `json:"pri_store_bytes"`
 }
 
+// IsSystemIndex reports whether name is a hidden/system index (excluding data streams).
+func IsSystemIndex(name string) bool {
+	return strings.HasPrefix(name, ".") && !strings.HasPrefix(name, ".ds-")
+}
+
 // ShardInfo represents a parsed entry from `/_cat/shards`.
 type ShardInfo struct {
 	Index            string `json:"index"`
@@ -198,6 +203,40 @@ type RawResponse struct {
 	DurationMs int64       `json:"duration_ms"`
 	Headers    http.Header `json:"headers,omitempty"`
 	Body       []byte      `json:"-"`
+}
+
+// AliasInfo represents a parsed entry from `/_cat/aliases`.
+type AliasInfo struct {
+	Alias         string `json:"alias"`
+	Index         string `json:"index"`
+	IsWriteIndex  bool   `json:"is_write_index"`
+	HasFilter     bool   `json:"has_filter"`
+	RoutingIndex  string `json:"routing_index,omitempty"`
+	RoutingSearch string `json:"routing_search,omitempty"`
+}
+
+// ThreadPoolInfo represents a parsed entry from `/_cat/thread_pool`.
+type ThreadPoolInfo struct {
+	NodeName  string `json:"node_name"`
+	Name      string `json:"name"`
+	Active    int64  `json:"active"`
+	Queue     int64  `json:"queue"`
+	Rejected  int64  `json:"rejected"`
+	Completed int64  `json:"completed"`
+	Size      int64  `json:"size"`
+}
+
+// HotThreadSection holds hot thread lines for one cluster node.
+type HotThreadSection struct {
+	Node   string `json:"node"`
+	Header string `json:"header"`
+	Body   string `json:"body"`
+}
+
+// HotThreadsResult models `/_nodes/hot_threads`.
+type HotThreadsResult struct {
+	Raw      string             `json:"-"`
+	Sections []HotThreadSection `json:"sections"`
 }
 
 func parseInt64(s FlexString) int64 {

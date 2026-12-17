@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/ui"
@@ -114,6 +115,6 @@ func isTokenBoundary(s string, idx int) bool {
 	if idx >= len(s) {
 		return true
 	}
-	r := rune(s[idx])
+	r, _ := utf8.DecodeRuneInString(s[idx:])
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
 }

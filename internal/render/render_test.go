@@ -2,8 +2,11 @@ package render
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
+
+	"charm.land/lipgloss/v2"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
@@ -23,6 +26,30 @@ func TestFormatBytesAndTruncate(t *testing.T) {
 	}
 	if got := Truncate("abcdefghij", 6); got != "abc..." {
 		t.Fatalf("Truncate = %q", got)
+	}
+	if got := Truncate("日本語テスト", 6); got != "日..." || lipgloss.Width(got) > 6 {
+		t.Fatalf("CJK Truncate(6) = %q (width=%d)", got, lipgloss.Width(got))
+	}
+	if got := Truncate("日本語テスト", 7); got != "日本..." || lipgloss.Width(got) != 7 {
+		t.Fatalf("CJK Truncate(7) = %q (width=%d)", got, lipgloss.Width(got))
+	}
+	if got := Truncate("🚀🔥✨🎉", 5); got != "🚀..." || lipgloss.Width(got) > 5 {
+		t.Fatalf("emoji Truncate(5) = %q (width=%d)", got, lipgloss.Width(got))
+	}
+	if got := Truncate("日本語", 3); got != "日" || lipgloss.Width(got) > 3 {
+		t.Fatalf("CJK Truncate(3) = %q (width=%d)", got, lipgloss.Width(got))
+	}
+	if got := Truncate("日本語", 1); got != "" {
+		t.Fatalf("CJK Truncate(1) = %q, want empty", got)
+	}
+	if got := Truncate("abc", 0); got != "" {
+		t.Fatalf("Truncate(0) = %q, want empty", got)
+	}
+	if got := PadRight("日本", 6); lipgloss.Width(got) != 6 || got != "日本  " {
+		t.Fatalf("PadRight CJK = %q (width=%d)", got, lipgloss.Width(got))
+	}
+	if got := PadLeft("日本", 6); lipgloss.Width(got) != 6 || got != "  日本" {
+		t.Fatalf("PadLeft CJK = %q (width=%d)", got, lipgloss.Width(got))
 	}
 }
 
@@ -57,6 +84,181 @@ func TestFlattenMappings(t *testing.T) {
 	}
 	if len(got[2].Subfields) != 1 || got[2].Subfields[0] != "keyword:keyword" {
 		t.Fatalf("unexpected subfields on message: %+v", got[2].Subfields)
+	}
+}
+
+func TestFlattenMappingsMultiIndexDedup(t *testing.T) {
+	raw := map[string]any{
+		"logs-2026-01": map[string]any{
+			"mappings": map[string]any{
+				"properties": map[string]any{
+					"status": map[string]any{"type": "integer"},
+					"message": map[string]any{
+						"type": "text",
+						"fields": map[string]any{
+							"keyword": map[string]any{"type": "keyword"},
+						},
+					},
+				},
+			},
+		},
+		"logs-2026-02": map[string]any{
+			"mappings": map[string]any{
+				"properties": map[string]any{
+					"status": map[string]any{"type": "keyword"},
+					"message": map[string]any{
+						"type": "text",
+						"fields": map[string]any{
+							"keyword": map[string]any{"type": "keyword"},
+							"raw":     map[string]any{"type": "keyword"},
+						},
+					},
+					"service": map[string]any{"type": "keyword"},
+				},
+			},
+		},
+	}
+
+	got := FlattenMappings(raw)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 deduplicated fields, got %+v", got)
+	}
+	if got[0].Path != "message" || got[0].Type != "text" {
+		t.Fatalf("unexpected message mapping: %+v", got[0])
+	}
+	if len(got[0].Subfields) != 2 || got[0].Subfields[0] != "keyword:keyword" || got[0].Subfields[1] != "raw:keyword" {
+		t.Fatalf("unexpected merged subfields: %+v", got[0].Subfields)
+	}
+	if got[1].Path != "service" || got[1].Type != "keyword" {
+		t.Fatalf("unexpected service mapping: %+v", got[1])
+	}
+	if got[2].Path != "status" || got[2].Type != "integer|keyword" {
+		t.Fatalf("expected status type integer|keyword, got %+v", got[2])
+	}
+}
+
+func TestPruneExplain(t *testing.T) {
+	if PruneExplain(nil) != nil {
+		t.Fatal("expected nil for nil input")
+	}
+
+	orig := &client.AllocationExplain{
+		Index:   "orders",
+		Shard:   0,
+		Primary: false,
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{
+				NodeName:     "node-yes",
+				NodeDecision: "yes",
+				Deciders: []client.ExplainDecider{
+					{Decider: "filter", Decision: "YES"},
+					{Decider: "disk_threshold", Decision: "YES"},
+				},
+			},
+			{
+				NodeName:     "node-throttled-yes",
+				NodeDecision: "yes",
+				Deciders: []client.ExplainDecider{
+					{Decider: "filter", Decision: "YES"},
+					{Decider: "throttling", Decision: "THROTTLED", Explanation: "recovery throttled"},
+				},
+			},
+			{
+				NodeName:     "node-no",
+				NodeDecision: "no",
+				Deciders: []client.ExplainDecider{
+					{Decider: "filter", Decision: "YES"},
+					{Decider: "same_shard", Decision: "NO", Explanation: "already allocated"},
+				},
+			},
+		},
+	}
+
+	pruned := PruneExplain(orig)
+	if len(pruned.NodeAllocationDecisions) != 2 {
+		t.Fatalf("expected 2 nodes after pruning, got %+v", pruned.NodeAllocationDecisions)
+	}
+	if pruned.NodeAllocationDecisions[0].NodeName != "node-throttled-yes" || len(pruned.NodeAllocationDecisions[0].Deciders) != 1 {
+		t.Fatalf("unexpected first pruned node: %+v", pruned.NodeAllocationDecisions[0])
+	}
+	if pruned.NodeAllocationDecisions[1].NodeName != "node-no" || len(pruned.NodeAllocationDecisions[1].Deciders) != 1 || pruned.NodeAllocationDecisions[1].Deciders[0].Decider != "same_shard" {
+		t.Fatalf("unexpected second pruned node: %+v", pruned.NodeAllocationDecisions[1])
+	}
+	// Original slices must remain untouched.
+	if len(orig.NodeAllocationDecisions) != 3 || len(orig.NodeAllocationDecisions[2].Deciders) != 2 {
+		t.Fatalf("PruneExplain mutated original explain struct: %+v", orig)
+	}
+}
+
+func TestCompactSearchHits(t *testing.T) {
+	if CompactSearchHits(nil) != nil {
+		t.Fatal("expected nil for nil hits")
+	}
+
+	smallVec := make([]any, 32)
+	for i := range smallVec {
+		smallVec[i] = float64(i) * 0.1
+	}
+	largeFloatVec := make([]any, 64)
+	for i := range largeFloatVec {
+		largeFloatVec[i] = float64(i) * 0.01
+	}
+	largeNumVec := make([]any, 40)
+	for i := range largeNumVec {
+		largeNumVec[i] = json.Number("1.25")
+	}
+	largeMixed := make([]any, 40)
+	for i := range largeMixed {
+		largeMixed[i] = float64(i)
+	}
+	largeMixed[5] = "label"
+
+	hits := []client.SearchHit{
+		{
+			Index: "vectors",
+			ID:    "1",
+			Source: map[string]any{
+				"title":     "doc1",
+				"small_vec": smallVec,
+				"nested": map[string]any{
+					"embedding": largeFloatVec,
+				},
+				"mixed": largeMixed,
+			},
+			Fields: map[string]any{
+				"num_vec": largeNumVec,
+			},
+		},
+	}
+
+	compacted := CompactSearchHits(hits)
+	if len(compacted) != 1 {
+		t.Fatalf("expected 1 hit, got %d", len(compacted))
+	}
+
+	gotSmall, ok := compacted[0].Source["small_vec"].([]any)
+	if !ok || len(gotSmall) != 32 {
+		t.Fatalf("expected 32-elem numeric slice to stay intact, got %T %v", compacted[0].Source["small_vec"], compacted[0].Source["small_vec"])
+	}
+	gotMixed, ok := compacted[0].Source["mixed"].([]any)
+	if !ok || len(gotMixed) != 40 {
+		t.Fatalf("expected mixed non-numeric slice to stay intact, got %T", compacted[0].Source["mixed"])
+	}
+	nested := compacted[0].Source["nested"].(map[string]any)
+	if nested["embedding"] != "[<numeric_array len=64>]" {
+		t.Fatalf("expected compacted nested embedding, got %v", nested["embedding"])
+	}
+	if compacted[0].Fields["num_vec"] != "[<numeric_array len=40>]" {
+		t.Fatalf("expected compacted Fields num_vec, got %v", compacted[0].Fields["num_vec"])
+	}
+
+	// Verify original maps were not mutated.
+	origNested := hits[0].Source["nested"].(map[string]any)
+	if _, stillSlice := origNested["embedding"].([]any); !stillSlice {
+		t.Fatalf("CompactSearchHits mutated original Source map: %v", origNested["embedding"])
+	}
+	if _, stillSlice := hits[0].Fields["num_vec"].([]any); !stillSlice {
+		t.Fatalf("CompactSearchHits mutated original Fields map: %v", hits[0].Fields["num_vec"])
 	}
 }
 
@@ -109,5 +311,145 @@ func TestRenderFormatsAndSanitization(t *testing.T) {
 	}, plain)
 	if !strings.Contains(idxOut, "app-logs") || !strings.Contains(idxOut, "2.0 KB") {
 		t.Fatalf("unexpected IndicesText:\n%s", idxOut)
+	}
+
+	aliasOut := AliasesText([]client.AliasInfo{
+		{Alias: "payments-write", Index: "payments-2026", IsWriteIndex: true, HasFilter: false},
+	}, plain)
+	if !strings.Contains(aliasOut, "payments-write") || !strings.Contains(aliasOut, "yes") {
+		t.Fatalf("unexpected AliasesText:\n%s", aliasOut)
+	}
+
+	nodesOut := NodesText([]client.NodeInfo{
+		{Name: "es-01\x1b[31m", IP: "10.0.0.1", Role: "dm", Master: true, CPUPercent: 45, Load1m: 1.2, HeapPercent: 88, RAMPercent: 75, DiskUsedPercent: 87.2, ShardCount: 12},
+	}, plain)
+	if strings.Contains(nodesOut, "\x1b") || !strings.Contains(nodesOut, "es-01") || !strings.Contains(nodesOut, "87.2%") {
+		t.Fatalf("unexpected NodesText:\n%s", nodesOut)
+	}
+
+	tpOut := ThreadPoolsText([]client.ThreadPoolInfo{
+		{NodeName: "es-01", Name: "search", Active: 3, Queue: 10, Rejected: 2, Completed: 99, Size: 8},
+	}, plain)
+	if !strings.Contains(tpOut, "search") || !strings.Contains(tpOut, "10") || !strings.Contains(tpOut, "2") {
+		t.Fatalf("unexpected ThreadPoolsText:\n%s", tpOut)
+	}
+
+	htOut := HotThreadsText(&client.HotThreadsResult{
+		Raw: "::: {es-01}\n  80% cpu",
+		Sections: []client.HotThreadSection{
+			{Node: "es-01", Header: "::: {es-01}", Body: "80% cpu"},
+		},
+	}, plain)
+	if !strings.Contains(htOut, "es-01") || !strings.Contains(htOut, "80% cpu") {
+		t.Fatalf("unexpected HotThreadsText:\n%s", htOut)
+	}
+
+	shardsOut := ShardsText([]client.ShardInfo{
+		{Index: "app-logs\x1b[31m\nfake", Shard: 0, Primary: true, PriRep: "p", State: "STARTED", Docs: 10, StoreBytes: 4096, Node: "es-01"},
+		{Index: "app-logs", Shard: 0, Primary: false, PriRep: "r", State: "UNASSIGNED", UnassignedReason: "INDEX_CREATED"},
+	}, plain)
+	if strings.Contains(shardsOut, "\x1b") || strings.Contains(shardsOut, "app-logs\nfake") {
+		t.Fatalf("sanitization failed in ShardsText:\n%q", shardsOut)
+	}
+	if !strings.Contains(shardsOut, "STARTED") || !strings.Contains(shardsOut, "INDEX_CREATED") {
+		t.Fatalf("unexpected ShardsText:\n%s", shardsOut)
+	}
+
+	tasksOut := TasksText([]client.TaskInfo{
+		{Node: "es-01", Action: "indices:data/read/search\x1b[31m", Type: "transport", RunningTime: "1.5s", TaskID: "es-01:42", Description: "indices[logs]\tquery"},
+	}, plain)
+	if strings.Contains(tasksOut, "\x1b") || strings.Contains(tasksOut, "\t") || !strings.Contains(tasksOut, "es-01:42") {
+		t.Fatalf("unexpected TasksText:\n%q", tasksOut)
+	}
+}
+
+func TestShortRenderers(t *testing.T) {
+	plain := ui.NewStyles(false)
+
+	rep := &doctor.Report{
+		ClusterName: "prod\x1b[31m-es\nline",
+		Flavor:      client.FlavorElasticsearch,
+		Version:     "8.17.0",
+		Status:      "yellow",
+		ExitCode:    exitcode.Warning,
+		Summary:     doctor.ClusterSummary{Nodes: 3, DataNodes: 2, ActiveShards: 10, ActivePrimaryShards: 5, UnassignedShards: 1, MaxHeapPercent: 62, MaxDiskUsedPercent: 71.4},
+		Findings: []doctor.Finding{
+			{Code: "SINGLE_NODE_REPLICA", Severity: doctor.SeverityWarning, Title: "Replica unassigned", Fix: "es9s req PUT /idx/_settings"},
+		},
+	}
+	docShort := DoctorShort(rep, plain)
+	if strings.Contains(docShort, "\x1b") || strings.Contains(docShort, "-es\nline") || !strings.Contains(docShort, "SINGLE_NODE_REPLICA") {
+		t.Fatalf("unexpected DoctorShort:\n%s", docShort)
+	}
+
+	expShort := ExplainShort(&ExplainResult{
+		Flavor: client.FlavorElasticsearch,
+		Raw: &client.AllocationExplain{
+			Index: "orders", Shard: 0, Primary: false, CurrentState: "unassigned", CanAllocate: "no",
+			UnassignedInfo: &client.UnassignedInfo{Reason: "INDEX_CREATED"},
+			NodeAllocationDecisions: []client.NodeAllocationDecision{
+				{NodeName: "n1", NodeDecision: "no"},
+			},
+		},
+		Diagnosis: &doctor.Finding{Code: "SINGLE_NODE_REPLICA", Title: "Replica unassigned", Fix: "set replicas to 0"},
+	}, plain)
+	if !strings.Contains(expShort, "orders[0]") || !strings.Contains(expShort, "SINGLE_NODE_REPLICA") {
+		t.Fatalf("unexpected ExplainShort:\n%s", expShort)
+	}
+	if !strings.Contains(ExplainShort(nil, plain), "no unassigned shards") {
+		t.Fatal("expected nil ExplainShort to note no unassigned shards")
+	}
+
+	inspShort := InspectShort(&InspectResult{
+		Index:      "logs",
+		Summary:    &client.IndexInfo{Health: "green", Status: "open", Primary: 1, Replica: 1, DocsCount: 42, StoreBytes: 2048},
+		Mappings:   []FieldMapping{{Path: "status", Type: "integer"}},
+		Settings:   map[string]any{"logs": map[string]any{}},
+		SampleDocs: []client.SearchHit{{ID: "1"}},
+		TotalHits:  42,
+	}, plain)
+	if !strings.Contains(inspShort, "logs") || !strings.Contains(inspShort, "status:integer") {
+		t.Fatalf("unexpected InspectShort:\n%s", inspShort)
+	}
+
+	vec := make([]any, 64)
+	for i := range vec {
+		vec[i] = float64(i)
+	}
+	srShort := SearchShort(&client.SearchResponse{
+		TotalHits: 1,
+		TotalRel:  "eq",
+		Took:      5,
+		Hits: []client.SearchHit{
+			{Index: "vectors", ID: "d1", Source: map[string]any{"msg": "hello\x1b[31m", "emb": vec}},
+		},
+	}, plain)
+	if strings.Contains(srShort, "\x1b") || !strings.Contains(srShort, "[<numeric_array len=64>]") {
+		t.Fatalf("unexpected SearchShort:\n%s", srShort)
+	}
+
+	if out := IndicesShort([]client.IndexInfo{{Health: "yellow", Index: "idx-1", Primary: 1, Replica: 1, DocsCount: 10, StoreBytes: 1024}}, plain); !strings.Contains(out, "yellow=1") {
+		t.Fatalf("unexpected IndicesShort:\n%s", out)
+	}
+	if out := ShardsShort([]client.ShardInfo{{Index: "idx-1", Shard: 0, Primary: true, State: "UNASSIGNED", UnassignedReason: "INDEX_CREATED"}}, plain); !strings.Contains(out, "unassigned=1") {
+		t.Fatalf("unexpected ShardsShort:\n%s", out)
+	}
+	if out := NodesShort([]client.NodeInfo{{Name: "n1", Role: "dm", Master: true, HeapPercent: 50, DiskUsedPercent: 40.5, ShardCount: 3}}, plain); !strings.Contains(out, "max_heap=50%") {
+		t.Fatalf("unexpected NodesShort:\n%s", out)
+	}
+	if out := ThreadPoolsShort([]client.ThreadPoolInfo{{NodeName: "n1", Name: "search", Active: 1, Queue: 2, Rejected: 3, Size: 8}}, plain); !strings.Contains(out, "rejected=3") {
+		t.Fatalf("unexpected ThreadPoolsShort:\n%s", out)
+	}
+	if out := HotThreadsShort(&client.HotThreadsResult{Raw: "::: {n1}\n 50% cpu", Sections: []client.HotThreadSection{{Node: "n1", Header: "::: {n1}", Body: "50% cpu"}}}, plain); !strings.Contains(out, "n1") {
+		t.Fatalf("unexpected HotThreadsShort:\n%s", out)
+	}
+	if out := AliasesShort([]client.AliasInfo{{Alias: "logs-w", Index: "logs-1", IsWriteIndex: true}}, plain); !strings.Contains(out, "1 write-index") {
+		t.Fatalf("unexpected AliasesShort:\n%s", out)
+	}
+	if out := TasksShort([]client.TaskInfo{{Node: "n1", Action: "search", RunningTime: "2s", TaskID: "n1:5"}}, plain); !strings.Contains(out, "n1:5") {
+		t.Fatalf("unexpected TasksShort:\n%s", out)
+	}
+	if out := RawShort(&client.RawResponse{Method: "GET", Path: "/_cluster/health", StatusCode: http.StatusOK, DurationMs: 7, Body: []byte(`{"status":"green"}`)}, plain); !strings.Contains(out, "HTTP 200") || !strings.Contains(out, `{"status":"green"}`) {
+		t.Fatalf("unexpected RawShort:\n%s", out)
 	}
 }

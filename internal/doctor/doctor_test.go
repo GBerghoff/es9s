@@ -3,6 +3,7 @@ package doctor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,139 +15,303 @@ import (
 	"github.com/GBerghoff/es9s/internal/exitcode"
 )
 
-func TestDiagnoseScenarios(t *testing.T) {
+func TestDiagnoseGreenCluster(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"n1","cluster_name":"prod-es","version":{"number":"8.17.0"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"prod-es","status":"green","number_of_nodes":3,"number_of_data_nodes":3,"active_primary_shards":10,"active_shards":20,"unassigned_shards":0}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"n1","ip":"10.0.0.1","node.role":"cdfhilmrstw","master":"*","cpu":"15","load_1m":"0.5","heap.percent":"55","ram.percent":"70","disk.used_percent":"40.0","disk.avail":"1000","disk.total":"2000"}]`))
+		case "/_cat/shards":
+			_, _ = w.Write([]byte(`[{"index":"logs","shard":"0","prirep":"p","state":"STARTED","docs":"100","store":"4096","node":"n1","unassigned.reason":null}]`))
+		}
+	}))
+	defer srv.Close()
+
+	c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	rep, err := Diagnose(context.Background(), c)
+	if err != nil {
+		t.Fatalf("Diagnose failed: %v", err)
+	}
+	if rep.ExitCode != exitcode.OK || len(rep.Findings) != 0 {
+		t.Fatalf("expected OK with 0 findings, got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+	}
+}
+
+func TestDiagnoseYellowOpenSearch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"os1","cluster_name":"local-os","version":{"distribution":"opensearch","number":"2.17.1"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"local-os","status":"yellow","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":1,"active_shards":1,"unassigned_shards":1}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"os1","ip":"127.0.0.1","node.role":"dimr","master":"*","cpu":"10","load_1m":"0.2","heap.percent":"40","ram.percent":"50","disk.used_percent":"30.0","disk.avail":"1000","disk.total":"2000"}]`))
+		case "/_cat/shards":
+			_, _ = w.Write([]byte(`[
+				{"index":"app-logs","shard":"0","prirep":"p","state":"STARTED","docs":"5","store":"1000","node":"os1","unassigned.reason":null},
+				{"index":"app-logs","shard":"0","prirep":"r","state":"UNASSIGNED","docs":null,"store":null,"node":null,"unassigned.reason":"INDEX_CREATED"}
+			]`))
+		case "/_cluster/allocation/explain":
+			_, _ = w.Write([]byte(`{
+				"index":"app-logs","shard":0,"primary":false,"current_state":"unassigned","can_allocate":"no",
+				"allocate_explanation":"cannot allocate because allocation is not permitted to any of the nodes",
+				"unassigned_info":{"reason":"INDEX_CREATED"},
+				"node_allocation_decisions":[{"node_name":"os1","node_decision":"no","deciders":[{"decider":"same_shard","decision":"NO","explanation":"a copy of this shard is already allocated to this node"}]}]
+			}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	rep, err := Diagnose(context.Background(), c)
+	if err != nil {
+		t.Fatalf("Diagnose failed: %v", err)
+	}
+	if rep.Flavor != client.FlavorOpenSearch {
+		t.Fatalf("expected OpenSearch flavor, got %q", rep.Flavor)
+	}
+	if rep.ExitCode != exitcode.Warning {
+		t.Fatalf("expected Warning (1), got %d", rep.ExitCode)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Code != "SINGLE_NODE_REPLICA" {
+		t.Fatalf("expected SINGLE_NODE_REPLICA finding, got %+v", rep.Findings)
+	}
+	if !strings.Contains(rep.Findings[0].Fix, "number_of_replicas") {
+		t.Fatalf("expected replica fix, got %q", rep.Findings[0].Fix)
+	}
+}
+
+func TestDiagnoseRedDiskFlood(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"es1","cluster_name":"prod-es","version":{"number":"8.17.0"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"prod-es","status":"red","number_of_nodes":2,"number_of_data_nodes":2,"active_primary_shards":1,"active_shards":1,"unassigned_shards":1}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"es1","ip":"10.0.0.1","node.role":"d","master":"*","cpu":"20","load_1m":"1.0","heap.percent":"60","ram.percent":"80","disk.used_percent":"96.2","disk.avail":"100","disk.total":"5000"}]`))
+		case "/_cat/shards":
+			_, _ = w.Write([]byte(`[{"index":"orders","shard":"0","prirep":"p","state":"UNASSIGNED","docs":null,"store":null,"node":null,"unassigned.reason":"ALLOCATION_FAILED"}]`))
+		case "/_cluster/allocation/explain":
+			_, _ = w.Write([]byte(`{
+				"index":"orders","shard":0,"primary":true,"current_state":"unassigned","can_allocate":"no",
+				"allocate_explanation":"cannot allocate because all nodes exceed disk flood stage",
+				"unassigned_info":{"reason":"ALLOCATION_FAILED"},
+				"node_allocation_decisions":[{"node_name":"es1","node_decision":"no","deciders":[{"decider":"disk_threshold","decision":"NO","explanation":"the node is above the flood stage disk watermark [95%]"}]}]
+			}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	rep, err := Diagnose(context.Background(), c)
+	if err != nil {
+		t.Fatalf("Diagnose failed: %v", err)
+	}
+	if rep.ExitCode != exitcode.Critical {
+		t.Fatalf("expected Critical (2), got %d", rep.ExitCode)
+	}
+	codes := map[string]bool{}
+	for _, f := range rep.Findings {
+		codes[f.Code] = true
+	}
+	if !codes["DISK_FLOOD_WATERMARK"] || !codes["DISK_WATERMARK_ALLOCATION"] {
+		t.Fatalf("expected disk flood + watermark allocation findings, got %+v", rep.Findings)
+	}
+}
+
+func TestDiagnoseHighJVMHeap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"es1","cluster_name":"prod-es","version":{"number":"9.0.0"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"prod-es","status":"green","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":1,"active_shards":1,"unassigned_shards":0}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"es1","ip":"10.0.0.1","node.role":"cdfhilmrstw","master":"*","cpu":"80","load_1m":"2.0","heap.percent":"88","ram.percent":"90","disk.used_percent":"40.0","disk.avail":"1000","disk.total":"2000"}]`))
+		case "/_cat/shards":
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	rep, err := Diagnose(context.Background(), c)
+	if err != nil {
+		t.Fatalf("Diagnose failed: %v", err)
+	}
+	if rep.ExitCode != exitcode.Warning || len(rep.Findings) != 1 || rep.Findings[0].Code != "JVM_HEAP_HIGH" {
+		t.Fatalf("expected JVM_HEAP_HIGH warning (exit 1), got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+	}
+	if !strings.Contains(rep.Findings[0].Fix, "es9s tasks") {
+		t.Fatalf("expected JVM_HEAP_HIGH fix to suggest 'es9s tasks', got %q", rep.Findings[0].Fix)
+	}
+}
+
+func TestDiagnoseInfo403Fallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"action [cluster:monitor/main] is unauthorized"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"restricted-es","status":"green","number_of_nodes":2,"number_of_data_nodes":2,"active_primary_shards":4,"active_shards":8,"unassigned_shards":0}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"n1","ip":"10.0.0.1","node.role":"d","master":"*","cpu":"10","load_1m":"0.1","heap.percent":"40","ram.percent":"50","disk.used_percent":"30.0","disk.avail":"500000000000","disk.total":"1000000000000"}]`))
+		case "/_cat/shards":
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	rep, err := Diagnose(context.Background(), c)
+	if err != nil {
+		t.Fatalf("Diagnose failed on 403 /: %v", err)
+	}
+	if rep.Flavor != client.FlavorUnknown {
+		t.Fatalf("expected FlavorUnknown, got %q", rep.Flavor)
+	}
+	if rep.ClusterName != "restricted-es" || rep.Status != "green" || rep.ExitCode != exitcode.OK {
+		t.Fatalf("unexpected report after 403 /: %+v", rep)
+	}
+}
+
+func TestDiagnoseSnapshot(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("green healthy cluster", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/":
-				_, _ = w.Write([]byte(`{"name":"n1","cluster_name":"prod-es","version":{"number":"8.17.0"}}`))
-			case "/_cluster/health":
-				_, _ = w.Write([]byte(`{"cluster_name":"prod-es","status":"green","number_of_nodes":3,"number_of_data_nodes":3,"active_primary_shards":10,"active_shards":20,"unassigned_shards":0}`))
-			case "/_cat/nodes":
-				_, _ = w.Write([]byte(`[{"name":"n1","ip":"10.0.0.1","node.role":"cdfhilmrstw","master":"*","cpu":"15","load_1m":"0.5","heap.percent":"55","ram.percent":"70","disk.used_percent":"40.0","disk.avail":"1000","disk.total":"2000"}]`))
-			case "/_cat/shards":
-				_, _ = w.Write([]byte(`[{"index":"logs","shard":"0","prirep":"p","state":"STARTED","docs":"100","store":"4096","node":"n1","unassigned.reason":null}]`))
-			}
-		}))
-		defer srv.Close()
+	t.Run("requires health", func(t *testing.T) {
+		_, err := DiagnoseSnapshot(ctx, nil, Snapshot{})
+		if err == nil {
+			t.Fatal("expected error when Health is nil")
+		}
+	})
 
-		c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
-		rep, err := Diagnose(ctx, c)
+	t.Run("nil info defaults to FlavorUnknown and healthy snapshot exits OK", func(t *testing.T) {
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{
+				ClusterName:         "snap-es",
+				Status:              "GREEN",
+				NumberOfNodes:       3,
+				NumberOfDataNodes:   3,
+				ActivePrimaryShards: 6,
+				ActiveShards:        12,
+			},
+			Nodes: []client.NodeInfo{
+				{Name: "n1", HeapPercent: 50, DiskUsedPercent: 40, DiskAvailBytes: 300 << 30},
+			},
+		})
 		if err != nil {
-			t.Fatalf("Diagnose failed: %v", err)
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
+		}
+		if rep.Flavor != client.FlavorUnknown || rep.ClusterName != "snap-es" || rep.Status != "green" {
+			t.Fatalf("unexpected snapshot metadata: %+v", rep)
 		}
 		if rep.ExitCode != exitcode.OK || len(rep.Findings) != 0 {
 			t.Fatalf("expected OK with 0 findings, got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
 		}
 	})
 
-	t.Run("yellow single node unassigned replica on OpenSearch", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/":
-				_, _ = w.Write([]byte(`{"name":"os1","cluster_name":"local-os","version":{"distribution":"opensearch","number":"2.17.1"}}`))
-			case "/_cluster/health":
-				_, _ = w.Write([]byte(`{"cluster_name":"local-os","status":"yellow","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":1,"active_shards":1,"unassigned_shards":1}`))
-			case "/_cat/nodes":
-				_, _ = w.Write([]byte(`[{"name":"os1","ip":"127.0.0.1","node.role":"dimr","master":"*","cpu":"10","load_1m":"0.2","heap.percent":"40","ram.percent":"50","disk.used_percent":"30.0","disk.avail":"1000","disk.total":"2000"}]`))
-			case "/_cat/shards":
-				_, _ = w.Write([]byte(`[
-					{"index":"app-logs","shard":"0","prirep":"p","state":"STARTED","docs":"5","store":"1000","node":"os1","unassigned.reason":null},
-					{"index":"app-logs","shard":"0","prirep":"r","state":"UNASSIGNED","docs":null,"store":null,"node":null,"unassigned.reason":"INDEX_CREATED"}
-				]`))
-			case "/_cluster/allocation/explain":
-				_, _ = w.Write([]byte(`{
-					"index":"app-logs","shard":0,"primary":false,"current_state":"unassigned","can_allocate":"no",
-					"allocate_explanation":"cannot allocate because allocation is not permitted to any of the nodes",
-					"unassigned_info":{"reason":"INDEX_CREATED"},
-					"node_allocation_decisions":[{"node_name":"os1","node_decision":"no","deciders":[{"decider":"same_shard","decision":"NO","explanation":"a copy of this shard is already allocated to this node"}]}]
-				}`))
-			}
-		}))
-		defer srv.Close()
-
-		c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
-		rep, err := Diagnose(ctx, c)
+	t.Run("non-connection errors record warnings and connection errors abort", func(t *testing.T) {
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Info:      &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+			Health:    &client.ClusterHealth{ClusterName: "es", Status: "green"},
+			NodesErr:  exitcode.New(exitcode.Auth, "forbidden", nil),
+			ShardsErr: errors.New("shards query failed"),
+		})
 		if err != nil {
-			t.Fatalf("Diagnose failed: %v", err)
+			t.Fatalf("unexpected error: %v", err)
 		}
-		if rep.Flavor != client.FlavorOpenSearch {
-			t.Fatalf("expected OpenSearch flavor, got %q", rep.Flavor)
+		if len(rep.Warnings) != 2 || rep.ExitCode != exitcode.Warning {
+			t.Fatalf("expected 2 warnings and Warning exit code, got warnings=%v exit=%d", rep.Warnings, rep.ExitCode)
 		}
-		if rep.ExitCode != exitcode.Warning {
-			t.Fatalf("expected Warning (1), got %d", rep.ExitCode)
+
+		_, err = DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health:   &client.ClusterHealth{ClusterName: "es", Status: "green"},
+			NodesErr: exitcode.New(exitcode.Connection, "dial failed", nil),
+		})
+		if exitcode.CodeOf(err) != exitcode.Connection {
+			t.Fatalf("expected connection error to propagate, got %v", err)
 		}
-		if len(rep.Findings) != 1 || rep.Findings[0].Code != "SINGLE_NODE_REPLICA" {
-			t.Fatalf("expected SINGLE_NODE_REPLICA finding, got %+v", rep.Findings)
+
+		_, err = DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health:    &client.ClusterHealth{ClusterName: "es", Status: "green"},
+			ShardsErr: exitcode.New(exitcode.Connection, "timeout", nil),
+		})
+		if exitcode.CodeOf(err) != exitcode.Connection {
+			t.Fatalf("expected shard connection error to propagate, got %v", err)
 		}
-		if !strings.Contains(rep.Findings[0].Fix, "number_of_replicas") {
-			t.Fatalf("expected replica fix, got %q", rep.Findings[0].Fix)
+	})
+}
+
+func TestMultiTBGreenDiskWatermarkGuard(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("green cluster with >=200GiB free downgrades DISK_HIGH_WATERMARK to warning", func(t *testing.T) {
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{ClusterName: "big-es", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
+			Nodes: []client.NodeInfo{
+				{Name: "data-1", DiskUsedPercent: 91.5, DiskAvailBytes: 250 << 30},
+				{Name: "data-2", DiskUsedPercent: 90.0, DiskAvailBytes: 200 << 30},
+			},
+		})
+		if err != nil {
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
+		}
+		if len(rep.Findings) != 1 || rep.Findings[0].Code != "DISK_HIGH_WATERMARK" {
+			t.Fatalf("expected single DISK_HIGH_WATERMARK finding, got %+v", rep.Findings)
+		}
+		if rep.Findings[0].Severity != SeverityWarning || rep.ExitCode != exitcode.Warning {
+			t.Fatalf("expected SeverityWarning (exit 1), got sev=%s exit=%d", rep.Findings[0].Severity, rep.ExitCode)
 		}
 	})
 
-	t.Run("red disk flood watermark failure", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/":
-				_, _ = w.Write([]byte(`{"name":"es1","cluster_name":"prod-es","version":{"number":"8.17.0"}}`))
-			case "/_cluster/health":
-				_, _ = w.Write([]byte(`{"cluster_name":"prod-es","status":"red","number_of_nodes":2,"number_of_data_nodes":2,"active_primary_shards":1,"active_shards":1,"unassigned_shards":1}`))
-			case "/_cat/nodes":
-				_, _ = w.Write([]byte(`[{"name":"es1","ip":"10.0.0.1","node.role":"d","master":"*","cpu":"20","load_1m":"1.0","heap.percent":"60","ram.percent":"80","disk.used_percent":"96.2","disk.avail":"100","disk.total":"5000"}]`))
-			case "/_cat/shards":
-				_, _ = w.Write([]byte(`[{"index":"orders","shard":"0","prirep":"p","state":"UNASSIGNED","docs":null,"store":null,"node":null,"unassigned.reason":"ALLOCATION_FAILED"}]`))
-			case "/_cluster/allocation/explain":
-				_, _ = w.Write([]byte(`{
-					"index":"orders","shard":0,"primary":true,"current_state":"unassigned","can_allocate":"no",
-					"allocate_explanation":"cannot allocate because all nodes exceed disk flood stage",
-					"unassigned_info":{"reason":"ALLOCATION_FAILED"},
-					"node_allocation_decisions":[{"node_name":"es1","node_decision":"no","deciders":[{"decider":"disk_threshold","decision":"NO","explanation":"the node is above the flood stage disk watermark [95%]"}]}]
-				}`))
-			}
-		}))
-		defer srv.Close()
-
-		c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
-		rep, err := Diagnose(ctx, c)
+	t.Run("green cluster with <200GiB free stays critical", func(t *testing.T) {
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{ClusterName: "small-es", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
+			Nodes: []client.NodeInfo{
+				{Name: "data-1", DiskUsedPercent: 91.5, DiskAvailBytes: 250 << 30},
+				{Name: "data-2", DiskUsedPercent: 91.0, DiskAvailBytes: 150 << 30},
+			},
+		})
 		if err != nil {
-			t.Fatalf("Diagnose failed: %v", err)
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
 		}
-		if rep.ExitCode != exitcode.Critical {
-			t.Fatalf("expected Critical (2), got %d", rep.ExitCode)
-		}
-		codes := map[string]bool{}
-		for _, f := range rep.Findings {
-			codes[f.Code] = true
-		}
-		if !codes["DISK_FLOOD_WATERMARK"] || !codes["DISK_WATERMARK_ALLOCATION"] {
-			t.Fatalf("expected disk flood + watermark allocation findings, got %+v", rep.Findings)
+		if len(rep.Findings) != 1 || rep.Findings[0].Severity != SeverityCritical || rep.ExitCode != exitcode.Critical {
+			t.Fatalf("expected critical DISK_HIGH_WATERMARK (exit 2), got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
 		}
 	})
 
-	t.Run("green cluster with high JVM heap warning", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/":
-				_, _ = w.Write([]byte(`{"name":"es1","cluster_name":"prod-es","version":{"number":"9.0.0"}}`))
-			case "/_cluster/health":
-				_, _ = w.Write([]byte(`{"cluster_name":"prod-es","status":"green","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":1,"active_shards":1,"unassigned_shards":0}`))
-			case "/_cat/nodes":
-				_, _ = w.Write([]byte(`[{"name":"es1","ip":"10.0.0.1","node.role":"cdfhilmrstw","master":"*","cpu":"80","load_1m":"2.0","heap.percent":"88","ram.percent":"90","disk.used_percent":"40.0","disk.avail":"1000","disk.total":"2000"}]`))
-			case "/_cat/shards":
-				_, _ = w.Write([]byte(`[]`))
-			}
-		}))
-		defer srv.Close()
-
-		c, _ := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
-		rep, err := Diagnose(ctx, c)
+	t.Run("yellow cluster with >=200GiB free stays critical", func(t *testing.T) {
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{ClusterName: "yellow-es", Status: "yellow", NumberOfNodes: 1, NumberOfDataNodes: 1},
+			Nodes: []client.NodeInfo{
+				{Name: "data-1", DiskUsedPercent: 92.0, DiskAvailBytes: 500 << 30},
+			},
+		})
 		if err != nil {
-			t.Fatalf("Diagnose failed: %v", err)
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
 		}
-		if rep.ExitCode != exitcode.Warning || len(rep.Findings) != 1 || rep.Findings[0].Code != "JVM_HEAP_HIGH" {
-			t.Fatalf("expected JVM_HEAP_HIGH warning (exit 1), got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+		if len(rep.Findings) != 1 || rep.Findings[0].Code != "DISK_HIGH_WATERMARK" || rep.Findings[0].Severity != SeverityCritical || rep.ExitCode != exitcode.Critical {
+			t.Fatalf("expected critical DISK_HIGH_WATERMARK (exit 2) on yellow cluster, got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+		}
+	})
+
+	t.Run("green cluster flood watermark >=95% stays critical even with >=200GiB free", func(t *testing.T) {
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{ClusterName: "flood-es", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+			Nodes: []client.NodeInfo{
+				{Name: "data-1", DiskUsedPercent: 95.2, DiskAvailBytes: 300 << 30},
+			},
+		})
+		if err != nil {
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
+		}
+		if len(rep.Findings) != 1 || rep.Findings[0].Code != "DISK_FLOOD_WATERMARK" || rep.Findings[0].Severity != SeverityCritical || rep.ExitCode != exitcode.Critical {
+			t.Fatalf("expected critical DISK_FLOOD_WATERMARK (exit 2), got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
 		}
 	})
 }

@@ -83,6 +83,19 @@ func newMockClusterServer(opts mockClusterOpts) *httptest.Server {
 				{"action":"indices:data/read/search","task_id":"node1:10","parent_task_id":"","type":"transport","start_time":"1700000000","timestamp":"12:00:00","running_time":"1.5s","node":"es-node-1","description":"indices[app-logs]"},
 				{"action":"cluster:monitor/tasks/lists","task_id":"node1:11","parent_task_id":"","type":"direct","start_time":"1700000001","timestamp":"12:00:01","running_time":"250micros","node":"es-node-1","description":""}
 			]`))
+		case r.Method == "GET" && r.URL.Path == "/_cat/aliases":
+			_, _ = w.Write([]byte(`[
+				{"alias":"payments-write","index":"payments-2026","filter":"-","routing.index":"-","routing.search":"-","is_write_index":"true"},
+				{"alias":"logs-read","index":"app-logs","filter":"*","routing.index":null,"routing.search":"shard1","is_write_index":"-"}
+			]`))
+		case r.Method == "GET" && r.URL.Path == "/_cat/thread_pool":
+			_, _ = w.Write([]byte(`[
+				{"node_name":"es-node-1","name":"search","active":"2","queue":"4","rejected":"5","completed":"100","size":"8"},
+				{"node_name":"es-node-2","name":"write","active":"1","queue":"0","rejected":"0","completed":"50","size":"4"}
+			]`))
+		case r.Method == "GET" && (r.URL.Path == "/_nodes/hot_threads" || r.URL.Path == "/_nodes/es-node-1/hot_threads"):
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("::: {es-node-1}{id1}{127.0.0.1}\n   Hot threads at 2026-12-16T12:00:00Z, interval=500ms\n   82.4% (412ms out of 500ms) cpu usage by thread 'search[T#1]'\n"))
 		case r.URL.Path == "/_cluster/allocation/explain":
 			if opts.Unassigned == 0 {
 				w.WriteHeader(http.StatusBadRequest)

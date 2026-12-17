@@ -17,6 +17,7 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 		size        int
 		sortExpr    string
 		fieldsCSV   string
+		rawOut      bool
 	)
 
 	cmd := &cobra.Command{
@@ -58,11 +59,18 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if !rawOut {
+				sr.Hits = render.CompactSearchHits(sr.Hits)
+			}
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.stdout, sr)
+				return render.WriteJSON(rt.output(), sr)
 			}
-			_, werr := cmd.OutOrStdout().Write([]byte(render.SearchText(sr, rt.styles())))
+			if rt.shortFlag {
+				_, werr := rt.output().Write([]byte(render.SearchShort(sr, rt.styles())))
+				return werr
+			}
+			_, werr := rt.output().Write([]byte(render.SearchText(sr, rt.styles())))
 			return werr
 		},
 	}
@@ -72,5 +80,6 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 	cmd.Flags().IntVar(&size, "size", 10, "Maximum number of hits to return")
 	cmd.Flags().StringVar(&sortExpr, "sort", "", "Sort expression (e.g. timestamp:desc)")
 	cmd.Flags().StringVar(&fieldsCSV, "fields", "", "Comma-separated _source fields to include")
+	cmd.Flags().BoolVar(&rawOut, "raw", false, "Keep full numeric vector arrays in _source")
 	return cmd
 }

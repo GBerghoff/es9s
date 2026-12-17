@@ -3,16 +3,41 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"runtime/debug"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
+	"github.com/GBerghoff/es9s/internal/render"
 	"github.com/GBerghoff/es9s/internal/tui"
 )
 
 var version = "dev"
+
+func resolveVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int
+}
+
+func (cw *countingWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	cw.n += n
+	return n, err
+}
 
 func newRootCmd(rt *cliRuntime) *cobra.Command {
 	cmd := &cobra.Command{
@@ -20,11 +45,14 @@ func newRootCmd(rt *cliRuntime) *cobra.Command {
 		Short: "Terminal UI and diagnostic CLI for Elasticsearch and OpenSearch",
 		Long: `es9s is a k9s-style terminal UI and read-safe CLI for Elasticsearch (7/8/9)
 and OpenSearch (2/3). Run 'es9s' in a terminal for the interactive UI, or run
-subcommands such as 'es9s doctor --json' for deterministic diagnostics.`,
-		Version:       version,
+subcommands such as 'es9s doctor --short' and 'es9s doctor --json' for structured diagnostics.`,
+		Version:       resolveVersion(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
+		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
+			return rt.validateOutputFlags()
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if !rt.isTTY(rt.stdin) || !rt.isTTY(rt.stdout) {
 				return exitcode.New(
@@ -33,17 +61,24 @@ subcommands such as 'es9s doctor --json' for deterministic diagnostics.`,
 					nil,
 				)
 			}
-			c, _, err := rt.buildClient(cmd)
+			c, resolved, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
 			}
-			prog := tea.NewProgram(tui.NewModel(c, rt.styles()))
+			cfgPath, _ := rt.effectiveConfigPath()
+			prog := tea.NewProgram(tui.NewModel(c, rt.styles(), tui.Options{
+				ConfigPath:  cfgPath,
+				ProfileName: resolved.ProfileName,
+			}))
 			_, err = prog.Run()
 			return err
 		},
 	}
 
-	cmd.SetOut(rt.stdout)
+	cmd.CompletionOptions.HiddenDefaultCmd = true
+	cmd.SetHelpCommand(&cobra.Command{Hidden: true})
+
+	cmd.SetOut(rt.output())
 	cmd.SetErr(rt.stderr)
 	cmd.SetIn(rt.stdin)
 
@@ -54,6 +89,10 @@ subcommands such as 'es9s doctor --json' for deterministic diagnostics.`,
 	rt.registerFlags(cmd)
 	cmd.AddCommand(newDoctorCmd(rt))
 	cmd.AddCommand(newIndicesCmd(rt))
+	cmd.AddCommand(newShardsCmd(rt))
+	cmd.AddCommand(newAliasesCmd(rt))
+	cmd.AddCommand(newNodesCmd(rt))
+	cmd.AddCommand(newTasksCmd(rt))
 	cmd.AddCommand(newExplainCmd(rt))
 	cmd.AddCommand(newInspectCmd(rt))
 	cmd.AddCommand(newQueryCmd(rt))
@@ -64,15 +103,28 @@ subcommands such as 'es9s doctor --json' for deterministic diagnostics.`,
 }
 
 func executeCLI(rt *cliRuntime, args []string) error {
+	cw := &countingWriter{w: rt.stdout}
+	rt.out = cw
+	defer func() { rt.out = nil }()
+
 	cmd := newRootCmd(rt)
 	cmd.SetArgs(args)
 	err := cmd.Execute()
 	if err == nil {
 		return nil
 	}
+
 	var ce *exitcode.CodedError
 	if !errors.As(err, &ce) {
-		return exitcode.New(exitcode.BadRequest, err.Error(), nil)
+		err = exitcode.New(exitcode.BadRequest, err.Error(), nil)
+	}
+
+	if rt.useJSON() && cw.n == 0 && err.Error() != "" {
+		_ = render.WriteJSON(cw, map[string]any{
+			"error":     true,
+			"exit_code": exitcode.CodeOf(err),
+			"message":   redact.SanitizeInline(err.Error()),
+		})
 	}
 	return err
 }
@@ -81,7 +133,7 @@ func main() {
 	rt := defaultRuntime()
 	if err := executeCLI(rt, os.Args[1:]); err != nil {
 		if msg := err.Error(); msg != "" {
-			_, _ = fmt.Fprintln(rt.stderr, msg)
+			_, _ = fmt.Fprintln(rt.stderr, redact.SanitizeInline(msg))
 		}
 		os.Exit(exitcode.CodeOf(err))
 	}

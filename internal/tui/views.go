@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 )
@@ -11,7 +12,7 @@ import (
 func (m Model) renderHeader() string {
 	w := max(20, m.width)
 	st := m.styles
-	s := redact.SanitizeTerminal
+	s := redact.SanitizeInline
 
 	cluster := "connecting..."
 	flavorVer := ""
@@ -46,10 +47,16 @@ func (m Model) renderHeader() string {
 		modeBadge = st.BadgeRW.Render("[RW]")
 	}
 
-	topLine := fmt.Sprintf("%s  %s (%s)  %s  %s  %s  %s  %s  %s",
+	ctxBadge := ""
+	if m.profileName != "" {
+		ctxBadge = "  " + st.Accent.Render("[profile:"+s(m.profileName)+"]")
+	}
+
+	topLine := fmt.Sprintf("%s  %s (%s)%s  %s  %s  %s  %s  %s  %s",
 		st.Title.Render("es9s"),
 		cluster,
 		flavorVer,
+		ctxBadge,
 		modeBadge,
 		st.HealthBadge(status),
 		nodesStr,
@@ -59,8 +66,8 @@ func (m Model) renderHeader() string {
 	)
 
 	// Tab strip.
-	tabs := make([]string, 0, 6)
-	views := []ViewID{ViewDoctor, ViewIndices, ViewShards, ViewNodes, ViewTasks, ViewQuery}
+	tabs := make([]string, 0, 7)
+	views := []ViewID{ViewDoctor, ViewIndices, ViewShards, ViewNodes, ViewTasks, ViewQuery, ViewAliases}
 	for i, v := range views {
 		label := fmt.Sprintf("[%d] %s", i+1, v.String())
 		if v == m.activeView {
@@ -87,19 +94,21 @@ func (m Model) renderHeader() string {
 
 func (m Model) renderFooter() string {
 	st := m.styles
-	s := redact.SanitizeTerminal
+	s := redact.SanitizeInline
 
 	switch m.overlay {
 	case OverlayCommand:
-		return st.Accent.Render(":"+m.commandInput+"_") + "   " + st.Dim.Render("(Enter run | Esc cancel)")
+		return st.Accent.Render(":"+s(m.commandInput)+"_") + "   " + st.Dim.Render("(Enter run | Esc cancel)")
 	case OverlayFilter:
-		return st.Accent.Render("/"+m.filterInput+"_") + "   " + st.Dim.Render("(live filter | Enter keep | Esc clear)")
+		return st.Accent.Render("/"+s(m.filterInput)+"_") + "   " + st.Dim.Render("(live filter | Enter keep | Esc clear)")
 	case OverlayDetail:
 		return st.Dim.Render("[j/k/PgUp/PgDn] scroll  [g/G] top/bottom  [Esc/q] close")
 	case OverlayHelp:
-		return st.Dim.Render("[Esc/?/q] close help")
+		return st.Dim.Render("[j/k/PgUp/PgDn] scroll  [g/G] top/bottom  [Esc/?/q] close")
 	case OverlayConfirmWrite:
 		return st.Warn.Render("[y] confirm write  [n/Esc] cancel")
+	case OverlayProfiles:
+		return st.Dim.Render("[j/k] select  [Enter] switch profile  [Esc/q] cancel")
 	}
 
 	if m.errMsg != "" {
@@ -116,20 +125,24 @@ func (m Model) renderFooter() string {
 func (m Model) viewHints() string {
 	switch m.activeView {
 	case ViewDoctor:
-		return "[1-6] views  [:] cmd  [r] refresh  [?] help  [q] quit"
+		return "[1-7] views  [:] cmd  [c] ctx  [r] refresh  [?] help  [q] quit"
 	case ViewIndices:
 		return "[Enter/d] docs  [m] mappings  [s] settings  [h] shards  [.] system  [/] filter  [o/O] sort"
 	case ViewShards:
 		return "[Enter/e] explain  [u] unassigned-only  [/] filter  [o/O] sort  [?] help"
-	case ViewNodes, ViewTasks:
+	case ViewNodes:
+		return "[Enter/p] thread pools  [t] hot threads  [/] filter  [o/O] sort  [?] help"
+	case ViewTasks:
 		return "[/] filter  [o/O] sort  [r] refresh  [:] cmd  [?] help"
+	case ViewAliases:
+		return "[Enter] jump to index  [d] docs  [m] mappings  [/] filter  [o/O] sort  [?] help"
 	case ViewQuery:
 		if m.queryEditing {
-			return "[EDITING] [Tab] next field  [Ctrl+R] execute  [Esc] finish editing"
+			return "[EDITING] [Tab] next  [Alt+Up/Dn] history  [Ctrl+R] run  [Esc] done"
 		}
-		return "[i] edit  [m] toggle Search/REST  [Ctrl+R] run  [j/k] scroll response  [?] help"
+		return "[i] edit  [m] Search/REST  [Ctrl+R] run  [ [/] ] history  [j/k] scroll  [?] help"
 	default:
-		return "[1-6] views  [:] cmd  [/] filter  [?] help  [q] quit"
+		return "[1-7] views  [:] cmd  [c] ctx  [/] filter  [?] help  [q] quit"
 	}
 }
 
@@ -141,6 +154,8 @@ func (m Model) renderBody(bodyHeight int) string {
 		return m.renderDetailOverlay(bodyHeight)
 	case OverlayConfirmWrite:
 		return m.renderConfirmOverlay(bodyHeight)
+	case OverlayProfiles:
+		return m.renderProfilesOverlay(bodyHeight)
 	}
 
 	switch m.activeView {
@@ -160,9 +175,9 @@ func (m Model) renderBody(bodyHeight int) string {
 		tableRows := make([][]string, 0, len(rows))
 		for _, idx := range rows {
 			tableRows = append(tableRows, []string{
-				idx.Health,
-				idx.Status,
-				redact.SanitizeTerminal(idx.Index),
+				redact.SanitizeInline(idx.Health),
+				redact.SanitizeInline(idx.Status),
+				redact.SanitizeInline(idx.Index),
 				fmt.Sprintf("%d", idx.Primary),
 				fmt.Sprintf("%d", idx.Replica),
 				fmt.Sprintf("%d", idx.DocsCount),
@@ -186,14 +201,14 @@ func (m Model) renderBody(bodyHeight int) string {
 		tableRows := make([][]string, 0, len(rows))
 		for _, sh := range rows {
 			tableRows = append(tableRows, []string{
-				redact.SanitizeTerminal(sh.Index),
+				redact.SanitizeInline(sh.Index),
 				fmt.Sprintf("%d", sh.Shard),
-				sh.PriRep,
-				sh.State,
+				redact.SanitizeInline(sh.PriRep),
+				redact.SanitizeInline(sh.State),
 				fmt.Sprintf("%d", sh.Docs),
 				render.FormatBytes(sh.StoreBytes),
-				redact.SanitizeTerminal(sh.Node),
-				redact.SanitizeTerminal(sh.UnassignedReason),
+				redact.SanitizeInline(sh.Node),
+				redact.SanitizeInline(sh.UnassignedReason),
 			})
 		}
 		return renderTable(cols, tableRows, m.tableStates[ViewShards], m.width, bodyHeight, m.styles)
@@ -219,9 +234,9 @@ func (m Model) renderBody(bodyHeight int) string {
 				master = "*"
 			}
 			tableRows = append(tableRows, []string{
-				redact.SanitizeTerminal(n.Name),
-				redact.SanitizeTerminal(n.IP),
-				redact.SanitizeTerminal(n.Role),
+				redact.SanitizeInline(n.Name),
+				redact.SanitizeInline(n.IP),
+				redact.SanitizeInline(n.Role),
 				master,
 				fmt.Sprintf("%.0f", n.CPUPercent),
 				fmt.Sprintf("%.2f", n.Load1m),
@@ -246,30 +261,57 @@ func (m Model) renderBody(bodyHeight int) string {
 		tableRows := make([][]string, 0, len(rows))
 		for _, t := range rows {
 			tableRows = append(tableRows, []string{
-				redact.SanitizeTerminal(t.Node),
-				redact.SanitizeTerminal(t.Action),
-				redact.SanitizeTerminal(t.Type),
-				redact.SanitizeTerminal(t.RunningTime),
-				redact.SanitizeTerminal(t.TaskID),
-				redact.SanitizeTerminal(t.Description),
+				redact.SanitizeInline(t.Node),
+				redact.SanitizeInline(t.Action),
+				redact.SanitizeInline(t.Type),
+				redact.SanitizeInline(t.RunningTime),
+				redact.SanitizeInline(t.TaskID),
+				redact.SanitizeInline(t.Description),
 			})
 		}
 		return renderTable(cols, tableRows, m.tableStates[ViewTasks], m.width, bodyHeight, m.styles)
 
 	case ViewQuery:
 		return m.renderQueryView(bodyHeight)
+
+	case ViewAliases:
+		rows := m.filteredAliases()
+		cols := []Column{
+			{Title: "ALIAS", MinWidth: 18, Weight: 3},
+			{Title: "INDEX", MinWidth: 20, Weight: 3},
+			{Title: "WRITE", MinWidth: 6, Weight: 0},
+			{Title: "FILTER", MinWidth: 6, Weight: 0},
+			{Title: "IDX_ROUTE", MinWidth: 10, Weight: 1},
+			{Title: "SRCH_ROUTE", MinWidth: 10, Weight: 1},
+		}
+		tableRows := make([][]string, 0, len(rows))
+		for _, a := range rows {
+			wr := "no"
+			if a.IsWriteIndex {
+				wr = "yes"
+			}
+			flt := "no"
+			if a.HasFilter {
+				flt = "yes"
+			}
+			tableRows = append(tableRows, []string{
+				redact.SanitizeInline(a.Alias),
+				redact.SanitizeInline(a.Index),
+				wr,
+				flt,
+				redact.SanitizeInline(a.RoutingIndex),
+				redact.SanitizeInline(a.RoutingSearch),
+			})
+		}
+		return renderTable(cols, tableRows, m.tableStates[ViewAliases], m.width, bodyHeight, m.styles)
 	}
 	return ""
 }
 
-func (m Model) renderDoctorView(bodyHeight int) string {
+func (m Model) doctorLines() []string {
 	if m.doctorRep == nil {
-		if m.loading {
-			return m.styles.Dim.Render("Fetching cluster diagnostics...")
-		}
-		return m.styles.Dim.Render("No diagnostics loaded yet. Press r to refresh.")
+		return nil
 	}
-
 	text := render.DoctorText(m.doctorRep, m.styles)
 	if f := strings.ToLower(strings.TrimSpace(m.currentFilter())); f != "" {
 		lines := strings.Split(text, "\n")
@@ -281,8 +323,24 @@ func (m Model) renderDoctorView(bodyHeight int) string {
 		}
 		text = strings.Join(filtered, "\n")
 	}
+	trimmed := strings.TrimRight(text, "\n")
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
 
-	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+func (m Model) renderDoctorView(bodyHeight int) string {
+	if m.doctorRep == nil {
+		if m.loading {
+			return m.styles.Dim.Render("Fetching cluster diagnostics...")
+		}
+		return m.styles.Dim.Render("No diagnostics loaded yet. Press r to refresh.")
+	}
+	lines := m.doctorLines()
+	if len(lines) == 0 {
+		return m.styles.Dim.Render("(no matching lines)")
+	}
 	return sliceScrollableLines(lines, m.doctorScroll, bodyHeight)
 }
 
@@ -294,7 +352,13 @@ func (m Model) renderQueryView(bodyHeight int) string {
 	if m.queryRestMode {
 		modeLabel = "REST Request"
 	}
-	fmt.Fprintf(&b, "%s %s\n", st.Section.Render("MODE:"), st.Accent.Render(modeLabel))
+	histLabel := ""
+	if len(m.queryHistory) > 0 && m.queryHistoryIdx >= 0 && m.queryHistoryIdx < len(m.queryHistory) {
+		histLabel = "  " + st.Dim.Render(fmt.Sprintf("(history %d/%d)", m.queryHistoryIdx+1, len(m.queryHistory)))
+	} else if len(m.queryHistory) > 0 {
+		histLabel = "  " + st.Dim.Render(fmt.Sprintf("(history %d)", len(m.queryHistory)))
+	}
+	fmt.Fprintf(&b, "%s %s%s\n", st.Section.Render("MODE:"), st.Accent.Render(modeLabel), histLabel)
 
 	if !m.queryRestMode {
 		b.WriteString(m.renderInputLine(0, "Index:", m.queryIndex))
@@ -336,10 +400,10 @@ func (m Model) renderInputLine(fieldIdx int, label, val string) string {
 	if active {
 		lbl = st.SelectedRow.Render(fmt.Sprintf("%-8s", label))
 	}
-	return fmt.Sprintf("%s%s %s%s\n", prefix, lbl, redact.SanitizeTerminal(val), cursor)
+	return fmt.Sprintf("%s%s %s%s\n", prefix, lbl, redact.SanitizeInline(val), cursor)
 }
 
-func (m Model) renderHelpOverlay(bodyHeight int) string {
+func (m Model) helpLines() []string {
 	st := m.styles
 	var b strings.Builder
 	b.WriteString(st.Title.Render("Keybindings") + "\n\n")
@@ -351,14 +415,17 @@ func (m Model) renderHelpOverlay(bodyHeight int) string {
 	for _, r := range viewHelpRows {
 		fmt.Fprintf(&b, "  %-22s %s\n", st.Key.Render(r.Key), r.Desc)
 	}
-	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
-	return sliceScrollableLines(lines, 0, bodyHeight)
+	return strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
+}
+
+func (m Model) renderHelpOverlay(bodyHeight int) string {
+	return sliceScrollableLines(m.helpLines(), m.helpScroll, bodyHeight)
 }
 
 func (m Model) renderDetailOverlay(bodyHeight int) string {
 	st := m.styles
 	var b strings.Builder
-	b.WriteString(st.Title.Render(redact.SanitizeTerminal(m.detailTitle)) + "\n")
+	b.WriteString(st.Title.Render(redact.SanitizeInline(m.detailTitle)) + "\n")
 	b.WriteString(st.Divider.Render(strings.Repeat("-", max(0, m.width))) + "\n")
 	respHeight := max(1, bodyHeight-2)
 	b.WriteString(sliceScrollableLines(m.detailLines, m.detailScroll, respHeight))
@@ -367,16 +434,51 @@ func (m Model) renderDetailOverlay(bodyHeight int) string {
 
 func (m Model) renderConfirmOverlay(bodyHeight int) string {
 	st := m.styles
+	s := redact.SanitizeInline
 	var b strings.Builder
 	b.WriteString(st.Warn.Render("Confirm Write Request") + "\n\n")
-	fmt.Fprintf(&b, "  Method: %s\n", redact.SanitizeTerminal(m.pendingMethod))
-	fmt.Fprintf(&b, "  Path:   %s\n", redact.SanitizeTerminal(m.pendingPath))
+	fmt.Fprintf(&b, "  Method: %s\n", s(m.pendingMethod))
+	fmt.Fprintf(&b, "  Path:   %s\n", s(m.pendingPath))
 	if strings.TrimSpace(m.pendingBody) != "" {
-		fmt.Fprintf(&b, "  Body:   %s\n", render.Truncate(redact.SanitizeTerminal(m.pendingBody), max(20, m.width-14)))
+		fmt.Fprintf(&b, "  Body:   %s\n", render.Truncate(s(m.pendingBody), max(20, m.width-14)))
 	}
 	b.WriteString("\nPress [y] to execute or [n]/[Esc] to cancel.\n")
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
 	return sliceScrollableLines(lines, 0, bodyHeight)
+}
+
+func (m Model) renderProfilesOverlay(bodyHeight int) string {
+	st := m.styles
+	s := redact.SanitizeInline
+	var b strings.Builder
+	b.WriteString(st.Title.Render("Profiles / Contexts") + "\n")
+	if m.configPath != "" {
+		b.WriteString(st.Dim.Render(s(m.configPath)) + "\n")
+	}
+	b.WriteString(st.Divider.Render(strings.Repeat("-", max(0, m.width))) + "\n")
+
+	if len(m.profileList) == 0 {
+		b.WriteString(st.Dim.Render("No saved profiles found. Run 'es9s profile add <name> --url ...' to add one.") + "\n")
+		return b.String()
+	}
+
+	cols := []Column{
+		{Title: "CUR", MinWidth: 3, Weight: 0},
+		{Title: "PROFILE", MinWidth: 16, Weight: 2},
+		{Title: "URL", MinWidth: 28, Weight: 4},
+		{Title: "AUTH", MinWidth: 10, Weight: 1},
+	}
+	rows := make([][]string, 0, len(m.profileList))
+	for _, p := range m.profileList {
+		cur := ""
+		if p.Active {
+			cur = "*"
+		}
+		rows = append(rows, []string{cur, s(p.Name), s(p.URL), s(p.AuthKind)})
+	}
+	ts := TableState{Selected: m.profileSel}
+	b.WriteString(renderTable(cols, rows, ts, m.width, max(3, bodyHeight-3), st))
+	return b.String()
 }
 
 func sliceScrollableLines(lines []string, offset, height int) string {
@@ -420,5 +522,5 @@ func matchesFilter(filter string, fields ...string) bool {
 }
 
 func isSystemIndex(name string) bool {
-	return strings.HasPrefix(name, ".")
+	return client.IsSystemIndex(name)
 }

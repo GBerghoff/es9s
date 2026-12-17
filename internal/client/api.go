@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -166,10 +168,33 @@ func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, erro
 	return out, nil
 }
 
+func catNodesPath(useClusterManager bool) string {
+	col := "master"
+	if useClusterManager {
+		col = "cluster_manager"
+	}
+	return "/_cat/nodes?format=json&bytes=b&h=name,ip,node.role," + col + ",cpu,load_1m,heap.percent,ram.percent,disk.used_percent,disk.avail,disk.total"
+}
+
+func isCatNodesMasterError(status int, body []byte, err error) bool {
+	if status != http.StatusBadRequest {
+		var ce *exitcode.CodedError
+		if !errors.As(err, &ce) || ce == nil || ce.Code != exitcode.BadRequest {
+			return false
+		}
+	}
+	return strings.Contains(strings.ToLower(string(body)), "master") ||
+		strings.Contains(strings.ToLower(err.Error()), "master")
+}
+
 // CatNodes queries `/_cat/nodes` across Elasticsearch and OpenSearch clusters.
 func (c *Client) CatNodes(ctx context.Context) ([]NodeInfo, error) {
-	path := "/_cat/nodes?format=json&bytes=b&h=name,ip,node.role,master,cpu,load_1m,heap.percent,ram.percent,disk.used_percent,disk.avail,disk.total"
-	_, body, err := c.Do(ctx, "GET", path, nil)
+	useCM := c.useClusterManager.Load()
+	status, body, err := c.Do(ctx, "GET", catNodesPath(useCM), nil)
+	if err != nil && !useCM && isCatNodesMasterError(status, body, err) {
+		c.useClusterManager.Store(true)
+		_, body, err = c.Do(ctx, "GET", catNodesPath(true), nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +204,7 @@ func (c *Client) CatNodes(ctx context.Context) ([]NodeInfo, error) {
 		IP              FlexString `json:"ip"`
 		NodeRole        FlexString `json:"node.role"`
 		Master          FlexString `json:"master"`
+		ClusterManager  FlexString `json:"cluster_manager"`
 		CPU             FlexString `json:"cpu"`
 		Load1m          FlexString `json:"load_1m"`
 		HeapPercent     FlexString `json:"heap.percent"`
@@ -193,11 +219,13 @@ func (c *Client) CatNodes(ctx context.Context) ([]NodeInfo, error) {
 
 	out := make([]NodeInfo, 0, len(rows))
 	for _, r := range rows {
+		isMaster := strings.TrimSpace(string(r.Master)) == "*" ||
+			strings.TrimSpace(string(r.ClusterManager)) == "*"
 		out = append(out, NodeInfo{
 			Name:            string(r.Name),
 			IP:              string(r.IP),
 			Role:            string(r.NodeRole),
-			Master:          strings.TrimSpace(string(r.Master)) == "*",
+			Master:          isMaster,
 			CPUPercent:      parseFloat64(r.CPU),
 			Load1m:          parseFloat64(r.Load1m),
 			HeapPercent:     parseFloat64(r.HeapPercent),
@@ -311,7 +339,7 @@ func (c *Client) AllocationExplain(ctx context.Context, req *ExplainRequest) (*A
 	if status == 400 && strings.Contains(strings.ToLower(string(respBytes)), "unable to find any unassigned shards") {
 		return nil, ErrNoUnassignedShards
 	}
-	if err := mapHTTPError(status, respBytes, "/_cluster/allocation/explain"); err != nil {
+	if err := c.mapHTTPError(status, respBytes, "/_cluster/allocation/explain"); err != nil {
 		return nil, err
 	}
 
@@ -484,8 +512,217 @@ func (c *Client) RawRequest(ctx context.Context, method, path string, body []byt
 		Headers:    hdrs,
 		Body:       respBytes,
 	}
-	if err := mapHTTPError(status, respBytes, p); err != nil {
+	if err := c.mapHTTPError(status, respBytes, p); err != nil {
 		return res, err
 	}
 	return res, nil
+}
+
+// CatAliases queries `/_cat/aliases` and optionally filters by glob or substring pattern.
+func (c *Client) CatAliases(ctx context.Context, pattern string) ([]AliasInfo, error) {
+	reqPath := "/_cat/aliases?format=json&h=alias,index,filter,routing.index,routing.search,is_write_index"
+	_, body, err := c.Do(ctx, "GET", reqPath, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var rows []struct {
+		Alias         FlexString `json:"alias"`
+		Index         FlexString `json:"index"`
+		Filter        FlexString `json:"filter"`
+		RoutingIndex  FlexString `json:"routing.index"`
+		RoutingSearch FlexString `json:"routing.search"`
+		IsWriteIndex  FlexString `json:"is_write_index"`
+	}
+	if err := json.Unmarshal(body, &rows); err != nil {
+		return nil, exitcode.New(exitcode.BadRequest, "decode _cat/aliases response", err)
+	}
+
+	pat := strings.TrimSpace(pattern)
+	hasGlob := strings.ContainsAny(pat, "*?[")
+	if hasGlob {
+		if _, merr := path.Match(pat, ""); merr != nil {
+			return nil, exitcode.New(exitcode.BadRequest, "invalid alias --pattern glob", merr)
+		}
+	}
+
+	out := make([]AliasInfo, 0, len(rows))
+	for _, r := range rows {
+		aliasName := strings.TrimSpace(string(r.Alias))
+		indexName := strings.TrimSpace(string(r.Index))
+		if pat != "" {
+			if hasGlob {
+				matched, _ := path.Match(pat, aliasName)
+				if !matched {
+					continue
+				}
+			} else if !strings.Contains(strings.ToLower(aliasName), strings.ToLower(pat)) {
+				continue
+			}
+		}
+
+		flt := normalizeCatDash(string(r.Filter))
+		out = append(out, AliasInfo{
+			Alias:         aliasName,
+			Index:         indexName,
+			IsWriteIndex:  strings.EqualFold(strings.TrimSpace(string(r.IsWriteIndex)), "true"),
+			HasFilter:     flt != "",
+			RoutingIndex:  normalizeCatDash(string(r.RoutingIndex)),
+			RoutingSearch: normalizeCatDash(string(r.RoutingSearch)),
+		})
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Alias != out[j].Alias {
+			return out[i].Alias < out[j].Alias
+		}
+		return out[i].Index < out[j].Index
+	})
+	return out, nil
+}
+
+func normalizeCatDash(s string) string {
+	v := strings.TrimSpace(s)
+	if v == "-" {
+		return ""
+	}
+	return v
+}
+
+// CatThreadPool queries `/_cat/thread_pool` and sorts rejecting/queued pools first.
+func (c *Client) CatThreadPool(ctx context.Context, node string) ([]ThreadPoolInfo, error) {
+	reqPath := "/_cat/thread_pool?format=json&h=node_name,name,active,queue,rejected,completed,size"
+	_, body, err := c.Do(ctx, "GET", reqPath, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var rows []struct {
+		NodeName  FlexString `json:"node_name"`
+		Name      FlexString `json:"name"`
+		Active    FlexString `json:"active"`
+		Queue     FlexString `json:"queue"`
+		Rejected  FlexString `json:"rejected"`
+		Completed FlexString `json:"completed"`
+		Size      FlexString `json:"size"`
+	}
+	if err := json.Unmarshal(body, &rows); err != nil {
+		return nil, exitcode.New(exitcode.BadRequest, "decode _cat/thread_pool response", err)
+	}
+
+	nodeFilter := strings.TrimSpace(node)
+	out := make([]ThreadPoolInfo, 0, len(rows))
+	for _, r := range rows {
+		n := strings.TrimSpace(string(r.NodeName))
+		if nodeFilter != "" && !strings.EqualFold(n, nodeFilter) {
+			continue
+		}
+		out = append(out, ThreadPoolInfo{
+			NodeName:  n,
+			Name:      strings.TrimSpace(string(r.Name)),
+			Active:    parseInt64(r.Active),
+			Queue:     parseInt64(r.Queue),
+			Rejected:  parseInt64(r.Rejected),
+			Completed: parseInt64(r.Completed),
+			Size:      parseInt64(r.Size),
+		})
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Rejected != out[j].Rejected {
+			return out[i].Rejected > out[j].Rejected
+		}
+		if out[i].Queue != out[j].Queue {
+			return out[i].Queue > out[j].Queue
+		}
+		if out[i].Active != out[j].Active {
+			return out[i].Active > out[j].Active
+		}
+		if out[i].NodeName != out[j].NodeName {
+			return out[i].NodeName < out[j].NodeName
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+// NodeHotThreads queries `/_nodes/hot_threads` (or `/_nodes/<node>/hot_threads`).
+func (c *Client) NodeHotThreads(ctx context.Context, node string) (*HotThreadsResult, error) {
+	reqPath := "/_nodes/hot_threads"
+	if n := strings.TrimSpace(node); n != "" {
+		reqPath = "/_nodes/" + url.PathEscape(n) + "/hot_threads"
+	}
+
+	status, _, respBytes, _, err := c.doHTTPWithAccept(ctx, "GET", reqPath, nil, "text/plain, application/json;q=0.5")
+	if err != nil {
+		return nil, err
+	}
+	if err := c.mapHTTPError(status, respBytes, reqPath); err != nil {
+		return nil, err
+	}
+
+	raw := strings.TrimRight(string(respBytes), "\r\n")
+	return &HotThreadsResult{
+		Raw:      raw,
+		Sections: parseHotThreads(raw),
+	}, nil
+}
+
+func parseHotThreads(raw string) []HotThreadSection {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var sections []HotThreadSection
+	var current *HotThreadSection
+	var bodyLines []string
+
+	flush := func() {
+		if current == nil {
+			return
+		}
+		current.Body = strings.TrimSpace(strings.Join(bodyLines, "\n"))
+		sections = append(sections, *current)
+	}
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, ":::") {
+			flush()
+			current = &HotThreadSection{
+				Node:   extractHotThreadNode(trimmed),
+				Header: trimmed,
+			}
+			bodyLines = nil
+			continue
+		}
+		if current == nil {
+			if trimmed == "" {
+				continue
+			}
+			current = &HotThreadSection{Header: "hot_threads"}
+		}
+		bodyLines = append(bodyLines, line)
+	}
+	flush()
+	return sections
+}
+
+func extractHotThreadNode(header string) string {
+	rest := strings.TrimSpace(strings.TrimPrefix(header, ":::"))
+	if strings.HasPrefix(rest, "{") {
+		if end := strings.IndexByte(rest, '}'); end > 1 {
+			return strings.TrimSpace(rest[1:end])
+		}
+	}
+	if strings.HasPrefix(rest, "[") {
+		if end := strings.IndexByte(rest, ']'); end > 1 {
+			return strings.TrimSpace(rest[1:end])
+		}
+	}
+	fields := strings.Fields(rest)
+	if len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
 }

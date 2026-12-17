@@ -1,4 +1,4 @@
-// Package exitcode defines semantic CLI exit codes and coded errors.
+// Package exitcode defines CLI exit codes and coded errors.
 package exitcode
 
 import (
@@ -21,7 +21,7 @@ const (
 	BadRequest = 5
 )
 
-// CodedError carries a semantic exit code alongside a human-readable message.
+// CodedError carries a CLI exit code alongside a human-readable message.
 type CodedError struct {
 	Code    int
 	Message string
@@ -62,14 +62,14 @@ func New(code int, msg string, err error) *CodedError {
 	}
 }
 
-// CodeOf extracts the semantic exit code from err, returning OK for nil
-// and 1 for non-coded errors.
+// CodeOf extracts the exit code from err, returning OK for nil
+// and Warning (1) for non-coded errors.
 func CodeOf(err error) int {
 	if err == nil {
 		return OK
 	}
 	var ce *CodedError
-	if errors.As(err, &ce) {
+	if errors.As(err, &ce) && ce != nil {
 		return ce.Code
 	}
 	return Warning

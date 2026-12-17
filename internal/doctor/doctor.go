@@ -11,7 +11,20 @@ import (
 	"github.com/GBerghoff/es9s/internal/exitcode"
 )
 
-const maxExplainGroups = 5
+const (
+	maxExplainGroups           = 5
+	minGreenHighDiskAvailBytes = int64(200) << 30
+)
+
+// Snapshot holds pre-fetched cluster telemetry passed to DiagnoseSnapshot.
+type Snapshot struct {
+	Info      *client.ClusterInfo
+	Health    *client.ClusterHealth
+	Nodes     []client.NodeInfo
+	NodesErr  error
+	Shards    []client.ShardInfo
+	ShardsErr error
+}
 
 // ClusterSummary aggregates high-level cluster capacity and shard state.
 type ClusterSummary struct {
@@ -50,57 +63,129 @@ type unassignedGroup struct {
 
 // Diagnose inspects cluster health, node resources, and unassigned shards to produce a Report.
 func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
+	if c == nil {
+		return nil, errors.New("cluster client is nil")
+	}
 	info, err := c.Info(ctx)
 	if err != nil {
-		return nil, err
+		if exitcode.CodeOf(err) == exitcode.Auth {
+			info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
+		} else {
+			return nil, err
+		}
 	}
 	health, err := c.Health(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	clusterName := health.ClusterName
+	nodes, nodesErr := c.CatNodes(ctx)
+	if nodesErr != nil && exitcode.CodeOf(nodesErr) == exitcode.Connection {
+		return nil, nodesErr
+	}
+
+	shards, shardsErr := c.CatShards(ctx, "")
+	if shardsErr != nil && exitcode.CodeOf(shardsErr) == exitcode.Connection {
+		return nil, shardsErr
+	}
+
+	return DiagnoseSnapshot(ctx, c, Snapshot{
+		Info:      info,
+		Health:    health,
+		Nodes:     nodes,
+		NodesErr:  nodesErr,
+		Shards:    shards,
+		ShardsErr: shardsErr,
+	})
+}
+
+// DiagnoseSnapshot builds a diagnostic Report from pre-fetched cluster state.
+func DiagnoseSnapshot(ctx context.Context, c *client.Client, snap Snapshot) (*Report, error) {
+	if snap.Health == nil {
+		return nil, errors.New("cluster health is required")
+	}
+	info := snap.Info
+	if info == nil {
+		info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
+	}
+	flavor := info.Flavor
+	if flavor == "" {
+		flavor = client.FlavorUnknown
+	}
+
+	clusterName := snap.Health.ClusterName
 	if clusterName == "" {
 		clusterName = info.ClusterName
 	}
+	status := strings.ToLower(strings.TrimSpace(snap.Health.Status))
 
 	rep := &Report{
 		ClusterName: clusterName,
-		Flavor:      info.Flavor,
+		Flavor:      flavor,
 		Version:     info.Version,
-		Status:      health.Status,
+		Status:      status,
 		Summary: ClusterSummary{
-			Nodes:               health.NumberOfNodes,
-			DataNodes:           health.NumberOfDataNodes,
-			ActivePrimaryShards: health.ActivePrimaryShards,
-			ActiveShards:        health.ActiveShards,
-			RelocatingShards:    health.RelocatingShards,
-			InitializingShards:  health.InitializingShards,
-			UnassignedShards:    health.UnassignedShards,
-			DelayedShards:       health.DelayedUnassignedShards,
-			PendingTasks:        health.NumberOfPendingTasks,
+			Nodes:               snap.Health.NumberOfNodes,
+			DataNodes:           snap.Health.NumberOfDataNodes,
+			ActivePrimaryShards: snap.Health.ActivePrimaryShards,
+			ActiveShards:        snap.Health.ActiveShards,
+			RelocatingShards:    snap.Health.RelocatingShards,
+			InitializingShards:  snap.Health.InitializingShards,
+			UnassignedShards:    snap.Health.UnassignedShards,
+			DelayedShards:       snap.Health.DelayedUnassignedShards,
+			PendingTasks:        snap.Health.NumberOfPendingTasks,
 		},
 		Findings: []Finding{},
 	}
 
-	nodes, nerr := c.CatNodes(ctx)
-	if nerr != nil {
-		if exitcode.CodeOf(nerr) == exitcode.Connection {
-			return nil, nerr
+	if snap.NodesErr != nil {
+		if exitcode.CodeOf(snap.NodesErr) == exitcode.Connection {
+			return nil, snap.NodesErr
 		}
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query _cat/nodes: %v", nerr))
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query _cat/nodes: %v", snap.NodesErr))
 	} else {
-		rep.Findings = append(rep.Findings, checkNodeResources(nodes, &rep.Summary)...)
+		rep.Findings = append(rep.Findings, checkNodeResources(snap.Nodes, status, &rep.Summary)...)
 	}
 
-	shards, serr := c.CatShards(ctx, "")
-	if serr != nil {
-		if exitcode.CodeOf(serr) == exitcode.Connection {
-			return nil, serr
+	if snap.ShardsErr != nil {
+		if exitcode.CodeOf(snap.ShardsErr) == exitcode.Connection {
+			return nil, snap.ShardsErr
 		}
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query _cat/shards: %v", serr))
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query _cat/shards: %v", snap.ShardsErr))
 	}
 
+	if err := explainUnassignedShards(ctx, c, snap.Health, snap.Shards, rep); err != nil {
+		return nil, err
+	}
+
+	if rep.Status == "red" && !hasSeverity(rep.Findings, SeverityCritical) {
+		rep.Findings = append(rep.Findings, Finding{
+			Code:        "CLUSTER_RED_UNASSIGNED_PRIMARIES",
+			Severity:    SeverityCritical,
+			Title:       "Cluster is RED due to unavailable primary shards",
+			Explanation: fmt.Sprintf("Cluster reports %d unassigned shard(s), %d initializing shard(s).", snap.Health.UnassignedShards, snap.Health.InitializingShards),
+			Fix:         "Run 'es9s shards --unassigned' and 'es9s explain' to locate missing primary shards.",
+			ShardCount:  snap.Health.UnassignedShards,
+		})
+	} else if rep.Status == "yellow" && len(rep.Findings) == 0 {
+		rep.Findings = append(rep.Findings, Finding{
+			Code:        "CLUSTER_YELLOW_RECOVERING",
+			Severity:    SeverityWarning,
+			Title:       "Cluster is YELLOW",
+			Explanation: fmt.Sprintf("%d unassigned, %d initializing, %d relocating shards.", snap.Health.UnassignedShards, snap.Health.InitializingShards, snap.Health.RelocatingShards),
+			Fix:         "Inspect active shard states with 'es9s shards'.",
+			ShardCount:  snap.Health.UnassignedShards + snap.Health.InitializingShards,
+		})
+	}
+
+	rep.ExitCode = computeExitCode(rep)
+	return rep, nil
+}
+
+func explainUnassignedShards(ctx context.Context, c *client.Client, health *client.ClusterHealth, shards []client.ShardInfo, rep *Report) error {
+	if c == nil {
+		return nil
+	}
 	groups := groupUnassignedShards(shards)
 	if len(groups) > 0 {
 		explainFindings := make([]Finding, 0, len(groups))
@@ -117,7 +202,7 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 					continue
 				}
 				if exitcode.CodeOf(eerr) == exitcode.Connection {
-					return nil, eerr
+					return eerr
 				}
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("allocation explain failed for %s[%d]: %v", g.Index, g.SampleShard, eerr))
 				continue
@@ -128,42 +213,27 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("inspected first %d of %d unassigned shard groups; run 'es9s explain --index <name>' for others", maxExplainGroups, len(groups)))
 		}
 		rep.Findings = append(rep.Findings, mergeFindings(explainFindings)...)
-	} else if health.UnassignedShards > 0 {
+		return nil
+	}
+
+	if health.UnassignedShards > 0 {
 		exp, eerr := c.AllocationExplain(ctx, nil)
 		if eerr == nil && exp != nil {
 			rep.Findings = append(rep.Findings, TranslateExplain(exp, health.NumberOfDataNodes, health.UnassignedShards, []string{exp.Index}))
 		} else if eerr != nil && !errors.Is(eerr, client.ErrNoUnassignedShards) {
+			if exitcode.CodeOf(eerr) == exitcode.Connection {
+				return eerr
+			}
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("allocation explain unavailable: %v", eerr))
 		}
 	}
-
-	if rep.Status == "red" && !hasSeverity(rep.Findings, SeverityCritical) {
-		rep.Findings = append(rep.Findings, Finding{
-			Code:        "CLUSTER_RED_UNASSIGNED_PRIMARIES",
-			Severity:    SeverityCritical,
-			Title:       "Cluster is RED due to unavailable primary shards",
-			Explanation: fmt.Sprintf("Cluster reports %d unassigned shard(s), %d initializing shard(s).", health.UnassignedShards, health.InitializingShards),
-			Fix:         "Run 'es9s shards --unassigned' and 'es9s explain' to locate missing primary shards.",
-			ShardCount:  health.UnassignedShards,
-		})
-	} else if rep.Status == "yellow" && len(rep.Findings) == 0 {
-		rep.Findings = append(rep.Findings, Finding{
-			Code:        "CLUSTER_YELLOW_RECOVERING",
-			Severity:    SeverityWarning,
-			Title:       "Cluster is YELLOW",
-			Explanation: fmt.Sprintf("%d unassigned, %d initializing, %d relocating shards.", health.UnassignedShards, health.InitializingShards, health.RelocatingShards),
-			Fix:         "Inspect active shard states with 'es9s shards'.",
-			ShardCount:  health.UnassignedShards + health.InitializingShards,
-		})
-	}
-
-	rep.ExitCode = computeExitCode(rep)
-	return rep, nil
+	return nil
 }
 
-func checkNodeResources(nodes []client.NodeInfo, summary *ClusterSummary) []Finding {
+func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *ClusterSummary) []Finding {
 	var floodNodes, highNodes, lowNodes []string
 	var critHeapNodes, highHeapNodes []string
+	allHighNodesHaveHeadroom := true
 
 	for _, n := range nodes {
 		if n.HeapPercent > summary.MaxHeapPercent {
@@ -178,6 +248,9 @@ func checkNodeResources(nodes []client.NodeInfo, summary *ClusterSummary) []Find
 			floodNodes = append(floodNodes, n.Name)
 		case n.DiskUsedPercent >= 90:
 			highNodes = append(highNodes, n.Name)
+			if n.DiskAvailBytes < minGreenHighDiskAvailBytes {
+				allHighNodesHaveHeadroom = false
+			}
 		case n.DiskUsedPercent >= 85:
 			lowNodes = append(lowNodes, n.Name)
 		}
@@ -204,9 +277,13 @@ func checkNodeResources(nodes []client.NodeInfo, summary *ClusterSummary) []Find
 	}
 	if len(highNodes) > 0 {
 		sort.Strings(highNodes)
+		sev := SeverityCritical
+		if strings.EqualFold(clusterStatus, "green") && allHighNodesHaveHeadroom {
+			sev = SeverityWarning
+		}
 		out = append(out, Finding{
 			Code:        "DISK_HIGH_WATERMARK",
-			Severity:    SeverityCritical,
+			Severity:    sev,
 			Title:       "Node disk usage exceeded 90% high watermark",
 			Explanation: fmt.Sprintf("Nodes (%s) are >= 90%% disk used (max %.1f%%). Cluster will attempt to relocate shards off these nodes.", strings.Join(highNodes, ", "), summary.MaxDiskUsedPercent),
 			Fix:         "Free disk space, delete stale indices, or expand storage on affected nodes.",
@@ -242,7 +319,7 @@ func checkNodeResources(nodes []client.NodeInfo, summary *ClusterSummary) []Find
 			Severity:    SeverityWarning,
 			Title:       "Node JVM heap usage is elevated (>= 85%)",
 			Explanation: fmt.Sprintf("Nodes (%s) reached %.0f%% JVM heap, leaving narrow headroom before GC throttling.", strings.Join(highHeapNodes, ", "), summary.MaxHeapPercent),
-			Fix:         "Inspect running search tasks ('es9s req GET /_tasks?detailed=true') and shard counts.",
+			Fix:         "Inspect running search tasks ('es9s tasks') and shard counts.",
 			Nodes:       highHeapNodes,
 		})
 	}

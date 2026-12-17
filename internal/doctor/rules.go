@@ -77,8 +77,8 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 		}
 	}
 
-	switch {
-	case lowerDecider == "same_shard":
+	switch lowerDecider {
+	case "same_shard":
 		if dataNodes <= 1 {
 			return Finding{
 				Code:        "SINGLE_NODE_REPLICA",
@@ -104,7 +104,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			RawDecider:  decider,
 		}
 
-	case lowerDecider == "disk_threshold":
+	case "disk_threshold":
 		sev := SeverityWarning
 		if exp.Primary || strings.Contains(lowerExpl, "flood") || strings.Contains(lowerExpl, "high disk") {
 			sev = SeverityCritical
@@ -121,7 +121,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			RawDecider:  decider,
 		}
 
-	case lowerDecider == "max_retry":
+	case "max_retry":
 		sev := SeverityWarning
 		if exp.Primary {
 			sev = SeverityCritical
@@ -142,7 +142,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			RawDecider:  decider,
 		}
 
-	case lowerDecider == "data_tier" || lowerDecider == "filter" || lowerDecider == "awareness":
+	case "data_tier", "filter", "awareness":
 		sev := SeverityWarning
 		if exp.Primary {
 			sev = SeverityCritical
@@ -159,7 +159,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			RawDecider:  decider,
 		}
 
-	case lowerDecider == "node_version":
+	case "node_version":
 		sev := SeverityWarning
 		if exp.Primary {
 			sev = SeverityCritical
@@ -176,7 +176,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			RawDecider:  decider,
 		}
 
-	case lowerDecider == "shards_limit":
+	case "shards_limit":
 		sev := SeverityWarning
 		if exp.Primary {
 			sev = SeverityCritical

@@ -6,41 +6,68 @@ import (
 	"strings"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
 )
 
-var safePostSingleSegments = map[string]bool{
-	"_search":     true,
-	"_msearch":    true,
-	"_count":      true,
-	"_explain":    true,
-	"_sql":        true,
-	"_ppl":        true,
-	"_analyze":    true,
-	"_field_caps": true,
+var safePostRootEndpoints = map[string]bool{
+	"_search":        true,
+	"_msearch":       true,
+	"_count":         true,
+	"_sql":           true,
+	"_ppl":           true,
+	"_query":         true,
+	"_analyze":       true,
+	"_field_caps":    true,
+	"_rank_eval":     true,
+	"_search_shards": true,
+	"_terms_enum":    true,
 }
 
-var unsafeSegments = map[string]bool{
-	"_delete_by_query": true,
-	"_update_by_query": true,
-	"_reindex":         true,
-	"_bulk":            true,
-	"_doc":             true,
-	"_update":          true,
-	"_refresh":         true,
-	"_flush":           true,
-	"_forcemerge":      true,
-	"_close":           true,
-	"_open":            true,
-	"_rollover":        true,
-	"_shrink":          true,
-	"_split":           true,
-	"_clone":           true,
+var safePostTwoClusterEndpoints = map[string]bool{
+	"_search/template":        true,
+	"_msearch/template":       true,
+	"_render/search_template": true,
+	"_validate/query":         true,
+	"_plugins/_sql":           true,
+	"_plugins/_ppl":           true,
+	"_opendistro/_sql":        true,
+	"_opendistro/_ppl":        true,
+	"_query/async":            true,
+}
+
+var safePostTargetOps = map[string]bool{
+	"_search":        true,
+	"_msearch":       true,
+	"_count":         true,
+	"_analyze":       true,
+	"_field_caps":    true,
+	"_rank_eval":     true,
+	"_search_shards": true,
+	"_terms_enum":    true,
+}
+
+var safePostThreeClusterEndpoints = map[string]bool{
+	"_cluster/allocation/explain": true,
+	"_plugins/_sql/_explain":      true,
+	"_plugins/_ppl/_explain":      true,
+	"_opendistro/_sql/_explain":   true,
+	"_opendistro/_ppl/_explain":   true,
+}
+
+var safePostThreeTargetOps = map[string]bool{
+	"_search/template":  true,
+	"_msearch/template": true,
+	"_validate/query":   true,
 }
 
 // IsReadOnlyRequest reports whether an HTTP method and path are safe in read-only mode.
-// GET, HEAD, and OPTIONS are always allowed; PUT, DELETE, and PATCH are blocked;
-// POST is allowed only for known read-only search, explain, and query endpoints.
+// GET, HEAD, and OPTIONS are allowed when rawPath contains no control bytes;
+// PUT, DELETE, and PATCH are blocked; POST is allowed only for known read-only
+// search, explain, and query route shapes.
 func IsReadOnlyRequest(method, rawPath string) bool {
+	if hasControlByte(rawPath) {
+		return false
+	}
 	m := strings.ToUpper(strings.TrimSpace(method))
 	switch m {
 	case "GET", "HEAD", "OPTIONS":
@@ -52,50 +79,64 @@ func IsReadOnlyRequest(method, rawPath string) bool {
 	}
 }
 
+func hasControlByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validTarget(seg string) bool {
+	return seg == "_all" || (seg != "" && !strings.HasPrefix(seg, "_"))
+}
+
 func isSafePostPath(rawPath string) bool {
 	p := strings.TrimSpace(rawPath)
 	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
 		p = p[:idx]
 	}
-	p = strings.Trim(p, "/")
-	if p == "" {
+	if strings.ContainsAny(p, "%;\\") {
 		return false
 	}
 
 	parts := strings.Split(p, "/")
-	cleaned := make([]string, 0, len(parts))
+	segs := make([]string, 0, len(parts))
 	for _, seg := range parts {
-		if seg != "" {
-			cleaned = append(cleaned, strings.ToLower(seg))
+		if seg == "" {
+			continue
 		}
-	}
-	if len(cleaned) == 0 {
-		return false
+		if seg == "." || seg == ".." {
+			return false
+		}
+		segs = append(segs, strings.ToLower(seg))
 	}
 
-	last := cleaned[len(cleaned)-1]
-	if unsafeSegments[last] {
+	switch len(segs) {
+	case 1:
+		return safePostRootEndpoints[segs[0]]
+	case 2:
+		if safePostTwoClusterEndpoints[segs[0]+"/"+segs[1]] {
+			return true
+		}
+		return validTarget(segs[0]) && safePostTargetOps[segs[1]]
+	case 3:
+		if safePostThreeClusterEndpoints[segs[0]+"/"+segs[1]+"/"+segs[2]] {
+			return true
+		}
+		if !validTarget(segs[0]) {
+			return false
+		}
+		if safePostThreeTargetOps[segs[1]+"/"+segs[2]] {
+			return true
+		}
+		return segs[1] == "_explain" && segs[2] != ""
+	case 4:
+		return validTarget(segs[0]) && segs[1] != "" && segs[2] != "" && segs[3] == "_explain"
+	default:
 		return false
 	}
-	if safePostSingleSegments[last] {
-		return true
-	}
-
-	if len(cleaned) >= 2 {
-		prev := cleaned[len(cleaned)-2]
-		two := prev + "/" + last
-		if prev == "_explain" || two == "_validate/query" || two == "_render/search_template" || two == "_search/template" {
-			return true
-		}
-	}
-	if len(cleaned) >= 3 {
-		n := len(cleaned)
-		three := cleaned[n-3] + "/" + cleaned[n-2] + "/" + cleaned[n-1]
-		if three == "_cluster/allocation/explain" {
-			return true
-		}
-	}
-	return false
 }
 
 // CheckWriteGuard returns a CodedError (exit code 5) if a mutating request is
@@ -104,10 +145,11 @@ func CheckWriteGuard(method, rawPath string, allowWrite bool) error {
 	if allowWrite || IsReadOnlyRequest(method, rawPath) {
 		return nil
 	}
-	m := strings.ToUpper(strings.TrimSpace(method))
+	m := redact.SanitizeInline(strings.ToUpper(strings.TrimSpace(method)))
+	safePath := redact.SanitizeInline(redact.URL(rawPath))
 	return exitcode.New(
 		exitcode.BadRequest,
-		fmt.Sprintf("read-only mode blocked %s %s (pass --allow-write to allow mutations)", m, rawPath),
+		fmt.Sprintf("read-only mode blocked %s %s (pass --allow-write to allow mutations)", m, safePath),
 		nil,
 	)
 }

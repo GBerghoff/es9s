@@ -7,30 +7,66 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/config"
 	"github.com/GBerghoff/es9s/internal/doctor"
+	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 	"github.com/GBerghoff/es9s/internal/ui"
 )
 
-const refreshInterval = 5 * time.Second
+const (
+	refreshInterval = 5 * time.Second
+	maxQueryHistory = 50
+)
+
+// Options configures optional TUI display and profile switching context.
+type Options struct {
+	ConfigPath  string
+	ProfileName string
+}
+
+// QueryHistoryEntry records an executed Search or REST request in the current session.
+type QueryHistoryEntry struct {
+	RestMode bool
+	Index    string
+	Query    string
+	Method   string
+	Path     string
+	Body     string
+}
+
+type profileEntry struct {
+	Name     string
+	URL      string
+	Active   bool
+	AuthKind string
+}
 
 type tickMsg struct{}
 
 type clusterSnapshotMsg struct {
-	info    *client.ClusterInfo
-	health  *client.ClusterHealth
-	doctor  *doctor.Report
-	indices []client.IndexInfo
-	shards  []client.ShardInfo
-	nodes   []client.NodeInfo
-	tasks   []client.TaskInfo
-	err     error
+	seq        int
+	info       *client.ClusterInfo
+	health     *client.ClusterHealth
+	doctor     *doctor.Report
+	indices    []client.IndexInfo
+	indicesErr error
+	shards     []client.ShardInfo
+	shardsErr  error
+	nodes      []client.NodeInfo
+	nodesErr   error
+	tasks      []client.TaskInfo
+	tasksErr   error
+	aliases    []client.AliasInfo
+	aliasesErr error
+	err        error
 }
 
 type detailResultMsg struct {
@@ -47,9 +83,11 @@ type queryResultMsg struct {
 
 // Model implements Bubble Tea v2 tea.Model for es9s.
 type Model struct {
-	client   *client.Client
-	styles   ui.Styles
-	readOnly bool
+	client      *client.Client
+	styles      ui.Styles
+	readOnly    bool
+	configPath  string
+	profileName string
 
 	width  int
 	height int
@@ -64,8 +102,10 @@ type Model struct {
 	shards    []client.ShardInfo
 	nodes     []client.NodeInfo
 	tasks     []client.TaskInfo
+	aliases   []client.AliasInfo
 
 	loading     bool
+	fetchSeq    int
 	lastRefresh time.Time
 	statusMsg   string
 	errMsg      string
@@ -73,6 +113,7 @@ type Model struct {
 	tableStates    map[ViewID]TableState
 	filters        map[ViewID]string
 	doctorScroll   int
+	helpScroll     int
 	showSystem     bool
 	unassignedOnly bool
 
@@ -93,38 +134,52 @@ type Model struct {
 	restBody        string
 	queryOutput     []string
 	queryRespScroll int
+	queryHistory    []QueryHistoryEntry
+	queryHistoryIdx int
+
+	profileList []profileEntry
+	profileSel  int
 
 	pendingMethod string
 	pendingPath   string
 	pendingBody   string
 }
 
-// NewModel constructs the root TUI Model connected to c.
-func NewModel(c *client.Client, st ui.Styles) Model {
+// NewModel constructs the root TUI Model connected to c with optional config/profile settings.
+func NewModel(c *client.Client, st ui.Styles, opts ...Options) Model {
+	var cfg Options
+	if len(opts) > 0 {
+		cfg = opts[0]
+	}
 	return Model{
-		client:   c,
-		styles:   st,
-		readOnly: c == nil || !c.AllowWrite(),
-		width:    100,
-		height:   30,
+		client:      c,
+		styles:      st,
+		readOnly:    c == nil || !c.AllowWrite(),
+		configPath:  cfg.ConfigPath,
+		profileName: cfg.ProfileName,
+		width:       100,
+		height:      30,
 		tableStates: map[ViewID]TableState{
 			ViewIndices: {SortCol: 2},
 			ViewShards:  {SortCol: 0},
 			ViewNodes:   {SortCol: 0},
 			ViewTasks:   {SortCol: 3, SortDesc: true},
+			ViewAliases: {SortCol: 0},
 		},
-		filters:    map[ViewID]string{},
-		queryIndex: "_all",
-		queryInput: "*",
-		restMethod: "GET",
-		restPath:   "/_cluster/health",
-		loading:    true,
+		filters:         map[ViewID]string{},
+		queryIndex:      "_all",
+		queryInput:      "*",
+		restMethod:      "GET",
+		restPath:        "/_cluster/health",
+		queryHistoryIdx: -1,
+		loading:         true,
+		fetchSeq:        1,
 	}
 }
 
 // Init schedules initial cluster polling and periodic refresh ticks.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.fetchClusterCmd(), scheduleTickCmd())
+	return tea.Batch(m.fetchClusterCmd(m.fetchSeq), scheduleTickCmd())
 }
 
 func scheduleTickCmd() tea.Cmd {
@@ -133,50 +188,93 @@ func scheduleTickCmd() tea.Cmd {
 	})
 }
 
-func (m Model) fetchClusterCmd() tea.Cmd {
+func cmdTimeout(c *client.Client, minDur time.Duration) time.Duration {
+	if c == nil {
+		return minDur
+	}
+	return max(minDur, c.Timeout())
+}
+
+func (m Model) fetchClusterCmd(seq int) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
 		if c == nil {
-			return clusterSnapshotMsg{err: errors.New("no cluster client configured")}
+			return clusterSnapshotMsg{seq: seq, err: errors.New("no cluster client configured")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
 		defer cancel()
 
 		info, err := c.Info(ctx)
 		if err != nil {
-			return clusterSnapshotMsg{err: err}
+			if exitcode.CodeOf(err) == exitcode.Auth {
+				info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
+			} else {
+				return clusterSnapshotMsg{seq: seq, err: err}
+			}
 		}
 		health, err := c.Health(ctx)
 		if err != nil {
-			return clusterSnapshotMsg{info: info, err: err}
+			return clusterSnapshotMsg{seq: seq, info: info, err: err}
 		}
 
-		rep, derr := doctor.Diagnose(ctx, c)
-		indices, _ := c.CatIndices(ctx, "")
-		shards, _ := c.CatShards(ctx, "")
-		nodes, _ := c.CatNodes(ctx)
-		tasks, _ := c.CatTasks(ctx)
+		var (
+			indices    []client.IndexInfo
+			indicesErr error
+			shards     []client.ShardInfo
+			shardsErr  error
+			nodes      []client.NodeInfo
+			nodesErr   error
+			tasks      []client.TaskInfo
+			tasksErr   error
+			aliases    []client.AliasInfo
+			aliasesErr error
+			wg         sync.WaitGroup
+		)
+		wg.Add(5)
+		go func() { defer wg.Done(); indices, indicesErr = c.CatIndices(ctx, "") }()
+		go func() { defer wg.Done(); shards, shardsErr = c.CatShards(ctx, "") }()
+		go func() { defer wg.Done(); nodes, nodesErr = c.CatNodes(ctx) }()
+		go func() { defer wg.Done(); tasks, tasksErr = c.CatTasks(ctx) }()
+		go func() { defer wg.Done(); aliases, aliasesErr = c.CatAliases(ctx, "") }()
+		wg.Wait()
 
-		// Enrich nodes with active shard counts computed from _cat/shards.
-		shardCounts := make(map[string]int, len(nodes))
-		for _, sh := range shards {
-			if sh.Node != "" {
-				shardCounts[sh.Node]++
+		if nodesErr == nil && shardsErr == nil {
+			shardCounts := make(map[string]int, len(nodes))
+			for _, sh := range shards {
+				if sh.Node != "" {
+					shardCounts[sh.Node]++
+				}
+			}
+			for i := range nodes {
+				nodes[i].ShardCount = shardCounts[nodes[i].Name]
 			}
 		}
-		for i := range nodes {
-			nodes[i].ShardCount = shardCounts[nodes[i].Name]
-		}
+
+		rep, derr := doctor.DiagnoseSnapshot(ctx, c, doctor.Snapshot{
+			Info:      info,
+			Health:    health,
+			Nodes:     nodes,
+			NodesErr:  nodesErr,
+			Shards:    shards,
+			ShardsErr: shardsErr,
+		})
 
 		return clusterSnapshotMsg{
-			info:    info,
-			health:  health,
-			doctor:  rep,
-			indices: indices,
-			shards:  shards,
-			nodes:   nodes,
-			tasks:   tasks,
-			err:     derr,
+			seq:        seq,
+			info:       info,
+			health:     health,
+			doctor:     rep,
+			indices:    indices,
+			indicesErr: indicesErr,
+			shards:     shards,
+			shardsErr:  shardsErr,
+			nodes:      nodes,
+			nodesErr:   nodesErr,
+			tasks:      tasks,
+			tasksErr:   tasksErr,
+			aliases:    aliases,
+			aliasesErr: aliasesErr,
+			err:        derr,
 		}
 	}
 }
@@ -190,12 +288,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if m.overlay == OverlayCommand || m.overlay == OverlayFilter || m.overlay == OverlayConfirmWrite || (m.activeView == ViewQuery && m.queryEditing) {
+		if m.loading || m.overlay == OverlayCommand || m.overlay == OverlayFilter || m.overlay == OverlayConfirmWrite || m.overlay == OverlayProfiles || (m.activeView == ViewQuery && m.queryEditing) {
 			return m, scheduleTickCmd()
 		}
-		return m, tea.Batch(m.fetchClusterCmd(), scheduleTickCmd())
+		m.fetchSeq++
+		m.loading = true
+		return m, tea.Batch(m.fetchClusterCmd(m.fetchSeq), scheduleTickCmd())
 
 	case clusterSnapshotMsg:
+		if msg.seq != m.fetchSeq {
+			return m, nil
+		}
 		m.loading = false
 		if msg.info != nil {
 			m.info = msg.info
@@ -211,10 +314,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.errMsg = ""
-		m.indices = msg.indices
-		m.shards = msg.shards
-		m.nodes = msg.nodes
-		m.tasks = msg.tasks
+		if msg.indicesErr == nil {
+			m.indices = msg.indices
+		}
+		if msg.shardsErr == nil {
+			m.shards = msg.shards
+		}
+		if msg.nodesErr == nil {
+			m.nodes = msg.nodes
+		}
+		if msg.tasksErr == nil {
+			m.tasks = msg.tasks
+		}
+		if msg.aliasesErr == nil {
+			m.aliases = msg.aliases
+		}
 		m.lastRefresh = time.Now()
 		return m, nil
 
@@ -267,92 +381,8 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 
-	switch m.overlay {
-	case OverlayConfirmWrite:
-		switch key {
-		case "y", "Y", "enter":
-			m.overlay = OverlayNone
-			method, path, body := m.pendingMethod, m.pendingPath, m.pendingBody
-			m.pendingMethod, m.pendingPath, m.pendingBody = "", "", ""
-			return m, m.runRawRequestCmd(method, path, body)
-		case "n", "N", "esc":
-			m.overlay = OverlayNone
-			m.statusMsg = "write request canceled"
-			return m, nil
-		}
-		return m, nil
-
-	case OverlayHelp:
-		switch key {
-		case "?", "esc", "q", "enter":
-			m.overlay = OverlayNone
-		}
-		return m, nil
-
-	case OverlayDetail:
-		bodyH := max(1, m.height-6)
-		switch key {
-		case "esc", "q":
-			m.overlay = OverlayNone
-		case "j", "down":
-			m.detailScroll = min(max(0, len(m.detailLines)-1), m.detailScroll+1)
-		case "k", "up":
-			m.detailScroll = max(0, m.detailScroll-1)
-		case "pgdown":
-			m.detailScroll = min(max(0, len(m.detailLines)-1), m.detailScroll+bodyH)
-		case "pgup":
-			m.detailScroll = max(0, m.detailScroll-bodyH)
-		case "g", "home":
-			m.detailScroll = 0
-		case "G", "end":
-			m.detailScroll = max(0, len(m.detailLines)-bodyH)
-		}
-		return m, nil
-
-	case OverlayCommand:
-		switch key {
-		case "esc":
-			m.overlay = OverlayNone
-			m.commandInput = ""
-		case "enter":
-			cmdText := strings.TrimSpace(m.commandInput)
-			m.overlay = OverlayNone
-			m.commandInput = ""
-			return m.executeCommand(cmdText)
-		case "backspace":
-			r := []rune(m.commandInput)
-			if len(r) > 0 {
-				m.commandInput = string(r[:len(r)-1])
-			}
-		default:
-			if txt := printableText(msg); txt != "" {
-				m.commandInput += txt
-			}
-		}
-		return m, nil
-
-	case OverlayFilter:
-		switch key {
-		case "esc":
-			m.overlay = OverlayNone
-			m.filterInput = ""
-			m.filters[m.activeView] = ""
-		case "enter":
-			m.overlay = OverlayNone
-			m.filters[m.activeView] = m.filterInput
-		case "backspace":
-			r := []rune(m.filterInput)
-			if len(r) > 0 {
-				m.filterInput = string(r[:len(r)-1])
-				m.filters[m.activeView] = m.filterInput
-			}
-		default:
-			if txt := printableText(msg); txt != "" {
-				m.filterInput += txt
-				m.filters[m.activeView] = m.filterInput
-			}
-		}
-		return m, nil
+	if m.overlay != OverlayNone {
+		return m.handleOverlayKey(msg, key)
 	}
 
 	// Query view input mode captures typing keys.
@@ -365,6 +395,7 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "q":
 		return m, tea.Quit
 	case "?":
+		m.helpScroll = 0
 		m.overlay = OverlayHelp
 		return m, nil
 	case ":":
@@ -375,10 +406,13 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.overlay = OverlayFilter
 		m.filterInput = m.filters[m.activeView]
 		return m, nil
+	case "c":
+		return m.openProfilesOverlay(), nil
 	case "r":
+		m.fetchSeq++
 		m.loading = true
 		m.statusMsg = "refreshing..."
-		return m, m.fetchClusterCmd()
+		return m, m.fetchClusterCmd(m.fetchSeq)
 	case "1":
 		m.activeView = ViewDoctor
 		return m, nil
@@ -397,9 +431,128 @@ func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "6":
 		m.activeView = ViewQuery
 		return m, nil
+	case "7":
+		m.activeView = ViewAliases
+		return m, nil
 	}
 
 	return m.handleViewKey(key)
+}
+
+func (m Model) handleOverlayKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
+	bodyH := max(1, m.height-4)
+	switch m.overlay {
+	case OverlayConfirmWrite:
+		switch key {
+		case "y", "Y":
+			m.overlay = OverlayNone
+			method, path, body := m.pendingMethod, m.pendingPath, m.pendingBody
+			m.pendingMethod, m.pendingPath, m.pendingBody = "", "", ""
+			return m, m.runRawRequestCmd(method, path, body)
+		case "n", "N", "esc":
+			m.overlay = OverlayNone
+			m.statusMsg = "write request canceled"
+		}
+		return m, nil
+
+	case OverlayProfiles:
+		switch key {
+		case "esc", "q":
+			m.overlay = OverlayNone
+		case "j", "down":
+			if len(m.profileList) > 0 {
+				m.profileSel = min(len(m.profileList)-1, m.profileSel+1)
+			}
+		case "k", "up":
+			m.profileSel = max(0, m.profileSel-1)
+		case "enter":
+			if len(m.profileList) > 0 && m.profileSel >= 0 && m.profileSel < len(m.profileList) {
+				return m.switchProfile(m.profileList[m.profileSel].Name)
+			}
+		}
+		return m, nil
+
+	case OverlayHelp:
+		maxHelpScroll := max(0, len(m.helpLines())-bodyH)
+		switch key {
+		case "?", "esc", "q", "enter":
+			m.overlay = OverlayNone
+		case "j", "down":
+			m.helpScroll = min(maxHelpScroll, m.helpScroll+1)
+		case "k", "up":
+			m.helpScroll = max(0, m.helpScroll-1)
+		case "pgdown":
+			m.helpScroll = min(maxHelpScroll, m.helpScroll+bodyH)
+		case "pgup":
+			m.helpScroll = max(0, m.helpScroll-bodyH)
+		case "g", "home":
+			m.helpScroll = 0
+		case "G", "end":
+			m.helpScroll = maxHelpScroll
+		}
+		return m, nil
+
+	case OverlayDetail:
+		detailH := max(1, m.height-6)
+		maxDetailScroll := max(0, len(m.detailLines)-detailH)
+		switch key {
+		case "esc", "q":
+			m.overlay = OverlayNone
+		case "j", "down":
+			m.detailScroll = min(maxDetailScroll, m.detailScroll+1)
+		case "k", "up":
+			m.detailScroll = max(0, m.detailScroll-1)
+		case "pgdown":
+			m.detailScroll = min(maxDetailScroll, m.detailScroll+detailH)
+		case "pgup":
+			m.detailScroll = max(0, m.detailScroll-detailH)
+		case "g", "home":
+			m.detailScroll = 0
+		case "G", "end":
+			m.detailScroll = maxDetailScroll
+		}
+		return m, nil
+
+	case OverlayCommand:
+		switch key {
+		case "esc":
+			m.overlay = OverlayNone
+			m.commandInput = ""
+		case "enter":
+			cmdText := strings.TrimSpace(m.commandInput)
+			m.overlay = OverlayNone
+			m.commandInput = ""
+			return m.executeCommand(cmdText)
+		case "backspace":
+			m.commandInput = trimLastRune(m.commandInput)
+		default:
+			if txt := printableText(msg); txt != "" {
+				m.commandInput += txt
+			}
+		}
+		return m, nil
+
+	case OverlayFilter:
+		switch key {
+		case "esc":
+			m.overlay = OverlayNone
+			m.filterInput = ""
+			m.filters[m.activeView] = ""
+		case "enter":
+			m.overlay = OverlayNone
+			m.filters[m.activeView] = m.filterInput
+		case "backspace":
+			m.filterInput = trimLastRune(m.filterInput)
+			m.filters[m.activeView] = m.filterInput
+		default:
+			if txt := printableText(msg); txt != "" {
+				m.filterInput += txt
+				m.filters[m.activeView] = m.filterInput
+			}
+		}
+		return m, nil
+	}
+	return m, nil
 }
 
 func (m Model) handleQueryEditingKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
@@ -416,6 +569,12 @@ func (m Model) handleQueryEditingKey(msg tea.KeyPressMsg, key string) (tea.Model
 		return m, nil
 	case "shift+tab":
 		m.queryFocus = (m.queryFocus - 1 + maxFields) % maxFields
+		return m, nil
+	case "alt+up":
+		m.cycleQueryHistory(-1)
+		return m, nil
+	case "alt+down":
+		m.cycleQueryHistory(1)
 		return m, nil
 	case "ctrl+r":
 		return m.triggerQueryExecute()
@@ -437,19 +596,21 @@ func (m Model) handleViewKey(key string) (tea.Model, tea.Cmd) {
 
 	switch m.activeView {
 	case ViewDoctor:
+		viewH := max(1, m.height-4)
+		maxScroll := max(0, len(m.doctorLines())-viewH)
 		switch key {
 		case "j", "down":
-			m.doctorScroll++
+			m.doctorScroll = min(maxScroll, m.doctorScroll+1)
 		case "k", "up":
 			m.doctorScroll = max(0, m.doctorScroll-1)
 		case "pgdown":
-			m.doctorScroll += bodyH
+			m.doctorScroll = min(maxScroll, m.doctorScroll+viewH)
 		case "pgup":
-			m.doctorScroll = max(0, m.doctorScroll-bodyH)
+			m.doctorScroll = max(0, m.doctorScroll-viewH)
 		case "g", "home":
 			m.doctorScroll = 0
 		case "G", "end":
-			m.doctorScroll += 100
+			m.doctorScroll = maxScroll
 		}
 		return m, nil
 
@@ -464,6 +625,12 @@ func (m Model) handleViewKey(key string) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "ctrl+r":
 			return m.triggerQueryExecute()
+		case "alt+up", "[":
+			m.cycleQueryHistory(-1)
+			return m, nil
+		case "alt+down", "]":
+			m.cycleQueryHistory(1)
+			return m, nil
 		case "j", "down":
 			m.queryRespScroll = min(max(0, len(m.queryOutput)-1), m.queryRespScroll+1)
 		case "k", "up":
@@ -541,6 +708,39 @@ func (m Model) handleViewKey(key string) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	if m.activeView == ViewNodes {
+		rows := m.filteredNodes()
+		if len(rows) > 0 && st.Selected >= 0 && st.Selected < len(rows) {
+			selNode := rows[st.Selected].Name
+			switch key {
+			case "p", "enter":
+				return m, m.fetchNodeThreadPoolsCmd(selNode)
+			case "t":
+				return m, m.fetchNodeHotThreadsCmd(selNode)
+			}
+		}
+	}
+
+	if m.activeView == ViewAliases {
+		rows := m.filteredAliases()
+		if len(rows) > 0 && st.Selected >= 0 && st.Selected < len(rows) {
+			targetIdx := rows[st.Selected].Index
+			switch key {
+			case "enter":
+				if isSystemIndex(targetIdx) {
+					m.showSystem = true
+				}
+				m.filters[ViewIndices] = targetIdx
+				m.activeView = ViewIndices
+				return m, nil
+			case "d":
+				return m, m.fetchIndexDetailCmd(targetIdx, "docs")
+			case "m":
+				return m, m.fetchIndexDetailCmd(targetIdx, "mappings")
+			}
+		}
+	}
+
 	return m, nil
 }
 
@@ -563,18 +763,24 @@ func (m Model) executeCommand(cmd string) (tea.Model, tea.Cmd) {
 		m.activeView = ViewTasks
 	case "query", "rest", "q6", "6":
 		m.activeView = ViewQuery
+	case "aliases", "alias", "al", "7":
+		m.activeView = ViewAliases
+	case "ctx", "context", "profile", "profiles":
+		return m.openProfilesOverlay(), nil
 	case "refresh", "r":
+		m.fetchSeq++
 		m.loading = true
-		return m, m.fetchClusterCmd()
+		return m, m.fetchClusterCmd(m.fetchSeq)
 	case "system", "sys":
 		m.showSystem = !m.showSystem
 	case "unassigned", "u":
 		m.unassignedOnly = !m.unassignedOnly
 		m.activeView = ViewShards
 	case "help", "?":
+		m.helpScroll = 0
 		m.overlay = OverlayHelp
 	default:
-		m.errMsg = fmt.Sprintf("unknown command %q (try :doctor, :indices, :shards, :nodes, :tasks, :query, :q)", cmd)
+		m.errMsg = fmt.Sprintf("unknown command %q (try :doctor, :indices, :shards, :nodes, :tasks, :query, :aliases, :ctx, :q)", cmd)
 	}
 	return m, nil
 }
@@ -586,6 +792,11 @@ func (m Model) triggerQueryExecute() (tea.Model, tea.Cmd) {
 			idx = "_all"
 		}
 		q := strings.TrimSpace(m.queryInput)
+		m.recordQueryHistory(QueryHistoryEntry{
+			RestMode: false,
+			Index:    idx,
+			Query:    q,
+		})
 		return m, m.runSearchCmd(idx, q)
 	}
 
@@ -603,6 +814,12 @@ func (m Model) triggerQueryExecute() (tea.Model, tea.Cmd) {
 		m.errMsg = err.Error()
 		return m, nil
 	}
+	m.recordQueryHistory(QueryHistoryEntry{
+		RestMode: true,
+		Method:   method,
+		Path:     path,
+		Body:     body,
+	})
 	if !client.IsReadOnlyRequest(method, path) && !m.readOnly {
 		m.pendingMethod = method
 		m.pendingPath = path
@@ -617,9 +834,10 @@ func (m Model) fetchIndexDetailCmd(index, kind string) tea.Cmd {
 	c := m.client
 	st := m.styles
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
 		defer cancel()
 
+		safeIndex := redact.SanitizeInline(index)
 		switch kind {
 		case "mappings":
 			mp, err := c.IndexMappings(ctx, index)
@@ -633,13 +851,17 @@ func (m Model) fetchIndexDetailCmd(index, kind string) tea.Cmd {
 			for _, f := range flat {
 				sf := ""
 				if len(f.Subfields) > 0 {
-					sf = " (" + strings.Join(f.Subfields, ", ") + ")"
+					safeSubs := make([]string, len(f.Subfields))
+					for i, sub := range f.Subfields {
+						safeSubs[i] = redact.SanitizeInline(sub)
+					}
+					sf = " (" + strings.Join(safeSubs, ", ") + ")"
 				}
-				lines = append(lines, fmt.Sprintf("  %-34s %s%s", f.Path, f.Type, sf))
+				lines = append(lines, fmt.Sprintf("  %-34s %s%s", redact.SanitizeInline(f.Path), redact.SanitizeInline(f.Type), sf))
 			}
 			lines = append(lines, "", "Raw JSON:")
 			lines = append(lines, strings.Split(render.FormatJSON(raw, st), "\n")...)
-			return detailResultMsg{title: "Mappings: " + index, lines: lines}
+			return detailResultMsg{title: "Mappings: " + safeIndex, lines: lines}
 
 		case "settings":
 			cfg, err := c.IndexSettings(ctx, index)
@@ -648,7 +870,7 @@ func (m Model) fetchIndexDetailCmd(index, kind string) tea.Cmd {
 			}
 			raw, _ := json.Marshal(cfg)
 			return detailResultMsg{
-				title: "Settings: " + index,
+				title: "Settings: " + safeIndex,
 				lines: strings.Split(render.FormatJSON(raw, st), "\n"),
 			}
 
@@ -657,9 +879,11 @@ func (m Model) fetchIndexDetailCmd(index, kind string) tea.Cmd {
 			if err != nil {
 				return detailResultMsg{err: err}
 			}
-			text := render.SearchText(sr, st)
+			srCopy := *sr
+			srCopy.Hits = render.CompactSearchHits(sr.Hits)
+			text := render.SearchText(&srCopy, st)
 			return detailResultMsg{
-				title: "Sample Docs: " + index,
+				title: "Sample Docs: " + safeIndex,
 				lines: strings.Split(strings.TrimRight(text, "\n"), "\n"),
 			}
 		}
@@ -674,7 +898,7 @@ func (m Model) fetchShardExplainCmd(sh client.ShardInfo) tea.Cmd {
 		dataNodes = m.health.NumberOfDataNodes
 	}
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
 		defer cancel()
 
 		exp, err := c.AllocationExplain(ctx, &client.ExplainRequest{
@@ -685,31 +909,223 @@ func (m Model) fetchShardExplainCmd(sh client.ShardInfo) tea.Cmd {
 		if err != nil {
 			return detailResultMsg{err: err}
 		}
+		pruned := render.PruneExplain(exp)
 		finding := doctor.TranslateExplain(exp, dataNodes, 1, []string{sh.Index})
 		res := &render.ExplainResult{
-			Raw:       exp,
+			Raw:       pruned,
 			Diagnosis: &finding,
 		}
 		if m.info != nil {
 			res.Flavor = m.info.Flavor
 		}
 		text := render.ExplainText(res, st)
-		raw, _ := json.Marshal(exp)
+		raw, _ := json.Marshal(pruned)
 		lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
 		lines = append(lines, "", "Raw Explain JSON:")
 		lines = append(lines, strings.Split(render.FormatJSON(raw, st), "\n")...)
 		return detailResultMsg{
-			title: fmt.Sprintf("Allocation Explain: %s[%d]", sh.Index, sh.Shard),
+			title: fmt.Sprintf("Allocation Explain: %s[%d]", redact.SanitizeInline(sh.Index), sh.Shard),
 			lines: lines,
 		}
 	}
+}
+
+func (m Model) fetchNodeThreadPoolsCmd(node string) tea.Cmd {
+	c := m.client
+	st := m.styles
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+		defer cancel()
+
+		pools, err := c.CatThreadPool(ctx, node)
+		if err != nil {
+			return detailResultMsg{err: err}
+		}
+		text := render.ThreadPoolsText(pools, st)
+		return detailResultMsg{
+			title: "Thread Pools: " + redact.SanitizeInline(node),
+			lines: strings.Split(strings.TrimRight(text, "\n"), "\n"),
+		}
+	}
+}
+
+func (m Model) fetchNodeHotThreadsCmd(node string) tea.Cmd {
+	c := m.client
+	st := m.styles
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+		defer cancel()
+
+		res, err := c.NodeHotThreads(ctx, node)
+		if err != nil {
+			return detailResultMsg{err: err}
+		}
+		text := render.HotThreadsText(res, st)
+		return detailResultMsg{
+			title: "Hot Threads: " + redact.SanitizeInline(node),
+			lines: strings.Split(strings.TrimRight(text, "\n"), "\n"),
+		}
+	}
+}
+
+func (m Model) openProfilesOverlay() Model {
+	cfgPath := strings.TrimSpace(m.configPath)
+	if cfgPath == "" {
+		if p, err := config.DefaultPath(); err == nil {
+			cfgPath = p
+		}
+	}
+	m.configPath = cfgPath
+
+	file, err := config.Load(cfgPath)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m
+	}
+
+	names := make([]string, 0, len(file.Profiles))
+	for name := range file.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	active := m.profileName
+	if active == "" {
+		active = file.ActiveProfile
+	}
+
+	entries := make([]profileEntry, 0, len(names))
+	sel := 0
+	for i, name := range names {
+		p := file.Profiles[name]
+		auth := "none"
+		switch {
+		case p.APIKey != "":
+			auth = "apikey"
+		case p.Bearer != "":
+			auth = "bearer"
+		case p.User != "" || p.Password != "":
+			auth = "basic"
+		}
+		if name == active {
+			sel = i
+		}
+		entries = append(entries, profileEntry{
+			Name:     name,
+			URL:      redact.URL(p.URL),
+			Active:   name == active,
+			AuthKind: auth,
+		})
+	}
+	m.profileList = entries
+	m.profileSel = sel
+	m.overlay = OverlayProfiles
+	return m
+}
+
+func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
+	cfgPath := strings.TrimSpace(m.configPath)
+	if cfgPath == "" {
+		var err error
+		cfgPath, err = config.DefaultPath()
+		if err != nil {
+			m.errMsg = err.Error()
+			m.overlay = OverlayNone
+			return m, nil
+		}
+	}
+	file, err := config.Load(cfgPath)
+	if err != nil {
+		m.errMsg = err.Error()
+		m.overlay = OverlayNone
+		return m, nil
+	}
+	resolved, err := config.Resolve(file, nil, config.Overrides{
+		Profile:       name,
+		AllowWrite:    false,
+		AllowWriteSet: true,
+	})
+	if err != nil {
+		m.errMsg = err.Error()
+		m.overlay = OverlayNone
+		return m, nil
+	}
+	c, err := client.New(resolved)
+	if err != nil {
+		m.errMsg = err.Error()
+		m.overlay = OverlayNone
+		return m, nil
+	}
+
+	m.client = c
+	m.readOnly = true
+	m.profileName = name
+	m.overlay = OverlayNone
+	m.errMsg = ""
+	m.statusMsg = "switched to profile " + redact.SanitizeInline(name)
+	m.fetchSeq++
+	m.loading = true
+	m.info = nil
+	m.health = nil
+	m.doctorRep = nil
+	m.indices = nil
+	m.shards = nil
+	m.nodes = nil
+	m.tasks = nil
+	m.aliases = nil
+	return m, m.fetchClusterCmd(m.fetchSeq)
+}
+
+func (m *Model) recordQueryHistory(entry QueryHistoryEntry) {
+	if n := len(m.queryHistory); n > 0 && m.queryHistory[n-1] == entry {
+		m.queryHistoryIdx = n - 1
+		return
+	}
+	m.queryHistory = append(m.queryHistory, entry)
+	if len(m.queryHistory) > maxQueryHistory {
+		m.queryHistory = append([]QueryHistoryEntry(nil), m.queryHistory[len(m.queryHistory)-maxQueryHistory:]...)
+	}
+	m.queryHistoryIdx = len(m.queryHistory) - 1
+}
+
+func (m *Model) cycleQueryHistory(delta int) {
+	n := len(m.queryHistory)
+	if n == 0 {
+		return
+	}
+	if m.queryHistoryIdx < 0 || m.queryHistoryIdx >= n {
+		if delta < 0 {
+			m.queryHistoryIdx = n - 1
+		} else {
+			m.queryHistoryIdx = 0
+		}
+	} else {
+		m.queryHistoryIdx += delta
+		if m.queryHistoryIdx < 0 {
+			m.queryHistoryIdx = 0
+		} else if m.queryHistoryIdx >= n {
+			m.queryHistoryIdx = n - 1
+		}
+	}
+
+	e := m.queryHistory[m.queryHistoryIdx]
+	m.queryRestMode = e.RestMode
+	if e.RestMode {
+		m.restMethod = e.Method
+		m.restPath = e.Path
+		m.restBody = e.Body
+	} else {
+		m.queryIndex = e.Index
+		m.queryInput = e.Query
+	}
+	m.queryFocus = 0
 }
 
 func (m Model) runSearchCmd(index, q string) tea.Cmd {
 	c := m.client
 	st := m.styles
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
 		defer cancel()
 
 		var dsl []byte
@@ -734,7 +1150,7 @@ func (m Model) runRawRequestCmd(method, path, body string) tea.Cmd {
 	c := m.client
 	st := m.styles
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
 		defer cancel()
 
 		resp, err := c.RawRequest(ctx, method, path, []byte(body))
@@ -747,7 +1163,7 @@ func (m Model) runRawRequestCmd(method, path, body string) tea.Cmd {
 		}
 		return queryResultMsg{
 			lines:  lines,
-			status: fmt.Sprintf("%s %s -> HTTP %d (%dms)", resp.Method, redact.SanitizeTerminal(resp.Path), resp.StatusCode, resp.DurationMs),
+			status: fmt.Sprintf("%s %s -> HTTP %d (%dms)", resp.Method, redact.SanitizeInline(resp.Path), resp.StatusCode, resp.DurationMs),
 		}
 	}
 }
@@ -766,6 +1182,8 @@ func (m Model) currentRowCount() int {
 		return len(m.filteredNodes())
 	case ViewTasks:
 		return len(m.filteredTasks())
+	case ViewAliases:
+		return len(m.filteredAliases())
 	default:
 		return 0
 	}
@@ -780,6 +1198,8 @@ func (m Model) columnCount(v ViewID) int {
 	case ViewNodes:
 		return 10
 	case ViewTasks:
+		return 6
+	case ViewAliases:
 		return 6
 	default:
 		return 1
@@ -935,6 +1355,44 @@ func (m Model) filteredTasks() []client.TaskInfo {
 			less = out[i].Description < out[j].Description
 		default:
 			less = out[i].RunningTimeNs < out[j].RunningTimeNs
+		}
+		if st.SortDesc {
+			return !less
+		}
+		return less
+	})
+	return out
+}
+
+func (m Model) filteredAliases() []client.AliasInfo {
+	f := m.filters[ViewAliases]
+	out := make([]client.AliasInfo, 0, len(m.aliases))
+	for _, a := range m.aliases {
+		if !matchesFilter(f, a.Alias, a.Index, a.RoutingIndex, a.RoutingSearch) {
+			continue
+		}
+		out = append(out, a)
+	}
+	st := m.tableStates[ViewAliases]
+	sort.SliceStable(out, func(i, j int) bool {
+		var less bool
+		switch st.SortCol {
+		case 1:
+			less = out[i].Index < out[j].Index
+		case 2:
+			less = out[i].IsWriteIndex && !out[j].IsWriteIndex
+		case 3:
+			less = out[i].HasFilter && !out[j].HasFilter
+		case 4:
+			less = out[i].RoutingIndex < out[j].RoutingIndex
+		case 5:
+			less = out[i].RoutingSearch < out[j].RoutingSearch
+		default:
+			if out[i].Alias != out[j].Alias {
+				less = out[i].Alias < out[j].Alias
+			} else {
+				less = out[i].Index < out[j].Index
+			}
 		}
 		if st.SortDesc {
 			return !less

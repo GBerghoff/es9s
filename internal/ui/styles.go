@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+
+	"github.com/GBerghoff/es9s/internal/redact"
 )
 
 // ANSI 256 color tokens consistent across CLI output and TUI views.
@@ -96,7 +98,7 @@ func NewStyles(color bool) Styles {
 
 // HealthBadge formats a cluster health string (green, yellow, red).
 func (s Styles) HealthBadge(status string) string {
-	upper := strings.ToUpper(strings.TrimSpace(status))
+	upper := strings.ToUpper(strings.TrimSpace(redact.SanitizeInline(status)))
 	if upper == "" {
 		upper = "UNKNOWN"
 	}
