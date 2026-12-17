@@ -376,4 +376,29 @@ func TestTUIAliasesNodesDrillDownHistoryAndContextSwitch(t *testing.T) {
 	if m.overlay != OverlayNone || m.profileName != "beta" || !m.readOnly || !strings.Contains(m.View().Content, "[RO]") || !strings.Contains(m.View().Content, "cluster-b") {
 		t.Fatalf("expected profile switch to beta / cluster-b in [RO], got profile=%q ro=%v view:\n%s", m.profileName, m.readOnly, m.View().Content)
 	}
+
+	// 5. Bracketed paste (tea.PasteMsg) appends sanitized text in filter overlay & clamps selection.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
+	m = next.(Model)
+	st := m.tableStates[ViewIndices]
+	st.Selected = 99
+	m.tableStates[ViewIndices] = st
+	next, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m = next.(Model)
+	next, _ = m.Update(tea.PasteMsg{Content: "app\x1b[31m\n"})
+	m = next.(Model)
+	if m.filterInput != "app " {
+		t.Fatalf("expected sanitized paste in filterInput, got %q", m.filterInput)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.tableStates[ViewIndices].Selected != 0 {
+		t.Fatalf("expected selection clamped after filter shrink, got %d", m.tableStates[ViewIndices].Selected)
+	}
+	// Esc clears active filter in table view.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	if m.filters[ViewIndices] != "" {
+		t.Fatalf("expected Esc to clear active filter, got %q", m.filters[ViewIndices])
+	}
 }

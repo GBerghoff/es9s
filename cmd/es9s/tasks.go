@@ -39,7 +39,7 @@ func newTasksCmd(rt *cliRuntime) *cobra.Command {
 			actionFilter := strings.ToLower(strings.TrimSpace(action))
 			filtered := make([]client.TaskInfo, 0, len(tasks))
 			for _, t := range tasks {
-				if nodeFilter != "" && !strings.EqualFold(t.Node, nodeFilter) {
+				if !client.MatchNodeFilter(t.Node, nodeFilter) {
 					continue
 				}
 				if actionFilter != "" && !strings.Contains(strings.ToLower(t.Action), actionFilter) {
@@ -60,7 +60,7 @@ func newTasksCmd(rt *cliRuntime) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&nodeName, "node", "", "Filter tasks to a specific node name")
+	cmd.Flags().StringVar(&nodeName, "node", "", "Filter tasks to a specific node name or glob")
 	cmd.Flags().StringVar(&action, "action", "", "Filter tasks by action substring (e.g. search, reindex)")
 	return cmd
 }

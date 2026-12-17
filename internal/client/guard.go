@@ -3,6 +3,7 @@ package client
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
@@ -28,11 +29,11 @@ var safePostTwoClusterEndpoints = map[string]bool{
 	"_msearch/template":       true,
 	"_render/search_template": true,
 	"_validate/query":         true,
+	"_sql/translate":          true,
 	"_plugins/_sql":           true,
 	"_plugins/_ppl":           true,
 	"_opendistro/_sql":        true,
 	"_opendistro/_ppl":        true,
-	"_query/async":            true,
 }
 
 var safePostTargetOps = map[string]bool{
@@ -60,20 +61,52 @@ var safePostThreeTargetOps = map[string]bool{
 	"_validate/query":   true,
 }
 
+var blockedGetEndpoints = map[string]bool{
+	"_flush":        true,
+	"_refresh":      true,
+	"_synced_flush": true,
+	"_forcemerge":   true,
+}
+
+var blockedGetTwoSegs = map[string]bool{
+	"_cache/clear":   true,
+	"_search/scroll": true,
+}
+
 // IsReadOnlyRequest reports whether an HTTP method and path are safe in read-only mode.
-// GET, HEAD, and OPTIONS are allowed when rawPath contains no control bytes;
-// PUT, DELETE, and PATCH are blocked; POST is allowed only for known read-only
-// search, explain, and query route shapes.
+// GET, HEAD, and OPTIONS are allowed when rawPath has no traversal, fragment, matrix,
+// scroll-allocating, or mutating (_flush / _refresh) segments; PUT, DELETE, and PATCH
+// are blocked; POST is allowed only for known read-only search, explain, and query routes.
 func IsReadOnlyRequest(method, rawPath string) bool {
 	if hasControlByte(rawPath) {
 		return false
 	}
+	p := strings.TrimSpace(rawPath)
+	if strings.ContainsAny(p, "#;\\") {
+		return false
+	}
+
+	pathPart := p
+	rawQuery := ""
+	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
+		pathPart = p[:qIdx]
+		rawQuery = p[qIdx+1:]
+	}
+	if !isSafeReadOnlyQuery(rawQuery) {
+		return false
+	}
+
+	segs, ok := parseAndValidateSegments(pathPart)
+	if !ok {
+		return false
+	}
+
 	m := strings.ToUpper(strings.TrimSpace(method))
 	switch m {
 	case "GET", "HEAD", "OPTIONS":
-		return true
+		return isSafeGetSegments(segs)
 	case "POST":
-		return isSafePostPath(rawPath)
+		return isSafePostSegments(segs)
 	default:
 		return false
 	}
@@ -88,31 +121,93 @@ func hasControlByte(s string) bool {
 	return false
 }
 
+func isSafeReadOnlyQuery(rawQuery string) bool {
+	if rawQuery == "" {
+		return true
+	}
+	for _, part := range strings.Split(rawQuery, "&") {
+		if part == "" {
+			continue
+		}
+		keyRaw := part
+		if eq := strings.IndexByte(part, '='); eq >= 0 {
+			keyRaw = part[:eq]
+		}
+		key, err := url.QueryUnescape(keyRaw)
+		if err != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "scroll", "_method":
+			return false
+		}
+	}
+	return true
+}
+
+func parseAndValidateSegments(pathPart string) ([]string, bool) {
+	parts := strings.Split(pathPart, "/")
+	segs := make([]string, 0, len(parts))
+	for _, rawSeg := range parts {
+		if rawSeg == "" {
+			continue
+		}
+		if rawSeg == "." || rawSeg == ".." {
+			return nil, false
+		}
+		unesc, err := url.PathUnescape(rawSeg)
+		if err != nil || unesc == "" || unesc == "." || unesc == ".." {
+			return nil, false
+		}
+		if hasControlByte(unesc) || strings.ContainsAny(unesc, "#;\\?") {
+			return nil, false
+		}
+		if strings.Contains(unesc, "/") && !isDateMathTarget(unesc) {
+			return nil, false
+		}
+		segs = append(segs, strings.ToLower(unesc))
+	}
+	return segs, true
+}
+
+func isDateMathTarget(unesc string) bool {
+	for _, item := range strings.Split(unesc, ",") {
+		part := strings.TrimSpace(item)
+		if !strings.Contains(part, "/") {
+			continue
+		}
+		if !strings.HasPrefix(part, "<") || !strings.HasSuffix(part, ">") {
+			return false
+		}
+		if strings.Contains(part, "..") {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeGetSegments(segs []string) bool {
+	if len(segs) == 0 {
+		return true
+	}
+	last := segs[len(segs)-1]
+	if blockedGetEndpoints[last] {
+		return false
+	}
+	if len(segs) >= 2 && blockedGetTwoSegs[segs[len(segs)-2]+"/"+last] {
+		return false
+	}
+	if segs[0] == "_search" && len(segs) >= 2 && segs[1] == "scroll" {
+		return false
+	}
+	return true
+}
+
 func validTarget(seg string) bool {
 	return seg == "_all" || (seg != "" && !strings.HasPrefix(seg, "_"))
 }
 
-func isSafePostPath(rawPath string) bool {
-	p := strings.TrimSpace(rawPath)
-	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
-		p = p[:idx]
-	}
-	if strings.ContainsAny(p, "%;\\") {
-		return false
-	}
-
-	parts := strings.Split(p, "/")
-	segs := make([]string, 0, len(parts))
-	for _, seg := range parts {
-		if seg == "" {
-			continue
-		}
-		if seg == "." || seg == ".." {
-			return false
-		}
-		segs = append(segs, strings.ToLower(seg))
-	}
-
+func isSafePostSegments(segs []string) bool {
 	switch len(segs) {
 	case 1:
 		return safePostRootEndpoints[segs[0]]

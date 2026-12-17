@@ -436,9 +436,31 @@ func TestCLIErgonomicsAndResilience(t *testing.T) {
 		t.Fatalf("expected -d - stdin body to succeed, got code=%d\n%s", code, out)
 	}
 
-	// nodes --thread-pools --active excludes idle 0/0/0 pools.
+	// nodes --thread-pools --active excludes idle 0/0/0 pools, and --active without --thread-pools fails exit 5.
 	out, _, code = runTestCLI(cfgPath, false, "nodes", "--thread-pools", "--active", "--url", srv.URL)
 	if code != 0 || !strings.Contains(out, "search") || strings.Contains(out, "flush") {
 		t.Fatalf("expected --active to filter idle flush pool, got code=%d\n%s", code, out)
+	}
+	if _, _, code = runTestCLI(cfgPath, false, "nodes", "--active", "--url", srv.URL); code != exitcode.BadRequest {
+		t.Fatalf("expected nodes --active without --thread-pools to exit 5, got %d", code)
+	}
+
+	// es9s help works, bare es9s --json exits 5, inspect "" exits 5, BOM stdin works, and query --size 0 works.
+	out, _, code = runTestCLI(cfgPath, true, "help", "query")
+	if code != 0 || !strings.Contains(out, "--size") {
+		t.Fatalf("expected 'es9s help query' to succeed, got code=%d out=%q", code, out)
+	}
+	if _, _, code = runTestCLI(cfgPath, true, "--json"); code != exitcode.BadRequest {
+		t.Fatalf("expected bare 'es9s --json' in TTY to exit 5, got %d", code)
+	}
+	if _, _, code = runTestCLI(cfgPath, false, "inspect", "   ", "--url", srv.URL); code != exitcode.BadRequest {
+		t.Fatalf("expected whitespace inspect target to exit 5, got %d", code)
+	}
+	out, _, code = runTestCLIWithStdin(cfgPath, "\xef\xbb\xbf"+`{"query":{"match_all":{}}}`, false, "query", "app-logs", "--size", "0", "-d", "-", "--url", srv.URL)
+	if code != 0 || !strings.Contains(out, `"total_hits"`) {
+		t.Fatalf("expected UTF-8 BOM stdin with --size 0 to succeed, got code=%d out=%q", code, out)
+	}
+	if _, _, code = runTestCLIWithStdin(cfgPath, "   ", false, "query", "app-logs", "-d", "-", "--url", srv.URL); code != exitcode.BadRequest {
+		t.Fatalf("expected empty -d - stdin to exit 5 rather than running match_all, got %d", code)
 	}
 }

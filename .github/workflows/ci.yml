@@ -9,8 +9,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -45,11 +50,16 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Check go.mod and install.sh syntax
+        run: |
+          go mod tidy -diff
+          sh -n install.sh
       - uses: golangci/golangci-lint-action@v9
         with:
           version: latest
@@ -58,11 +68,12 @@ jobs:
       - name: Validate GoReleaser config
         uses: goreleaser/goreleaser-action@v7
         with:
-          version: latest
+          version: "~> v2"
           args: check
 
   live-clusters:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -78,14 +89,16 @@ jobs:
             -p 127.0.0.1:9200:9200 \
             -e "discovery.type=single-node" \
             -e "xpack.security.enabled=false" \
+            -e "xpack.ml.enabled=false" \
             -e "ES_JAVA_OPTS=-Xms512m -Xmx512m" \
             docker.elastic.co/elasticsearch/elasticsearch:8.17.0
           docker run -d --name es9s-live-os \
             -p 127.0.0.1:9201:9200 \
             -e "discovery.type=single-node" \
             -e "DISABLE_SECURITY_PLUGIN=true" \
+            -e "DISABLE_INSTALL_DEMO_CONFIG=true" \
             -e "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m" \
-            opensearchproject/opensearch:2.19.0
+            public.ecr.aws/opensearchproject/opensearch:2.19.0
       - name: Wait for clusters to become healthy
         shell: bash
         run: |
@@ -94,6 +107,11 @@ jobs:
             local port="$2"
             local container="$3"
             for i in $(seq 1 90); do
+              if [ "$(docker inspect -f '{{.State.Running}}' "${container}" 2>/dev/null || echo false)" != "true" ]; then
+                echo "${name} container exited unexpectedly; logs:" >&2
+                docker logs "${container}" >&2 || true
+                return 1
+              fi
               if curl -fsS "http://127.0.0.1:${port}/_cluster/health?wait_for_status=yellow&timeout=2s" >/dev/null 2>&1; then
                 echo "${name} is ready on port ${port}"
                 return 0
@@ -163,12 +181,12 @@ jobs:
         env:
           ES9S_LIVE_URL: http://127.0.0.1:9200
           ES9S_LIVE_FLAVOR: elasticsearch
-        run: go test -v -tags=live ./...
+        run: go test -v -p 1 -count=1 -tags=live -run '^TestLive' ./cmd/es9s ./internal/tui
       - name: Run live tests against OpenSearch 2.19.0
         env:
           ES9S_LIVE_URL: http://127.0.0.1:9201
           ES9S_LIVE_FLAVOR: opensearch
-        run: go test -v -tags=live ./...
+        run: go test -v -p 1 -count=1 -tags=live -run '^TestLive' ./cmd/es9s ./internal/tui
       - name: Clean up containers
         if: always()
         shell: bash

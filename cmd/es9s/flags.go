@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -71,7 +72,7 @@ func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf.BoolVarP(&rt.insecure, "insecure", "k", false, "Skip TLS certificate verification")
 	pf.StringVar(&rt.timeout, "timeout", "", "HTTP request timeout (e.g. 15s)")
 	pf.StringVarP(&rt.profile, "profile", "P", "", "Profile name from config file")
-	pf.StringVar(&rt.configPath, "config", "", "Path to config file (defaults to OS user config dir)")
+	pf.StringVar(&rt.configPath, "config", "", "Path to config file (defaults to ~/.config/es9s/config.yaml)")
 	pf.BoolVar(&rt.jsonFlag, "json", false, "Emit machine-readable JSON output (default when piped)")
 	pf.BoolVar(&rt.textFlag, "text", false, "Force human-readable text output even when piped")
 	pf.BoolVarP(&rt.shortFlag, "short", "s", false, "Print a compact summary (overrides piped JSON auto-switch)")
@@ -115,7 +116,7 @@ func (rt *cliRuntime) effectiveConfigPath() (string, error) {
 	if strings.TrimSpace(rt.configPath) != "" {
 		return strings.TrimSpace(rt.configPath), nil
 	}
-	return config.DefaultPath()
+	return config.DefaultPathFromEnv(rt.env)
 }
 
 func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Resolved, error) {
@@ -133,9 +134,13 @@ func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Re
 		Profile:       rt.profile,
 		URL:           rt.url,
 		User:          rt.user,
+		UserSet:       flags.Changed("user"),
 		Password:      rt.password,
+		PasswordSet:   flags.Changed("password"),
 		APIKey:        rt.apiKey,
+		APIKeySet:     flags.Changed("api-key"),
 		Bearer:        rt.bearer,
+		BearerSet:     flags.Changed("bearer"),
 		CACert:        rt.cacert,
 		Insecure:      rt.insecure,
 		InsecureSet:   flags.Changed("insecure"),
@@ -164,6 +169,10 @@ func resolveTargetFlagOrArg(cmd *cobra.Command, args []string, flagName, flagVal
 	return strings.TrimSpace(args[0]), nil
 }
 
+func stripUTF8BOM(b []byte) []byte {
+	return bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))
+}
+
 func readDataOrFile(stdin io.Reader, raw string) ([]byte, error) {
 	if raw == "" {
 		return nil, nil
@@ -179,18 +188,26 @@ func readDataOrFile(stdin io.Reader, raw string) ([]byte, error) {
 		if len(b) > maxStdinBodyBytes {
 			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("stdin request body exceeded %d MiB limit", maxStdinBodyBytes>>20), nil)
 		}
-		return b, nil
+		return stripUTF8BOM(b), nil
 	}
 	if strings.HasPrefix(raw, "@") {
 		path := strings.TrimSpace(strings.TrimPrefix(raw, "@"))
 		if path == "" {
 			return nil, exitcode.New(exitcode.BadRequest, "empty @file path", nil)
 		}
-		b, err := os.ReadFile(path)
+		f, err := os.Open(path)
 		if err != nil {
 			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("read body file %s", path), err)
 		}
-		return b, nil
+		defer func() { _ = f.Close() }()
+		b, err := io.ReadAll(io.LimitReader(f, maxStdinBodyBytes+1))
+		if err != nil {
+			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("read body file %s", path), err)
+		}
+		if len(b) > maxStdinBodyBytes {
+			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("body file %s exceeded %d MiB limit", path, maxStdinBodyBytes>>20), nil)
+		}
+		return stripUTF8BOM(b), nil
 	}
-	return []byte(raw), nil
+	return stripUTF8BOM([]byte(raw)), nil
 }

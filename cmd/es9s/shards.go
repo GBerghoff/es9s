@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -43,14 +44,21 @@ func newShardsCmd(rt *cliRuntime) *cobra.Command {
 
 			explicitDotPattern := strings.HasPrefix(targetIndex, ".")
 			filtered := make([]client.ShardInfo, 0, len(shards))
+			hiddenSystemUnassigned := 0
 			for _, sh := range shards {
-				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(sh.Index) {
-					continue
-				}
 				if unassigned && sh.State != "UNASSIGNED" {
 					continue
 				}
+				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(sh.Index) {
+					if sh.State == "UNASSIGNED" {
+						hiddenSystemUnassigned++
+					}
+					continue
+				}
 				filtered = append(filtered, sh)
+			}
+			if unassigned && len(filtered) == 0 && hiddenSystemUnassigned > 0 && rt.stderr != nil {
+				_, _ = fmt.Fprintf(rt.stderr, "note: %d unassigned shard(s) in .system indices hidden; pass --include-system to view\n", hiddenSystemUnassigned)
 			}
 
 			if rt.useJSON() {

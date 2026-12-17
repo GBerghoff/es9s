@@ -47,14 +47,21 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 
 			filtered := make([]client.IndexInfo, 0, len(indices))
 			explicitDotPattern := strings.HasPrefix(targetPattern, ".")
+			hiddenSystemUnhealthy := 0
 			for _, idx := range indices {
-				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(idx.Index) {
-					continue
-				}
 				if unhealthy && (idx.Health == "green" || idx.Status == "close") {
 					continue
 				}
+				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(idx.Index) {
+					if idx.Health != "green" && idx.Status != "close" {
+						hiddenSystemUnhealthy++
+					}
+					continue
+				}
 				filtered = append(filtered, idx)
+			}
+			if unhealthy && len(filtered) == 0 && hiddenSystemUnhealthy > 0 && rt.stderr != nil {
+				_, _ = fmt.Fprintf(rt.stderr, "note: %d unhealthy .system index/indices hidden; pass --include-system to view\n", hiddenSystemUnhealthy)
 			}
 
 			if err := sortIndices(filtered, sortBy); err != nil {

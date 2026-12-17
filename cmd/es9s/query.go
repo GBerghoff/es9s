@@ -1,17 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/render"
 )
 
 func newQueryCmd(rt *cliRuntime) *cobra.Command {
 	var (
+		indexFlag   string
 		luceneQuery string
 		dslRaw      string
 		size        int
@@ -29,20 +32,28 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
   echo '{"query":{"match_all":{}}}' | es9s query logs-checkout -d -`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			index := "_all"
-			if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
-				index = strings.TrimSpace(args[0])
+			targetIdx, err := resolveTargetFlagOrArg(cmd, args, "index", indexFlag)
+			if err != nil {
+				return err
 			}
-			if size <= 0 {
-				return exitcode.New(exitcode.BadRequest, "--size must be > 0", nil)
+			if targetIdx == "" {
+				targetIdx = "_all"
 			}
-			if strings.TrimSpace(luceneQuery) != "" && strings.TrimSpace(dslRaw) != "" {
+			if size < 0 || size > 10000 {
+				return exitcode.New(exitcode.BadRequest, "--size must be between 0 and 10000", nil)
+			}
+			hasQ := cmd.Flags().Changed("query") || strings.TrimSpace(luceneQuery) != ""
+			hasD := cmd.Flags().Changed("data") || strings.TrimSpace(dslRaw) != ""
+			if hasQ && hasD {
 				return exitcode.New(exitcode.BadRequest, "--query and --data cannot be combined", nil)
 			}
 
 			dslBytes, err := readDataOrFile(rt.stdin, dslRaw)
 			if err != nil {
 				return err
+			}
+			if hasD && len(bytes.TrimSpace(dslBytes)) == 0 {
+				return exitcode.New(exitcode.BadRequest, "--data query body cannot be empty", nil)
 			}
 
 			var fields []string
@@ -59,10 +70,19 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			sr, err := c.Search(ctx, index, luceneQuery, dslBytes, size, sortExpr, fields)
+			sr, err := c.SearchWithOptions(ctx, client.SearchOptions{
+				Index:        targetIdx,
+				Query:        luceneQuery,
+				DSL:          dslBytes,
+				Size:         size,
+				SizeExplicit: cmd.Flags().Changed("size"),
+				Sort:         sortExpr,
+				Fields:       fields,
+			})
 			if err != nil {
 				return err
 			}
@@ -82,9 +102,10 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&indexFlag, "index", "", "Optional index name or glob pattern (defaults to _all)")
 	cmd.Flags().StringVarP(&luceneQuery, "query", "q", "", "Lucene query string (e.g. 'status:500')")
 	cmd.Flags().StringVarP(&dslRaw, "data", "d", "", "JSON Query DSL body, @file path, or - for stdin")
-	cmd.Flags().IntVar(&size, "size", 10, "Maximum number of hits to return")
+	cmd.Flags().IntVar(&size, "size", 10, "Maximum number of hits to return (0 for aggregations/counts, max 10000)")
 	cmd.Flags().StringVar(&sortExpr, "sort", "", "Sort expression (e.g. timestamp:desc)")
 	cmd.Flags().StringVar(&fieldsCSV, "fields", "", "Comma-separated _source fields to include")
 	cmd.Flags().BoolVar(&rawOut, "raw", false, "Keep full numeric vector arrays in _source")

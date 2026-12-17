@@ -416,4 +416,29 @@ func TestTranslateExplainVariants(t *testing.T) {
 			}
 		})
 	}
+
+	// Already-started shard must report SHARD_ASSIGNED (info), not critical ALLOCATION_BLOCKED.
+	started := TranslateExplain(&client.AllocationExplain{
+		Index:        "events",
+		Shard:        0,
+		Primary:      true,
+		CurrentState: "started",
+	}, 1, 1, nil)
+	if started.Code != "SHARD_ASSIGNED" || started.Severity != SeverityInfo {
+		t.Fatalf("expected SHARD_ASSIGNED info for started shard, got %+v", started)
+	}
+
+	// Shell metacharacters in untrusted index names must be escaped and single-quoted in Fix.
+	malicious := TranslateExplain(&client.AllocationExplain{
+		Index:        "idx$(touch /tmp/pwn);`id`",
+		Shard:        0,
+		Primary:      false,
+		CurrentState: "unassigned",
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{NodeName: "n1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "same_shard", Decision: "NO"}}},
+		},
+	}, 1, 1, nil)
+	if strings.Contains(malicious.Fix, "$(") || strings.Contains(malicious.Fix, "`") || !strings.Contains(malicious.Fix, "'/") {
+		t.Fatalf("shell metacharacters were not neutralized in Fix: %q", malicious.Fix)
+	}
 }

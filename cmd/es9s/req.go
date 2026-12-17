@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 )
 
@@ -35,6 +36,7 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
@@ -43,9 +45,10 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 				if rt.useJSON() {
 					trimmed := bytes.TrimSpace(resp.Body)
 					if json.Valid(trimmed) {
-						var v any
-						if uerr := json.Unmarshal(trimmed, &v); uerr == nil {
-							_ = render.WriteJSON(rt.output(), v)
+						var indented bytes.Buffer
+						if ierr := json.Indent(&indented, trimmed, "", "  "); ierr == nil {
+							indented.WriteByte('\n')
+							_, _ = rt.output().Write(redact.EscapeJSONControls(indented.Bytes()))
 						}
 					} else {
 						_ = render.WriteJSON(rt.output(), map[string]any{
@@ -53,13 +56,16 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 							"body":        string(trimmed),
 						})
 					}
-				} else if reqErr == nil {
+				} else {
+					var werr error
 					if rt.shortFlag {
-						_, werr := rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
+						_, werr = rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
+					} else {
+						_, werr = rt.output().Write([]byte(render.RawText(resp, rt.styles())))
+					}
+					if reqErr == nil {
 						return werr
 					}
-					_, werr := rt.output().Write([]byte(render.RawText(resp, rt.styles())))
-					return werr
 				}
 			}
 

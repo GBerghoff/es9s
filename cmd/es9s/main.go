@@ -64,6 +64,13 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 			return rt.validateOutputFlags()
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if rt.jsonFlag || rt.shortFlag || rt.textFlag {
+				return exitcode.New(
+					exitcode.BadRequest,
+					"--json, --short, and --text require a subcommand (e.g. 'es9s doctor --short')",
+					nil,
+				)
+			}
 			if !rt.isTTY(rt.stdin) || !rt.isTTY(rt.stdout) {
 				return exitcode.New(
 					exitcode.BadRequest,
@@ -75,6 +82,7 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			cfgPath, _ := rt.effectiveConfigPath()
 			prog := tea.NewProgram(tui.NewModel(c, rt.styles(), tui.Options{
 				ConfigPath:  cfgPath,
@@ -86,7 +94,6 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 	}
 
 	cmd.CompletionOptions.HiddenDefaultCmd = true
-	cmd.SetHelpCommand(&cobra.Command{Hidden: true})
 
 	cmd.SetOut(rt.output())
 	cmd.SetErr(rt.stderr)
@@ -108,6 +115,13 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 	cmd.AddCommand(newQueryCmd(rt))
 	cmd.AddCommand(newReqCmd(rt))
 	cmd.AddCommand(newProfileCmd(rt))
+
+	cmd.InitDefaultHelpCmd()
+	for _, sub := range cmd.Commands() {
+		if sub.Name() == "help" {
+			sub.Hidden = true
+		}
+	}
 
 	return cmd
 }

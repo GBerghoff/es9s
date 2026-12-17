@@ -36,9 +36,21 @@ func TestWriteGuard(t *testing.T) {
 		{"POST", "/app-logs/_explain/1", true},
 		{"POST", "/app-logs/_doc/1/_explain", true},
 		{"POST", "/_sql", true},
+		{"POST", "/_sql/translate", true},
 		{"POST", "/_ppl", true},
 		{"POST", "/_query", true},
-		{"POST", "/_query/async", true},
+		{"POST", "/_query/async", false},
+		{"POST", "/%3Clogs-%7Bnow%2Fd%7D%3E/_search", true},
+		{"POST", "/donn%C3%A9es-*/_search", true},
+		{"POST", "/_search#/../orders/_delete_by_query", false},
+		{"GET", "/_cluster/health#frag", false},
+		{"GET", "/%2e%2e/admin", false},
+		{"GET", "/_flush", false},
+		{"GET", "/%5fflush", false},
+		{"GET", "/app-logs/_refresh", false},
+		{"GET", "/_search?scroll=1m", false},
+		{"GET", "/_search/scroll", false},
+		{"GET", "/app-logs?_method=DELETE", false},
 		{"POST", "/_plugins/_sql", true},
 		{"POST", "/_plugins/_ppl", true},
 		{"POST", "/_plugins/_sql/_explain", true},
@@ -603,5 +615,48 @@ func TestWildcardPatternsAndSearchShardsAggs(t *testing.T) {
 
 	if got := escapeIndexPattern("idx with space,payments*"); got != "idx%20with%20space,payments*" {
 		t.Fatalf("escapeIndexPattern = %q", got)
+	}
+}
+
+func TestPrecisionPreservationAndRawPathRedaction(t *testing.T) {
+	ctx := context.Background()
+	var seenDSL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/_search"):
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			seenDSL = buf.String()
+			_, _ = w.Write([]byte(`{"took":1,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"logs","_id":"1","_source":{"trace_id":1734468010123456789}}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	sr, err := c.Search(ctx, "<logs-{now/d}>", "", []byte(`{"query":{"term":{"trace_id":1734468010123456789}}}`), 5, "", nil)
+	if err != nil {
+		t.Fatalf("date-math POST Search failed: %v", err)
+	}
+	if !strings.Contains(seenDSL, "1734468010123456789") {
+		t.Fatalf("outbound 64-bit integer lost precision: %s", seenDSL)
+	}
+	encodedHits, _ := json.Marshal(sr.Hits)
+	if !strings.Contains(string(encodedHits), "1734468010123456789") {
+		t.Fatalf("inbound 64-bit integer lost precision: %s", encodedHits)
+	}
+
+	rawResp, err := c.RawRequest(ctx, "GET", "/_cluster/health?api_key=topsecret123", nil)
+	if err != nil {
+		t.Fatalf("RawRequest failed: %v", err)
+	}
+	if strings.Contains(rawResp.Path, "topsecret123") || !strings.Contains(rawResp.Path, "[REDACTED]") {
+		t.Fatalf("RawResponse.Path leaked query secret: %q", rawResp.Path)
 	}
 }

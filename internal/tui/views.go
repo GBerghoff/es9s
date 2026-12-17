@@ -10,11 +10,14 @@ import (
 )
 
 func (m Model) renderHeader() string {
-	w := max(20, m.width)
+	w := max(1, m.width)
 	st := m.styles
 	s := redact.SanitizeInline
 
 	cluster := "connecting..."
+	if !m.loading && m.info == nil && m.health == nil && m.errMsg != "" {
+		cluster = "disconnected"
+	}
 	flavorVer := ""
 	status := "unknown"
 	nodesStr := "Nodes: -"
@@ -27,7 +30,10 @@ func (m Model) renderHeader() string {
 		if cluster == "" {
 			cluster = s(m.info.Name)
 		}
-		flavorVer = fmt.Sprintf("%s %s", s(string(m.info.Flavor)), s(m.info.Version))
+		fv := strings.TrimSpace(fmt.Sprintf("%s %s", s(string(m.info.Flavor)), s(m.info.Version)))
+		if fv != "" && fv != "unknown" {
+			flavorVer = fv
+		}
 	}
 	if m.health != nil {
 		if m.health.ClusterName != "" {
@@ -52,10 +58,13 @@ func (m Model) renderHeader() string {
 		ctxBadge = "  " + st.Accent.Render("[profile:"+s(m.profileName)+"]")
 	}
 
-	topLine := fmt.Sprintf("%s  %s (%s)%s  %s  %s  %s  %s  %s  %s",
+	clusterTitle := cluster
+	if flavorVer != "" {
+		clusterTitle = fmt.Sprintf("%s (%s)", cluster, flavorVer)
+	}
+	topLine := fmt.Sprintf("%s  %s%s  %s  %s  %s  %s  %s  %s",
 		st.Title.Render("es9s"),
-		cluster,
-		flavorVer,
+		clusterTitle,
 		ctxBadge,
 		modeBadge,
 		st.HealthBadge(status),
@@ -84,12 +93,12 @@ func (m Model) renderHeader() string {
 	if m.activeView == ViewShards && m.unassignedOnly {
 		tabLine += "  " + st.Warn.Render("[unassigned-only]")
 	}
-	if m.activeView == ViewIndices && m.showSystem {
+	if (m.activeView == ViewIndices || m.activeView == ViewShards) && m.showSystem {
 		tabLine += "  " + st.Accent.Render("[+system]")
 	}
 
 	divider := st.Divider.Render(strings.Repeat("-", max(0, w)))
-	return topLine + "\n" + tabLine + "\n" + divider
+	return render.Truncate(topLine, w) + "\n" + render.Truncate(tabLine, w) + "\n" + divider
 }
 
 func (m Model) renderFooter() string {
@@ -112,14 +121,14 @@ func (m Model) renderFooter() string {
 	}
 
 	if m.errMsg != "" {
-		return st.Fail.Render("Error: " + render.Truncate(s(m.errMsg), max(10, m.width-8)))
+		return render.Truncate(st.Fail.Render("Error: "+s(m.errMsg)), max(1, m.width))
 	}
 
 	hints := m.viewHints()
 	if m.statusMsg != "" {
-		return st.Pass.Render(s(m.statusMsg)) + "  " + st.Dim.Render(hints)
+		return render.Truncate(st.Pass.Render(s(m.statusMsg))+"  "+st.Dim.Render(hints), max(1, m.width))
 	}
-	return st.Dim.Render(hints)
+	return render.Truncate(st.Dim.Render(hints), max(1, m.width))
 }
 
 func (m Model) viewHints() string {
@@ -129,11 +138,11 @@ func (m Model) viewHints() string {
 	case ViewIndices:
 		return "[Enter/d] docs  [m] mappings  [s] settings  [h] shards  [.] system  [/] filter  [o/O] sort"
 	case ViewShards:
-		return "[Enter/e] explain  [u] unassigned-only  [/] filter  [o/O] sort  [?] help"
+		return "[Enter/e] explain  [u] unassigned-only  [.] system  [/] filter  [o/O] sort  [?] help"
 	case ViewNodes:
 		return "[Enter/p] thread pools  [t] hot threads  [/] filter  [o/O] sort  [?] help"
 	case ViewTasks:
-		return "[/] filter  [o/O] sort  [r] refresh  [:] cmd  [?] help"
+		return "[Enter/d] detail  [/] filter  [o/O] sort  [r] refresh  [:] cmd  [?] help"
 	case ViewAliases:
 		return "[Enter] jump to index  [d] docs  [m] mappings  [/] filter  [o/O] sort  [?] help"
 	case ViewQuery:
@@ -334,6 +343,11 @@ func (m Model) renderDoctorView(bodyHeight int) string {
 	if m.doctorRep == nil {
 		if m.loading {
 			return m.styles.Dim.Render("Fetching cluster diagnostics...")
+		}
+		if m.errMsg != "" {
+			msg := m.styles.Fail.Render("Connection / authentication failed:") + "\n  " + redact.SanitizeInline(m.errMsg) + "\n\n" +
+				m.styles.Dim.Render("Press [c] to switch profile, [r] to retry, or [q] to quit.")
+			return sliceScrollableLines(strings.Split(msg, "\n"), 0, bodyHeight)
 		}
 		return m.styles.Dim.Render("No diagnostics loaded yet. Press r to refresh.")
 	}

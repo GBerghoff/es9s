@@ -68,7 +68,7 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	}
 	info, err := c.Info(ctx)
 	if err != nil {
-		if exitcode.CodeOf(err) == exitcode.Auth {
+		if client.IsHTTPForbidden(err) {
 			info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
 		} else {
 			return nil, err
@@ -230,36 +230,63 @@ func explainUnassignedShards(ctx context.Context, c *client.Client, health *clie
 	return nil
 }
 
+func isDataCapableRole(role string) bool {
+	r := strings.ToLower(strings.TrimSpace(role))
+	if r == "" || r == "-" {
+		return true
+	}
+	if strings.Contains(r, ",") || strings.Contains(r, "_") || len(r) > 12 {
+		for _, tok := range []string{"data", "hot", "warm", "cold", "frozen", "content"} {
+			if strings.Contains(r, tok) {
+				return true
+			}
+		}
+		if strings.Contains(r, "master") || strings.Contains(r, "cluster_manager") || strings.Contains(r, "ingest") || strings.Contains(r, "coordinating") {
+			return false
+		}
+	}
+	return strings.ContainsAny(r, "dhwcfs")
+}
+
 func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *ClusterSummary) []Finding {
 	var floodNodes, highNodes, lowNodes []string
+	var maxFloodDisk, maxHighDisk, maxLowDisk float64
 	var critHeapNodes, highHeapNodes []string
+	var maxCritHeap, maxHighHeap float64
 	allHighNodesHaveHeadroom := true
 
 	for _, n := range nodes {
 		if n.HeapPercent > summary.MaxHeapPercent {
 			summary.MaxHeapPercent = n.HeapPercent
 		}
-		if n.DiskUsedPercent > summary.MaxDiskUsedPercent {
+		if isDataCapableRole(n.Role) && n.DiskUsedPercent > summary.MaxDiskUsedPercent {
 			summary.MaxDiskUsedPercent = n.DiskUsedPercent
 		}
 
-		switch {
-		case n.DiskUsedPercent >= 95:
-			floodNodes = append(floodNodes, n.Name)
-		case n.DiskUsedPercent >= 90:
-			highNodes = append(highNodes, n.Name)
-			if n.DiskAvailBytes < minGreenHighDiskAvailBytes {
-				allHighNodesHaveHeadroom = false
+		if isDataCapableRole(n.Role) {
+			switch {
+			case n.DiskUsedPercent >= 95:
+				floodNodes = append(floodNodes, n.Name)
+				maxFloodDisk = max(maxFloodDisk, n.DiskUsedPercent)
+			case n.DiskUsedPercent >= 90:
+				highNodes = append(highNodes, n.Name)
+				maxHighDisk = max(maxHighDisk, n.DiskUsedPercent)
+				if n.DiskAvailBytes < minGreenHighDiskAvailBytes {
+					allHighNodesHaveHeadroom = false
+				}
+			case n.DiskUsedPercent >= 85:
+				lowNodes = append(lowNodes, n.Name)
+				maxLowDisk = max(maxLowDisk, n.DiskUsedPercent)
 			}
-		case n.DiskUsedPercent >= 85:
-			lowNodes = append(lowNodes, n.Name)
 		}
 
 		switch {
 		case n.HeapPercent >= 92:
 			critHeapNodes = append(critHeapNodes, n.Name)
+			maxCritHeap = max(maxCritHeap, n.HeapPercent)
 		case n.HeapPercent >= 85:
 			highHeapNodes = append(highHeapNodes, n.Name)
+			maxHighHeap = max(maxHighHeap, n.HeapPercent)
 		}
 	}
 
@@ -270,7 +297,7 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 			Code:        "DISK_FLOOD_WATERMARK",
 			Severity:    SeverityCritical,
 			Title:       "Node disk usage exceeded 95% flood-stage watermark",
-			Explanation: fmt.Sprintf("Nodes (%s) are >= 95%% disk used (max %.1f%%). Indices may be locked read-only (read_only_allow_delete).", strings.Join(floodNodes, ", "), summary.MaxDiskUsedPercent),
+			Explanation: fmt.Sprintf("Nodes (%s) are >= 95%% disk used (max %.1f%%). Indices may be locked read-only (read_only_allow_delete).", strings.Join(floodNodes, ", "), maxFloodDisk),
 			Fix:         "Free disk space on the affected nodes, then clear the read-only block: es9s req PUT /_all/_settings --allow-write -d '{\"index.blocks.read_only_allow_delete\":null}'",
 			Nodes:       floodNodes,
 		})
@@ -285,7 +312,7 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 			Code:        "DISK_HIGH_WATERMARK",
 			Severity:    sev,
 			Title:       "Node disk usage exceeded 90% high watermark",
-			Explanation: fmt.Sprintf("Nodes (%s) are >= 90%% disk used (max %.1f%%). Cluster will attempt to relocate shards off these nodes.", strings.Join(highNodes, ", "), summary.MaxDiskUsedPercent),
+			Explanation: fmt.Sprintf("Nodes (%s) are >= 90%% disk used (max %.1f%%). Cluster will attempt to relocate shards off these nodes.", strings.Join(highNodes, ", "), maxHighDisk),
 			Fix:         "Free disk space, delete stale indices, or expand storage on affected nodes.",
 			Nodes:       highNodes,
 		})
@@ -296,7 +323,7 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 			Code:        "DISK_LOW_WATERMARK",
 			Severity:    SeverityWarning,
 			Title:       "Node disk usage exceeded 85% low watermark",
-			Explanation: fmt.Sprintf("Nodes (%s) are >= 85%% disk used (max %.1f%%). New shards will not be allocated to these nodes.", strings.Join(lowNodes, ", "), summary.MaxDiskUsedPercent),
+			Explanation: fmt.Sprintf("Nodes (%s) are >= 85%% disk used (max %.1f%%). New shards will not be allocated to these nodes.", strings.Join(lowNodes, ", "), maxLowDisk),
 			Fix:         "Free disk space or prune old indices before adding new shards.",
 			Nodes:       lowNodes,
 		})
@@ -307,7 +334,7 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 			Code:        "JVM_HEAP_CRITICAL",
 			Severity:    SeverityCritical,
 			Title:       "Node JVM heap usage is critically high (>= 92%)",
-			Explanation: fmt.Sprintf("Nodes (%s) reached %.0f%% JVM heap. Risk of long GC pauses, circuit breaker errors, or OOM.", strings.Join(critHeapNodes, ", "), summary.MaxHeapPercent),
+			Explanation: fmt.Sprintf("Nodes (%s) reached %.0f%% JVM heap. Risk of long GC pauses, circuit breaker errors, or OOM.", strings.Join(critHeapNodes, ", "), maxCritHeap),
 			Fix:         "Check heavy aggregations, fielddata cache usage, or oversized shard counts per node.",
 			Nodes:       critHeapNodes,
 		})
@@ -318,7 +345,7 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 			Code:        "JVM_HEAP_HIGH",
 			Severity:    SeverityWarning,
 			Title:       "Node JVM heap usage is elevated (>= 85%)",
-			Explanation: fmt.Sprintf("Nodes (%s) reached %.0f%% JVM heap, leaving narrow headroom before GC throttling.", strings.Join(highHeapNodes, ", "), summary.MaxHeapPercent),
+			Explanation: fmt.Sprintf("Nodes (%s) reached %.0f%% JVM heap, leaving narrow headroom before GC throttling.", strings.Join(highHeapNodes, ", "), maxHighHeap),
 			Fix:         "Inspect running search tasks ('es9s tasks') and shard counts.",
 			Nodes:       highHeapNodes,
 		})
@@ -395,7 +422,7 @@ func mergeFindings(findings []Finding) []Finding {
 		existing.Indices = uniqueSorted(append(existing.Indices, f.Indices...))
 		existing.Nodes = uniqueSorted(append(existing.Nodes, f.Nodes...))
 		if len(existing.Indices) > 1 && existing.Code == "SINGLE_NODE_REPLICA" {
-			existing.Fix = fmt.Sprintf("Set replicas to 0 on affected indices: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"number_of_replicas\":0}}'", strings.Join(existing.Indices, ","))
+			existing.Fix = "Set replicas to 0 on affected indices: " + formatSettingsPutCmd(strings.Join(existing.Indices, ","), `{"index":{"number_of_replicas":0}}`)
 		}
 		grouped[k] = existing
 	}

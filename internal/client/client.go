@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +24,16 @@ import (
 )
 
 const maxResponseBytes = 32 << 20 // 32 MiB safety cap per API call
+
+var forbiddenBaseSuffixes = []string{
+	"/_doc",
+	"/_create",
+	"/_update",
+	"/_bulk",
+	"/_delete_by_query",
+	"/_update_by_query",
+	"/_reindex",
+}
 
 // Client communicates with Elasticsearch and OpenSearch clusters via raw JSON HTTP.
 type Client struct {
@@ -42,15 +53,39 @@ func New(cfg config.Resolved) (*Client, error) {
 		cfg.Timeout = config.DefaultTimeout
 	}
 
-	u, err := url.Parse(strings.TrimRight(cfg.URL, "/"))
+	trimmedURL := strings.TrimSpace(cfg.URL)
+	if strings.ContainsAny(trimmedURL, "?#") {
+		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q: query parameters and # fragments are not allowed", redact.URL(trimmedURL)), nil)
+	}
+
+	u, err := url.Parse(strings.TrimRight(trimmedURL, "/"))
 	if err != nil {
-		safeErr := errors.New(redact.SanitizeInline(redact.ScrubSecrets(err.Error(), cfg.Password, cfg.APIKey, cfg.Bearer)))
+		inner := err
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			inner = ue.Err
+		}
+		safeErr := errors.New(redact.SanitizeInline(redact.ScrubSecrets(inner.Error(), cfg.Password, cfg.APIKey, cfg.Bearer)))
 		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q", redact.URL(cfg.URL)), safeErr)
 	}
 
+	cleanBasePath := strings.ToLower(strings.TrimRight(u.Path, "/"))
+	for _, suf := range forbiddenBaseSuffixes {
+		if strings.HasSuffix(cleanBasePath, suf) {
+			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL path %q: cannot end with %q", redact.SanitizeInline(u.Path), suf), nil)
+		}
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   min(5*time.Second, cfg.Timeout),
+		KeepAlive: 30 * time.Second,
+	}
 	tr := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -91,6 +126,13 @@ func New(cfg config.Resolved) (*Client, error) {
 	}, nil
 }
 
+// Close releases idle HTTP keep-alive connections held by this client.
+func (c *Client) Close() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 // Config returns a redacted summary of the client's connection settings.
 func (c *Client) Config() config.Resolved {
 	return c.cfg.RedactedSummary()
@@ -106,8 +148,15 @@ func (c *Client) Timeout() time.Duration {
 	return c.cfg.Timeout
 }
 
+func (c *Client) hasConfiguredAuth() bool {
+	return c.cfg.APIKey != "" || c.cfg.Bearer != "" || c.cfg.User != "" || c.cfg.Password != ""
+}
+
 func (c *Client) buildURL(rawPath string) string {
 	p := strings.TrimSpace(rawPath)
+	if fIdx := strings.IndexByte(p, '#'); fIdx >= 0 {
+		p = p[:fIdx]
+	}
 	if p == "" {
 		p = "/"
 	}
@@ -120,9 +169,6 @@ func (c *Client) buildURL(rawPath string) string {
 	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
 		pathPart = p[:qIdx]
 		rawQuery = p[qIdx+1:]
-	}
-	if fIdx := strings.IndexByte(rawQuery, '#'); fIdx >= 0 {
-		rawQuery = rawQuery[:fIdx]
 	}
 
 	basePath := strings.TrimRight(c.baseURL.Path, "/")
@@ -232,8 +278,11 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, b
 	resp, err := c.httpClient.Do(req)
 	durMs := time.Since(start).Milliseconds()
 	if err != nil {
-		safeErr := errors.New(redact.SanitizeInline(c.scrub(err.Error())))
-		return 0, nil, nil, durMs, exitcode.New(exitcode.Connection, fmt.Sprintf("%s %s failed", safeM, safePath), safeErr)
+		errText := redact.SanitizeInline(c.scrub(err.Error()))
+		if hint := connectionErrorHint(errText); hint != "" {
+			errText += " " + hint
+		}
+		return 0, nil, nil, durMs, exitcode.New(exitcode.Connection, fmt.Sprintf("%s %s failed", safeM, safePath), errors.New(errText))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -252,6 +301,18 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, b
 	return resp.StatusCode, redact.Headers(resp.Header), respBytes, durMs, nil
 }
 
+func connectionErrorHint(errText string) string {
+	lower := strings.ToLower(errText)
+	switch {
+	case strings.Contains(lower, "x509:") || strings.Contains(lower, "unknown authority"):
+		return "(hint: pass --cacert <pem> or --insecure)"
+	case strings.Contains(lower, `\x15\x03`) || strings.Contains(lower, "http response to https client") || strings.Contains(lower, "malformed http response"):
+		return "(hint: check http:// vs https:// in --url)"
+	default:
+		return ""
+	}
+}
+
 // Do executes an HTTP request and maps non-2xx responses to exit-code-backed CodedErrors.
 func (c *Client) Do(ctx context.Context, method, rawPath string, body []byte) (int, []byte, error) {
 	status, _, respBytes, _, err := c.doHTTP(ctx, method, rawPath, body)
@@ -262,6 +323,11 @@ func (c *Client) Do(ctx context.Context, method, rawPath string, body []byte) (i
 		return status, respBytes, err
 	}
 	return status, respBytes, nil
+}
+
+// IsHTTPForbidden reports whether err represents an HTTP 403 Forbidden response.
+func IsHTTPForbidden(err error) bool {
+	return err != nil && exitcode.CodeOf(err) == exitcode.Auth && strings.Contains(err.Error(), "(HTTP 403)")
 }
 
 func (c *Client) mapHTTPError(status int, body []byte, rawPath string) error {
@@ -278,8 +344,14 @@ func (c *Client) mapHTTPError(status int, body []byte, rawPath string) error {
 	switch {
 	case status >= 300 && status < 400:
 		return exitcode.New(exitcode.Connection, fmt.Sprintf("%s returned redirect HTTP %d (redirects are disabled)", safePath, status), nil)
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return exitcode.New(exitcode.Auth, fmt.Sprintf("authentication/authorization failed on %s (HTTP %d)%s", safePath, status, suffix), nil)
+	case status == http.StatusUnauthorized:
+		hint := ""
+		if !c.hasConfiguredAuth() {
+			hint = " (hint: pass -u/-p, --api-key, --bearer, or -P <profile>)"
+		}
+		return exitcode.New(exitcode.Auth, fmt.Sprintf("authentication failed on %s (HTTP %d)%s%s", safePath, status, suffix, hint), nil)
+	case status == http.StatusForbidden:
+		return exitcode.New(exitcode.Auth, fmt.Sprintf("authorization failed on %s (HTTP %d)%s", safePath, status, suffix), nil)
 	case status >= 400 && status < 500:
 		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("request %s failed (HTTP %d)%s", safePath, status, suffix), nil)
 	default:
@@ -293,19 +365,45 @@ func extractErrorReason(body []byte) string {
 		return ""
 	}
 	var payload struct {
-		Error any `json:"error"`
+		Error   any    `json:"error"`
+		Message string `json:"message"`
 	}
-	if err := json.Unmarshal(trimmed, &payload); err == nil && payload.Error != nil {
-		switch v := payload.Error.(type) {
-		case string:
-			return strings.TrimSpace(v)
-		case map[string]any:
-			if reason, ok := v["reason"].(string); ok && reason != "" {
-				return strings.TrimSpace(reason)
+	if err := json.Unmarshal(trimmed, &payload); err == nil {
+		if payload.Error != nil {
+			if msg := formatErrorField(payload.Error); msg != "" {
+				return msg
 			}
-			if typ, ok := v["type"].(string); ok && typ != "" {
-				return strings.TrimSpace(typ)
-			}
+		}
+		if strings.TrimSpace(payload.Message) != "" {
+			return strings.TrimSpace(payload.Message)
+		}
+	}
+	if len(trimmed) <= 160 && trimmed[0] != '<' && !bytes.ContainsAny(trimmed, "\r\n") {
+		return string(trimmed)
+	}
+	return ""
+}
+
+func formatErrorField(errVal any) string {
+	switch v := errVal.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		reason, _ := v["reason"].(string)
+		details, _ := v["details"].(string)
+		reason = strings.TrimSpace(reason)
+		details = strings.TrimSpace(details)
+		if reason != "" && details != "" && !strings.Contains(reason, details) {
+			return reason + " (" + details + ")"
+		}
+		if reason != "" {
+			return reason
+		}
+		if details != "" {
+			return details
+		}
+		if typ, ok := v["type"].(string); ok && strings.TrimSpace(typ) != "" {
+			return strings.TrimSpace(typ)
 		}
 	}
 	return ""
