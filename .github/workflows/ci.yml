@@ -71,6 +71,8 @@ jobs:
       - name: Start Elasticsearch and OpenSearch single-node containers
         shell: bash
         run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          df -h /
           sudo sysctl -w vm.max_map_count=262144 || true
           docker run -d --name es9s-live-es \
             -p 127.0.0.1:9200:9200 \
@@ -117,6 +119,10 @@ jobs:
             else
               vec_mapping='{"type":"knn_vector","dimension":64}'
             fi
+
+            curl -fsS -X PUT "${base}/_cluster/settings" \
+              -H 'Content-Type: application/json' \
+              -d '{"persistent":{"cluster.routing.allocation.disk.threshold_enabled":false}}' >/dev/null
 
             curl -fsS -X PUT "${base}/payments-2026" \
               -H 'Content-Type: application/json' \
