@@ -873,7 +873,9 @@ func (m Model) openTaskDetailOverlay(t client.TaskInfo) Model {
 	if strings.TrimSpace(desc) == "" {
 		desc = "(none)"
 	}
-	lines := []string{
+	descLines := strings.Split(desc, "\n")
+	lines := make([]string, 0, 9+len(descLines))
+	lines = append(lines,
 		fmt.Sprintf("Task ID:     %s", s(t.TaskID)),
 		fmt.Sprintf("Parent Task: %s", parent),
 		fmt.Sprintf("Node:        %s", s(t.Node)),
@@ -883,8 +885,8 @@ func (m Model) openTaskDetailOverlay(t client.TaskInfo) Model {
 		fmt.Sprintf("Running:     %s", s(t.RunningTime)),
 		"",
 		"Description:",
-	}
-	for _, ln := range strings.Split(desc, "\n") {
+	)
+	for _, ln := range descLines {
 		lines = append(lines, "  "+ln)
 	}
 	m.errMsg = ""
