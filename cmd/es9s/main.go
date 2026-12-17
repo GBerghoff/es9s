@@ -45,7 +45,17 @@ func newRootCmd(rt *cliRuntime) *cobra.Command {
 		Short: "Terminal UI and diagnostic CLI for Elasticsearch and OpenSearch",
 		Long: `es9s is a k9s-style terminal UI and read-safe CLI for Elasticsearch (7/8/9)
 and OpenSearch (2/3). Run 'es9s' in a terminal for the interactive UI, or run
-subcommands such as 'es9s doctor --short' and 'es9s doctor --json' for structured diagnostics.`,
+subcommands such as 'es9s doctor --short' and 'es9s doctor --json' for diagnostics.
+
+When stdout is piped or non-interactive, subcommands automatically emit JSON unless
+--text or --short is passed. Keep JSON stdout separate from stderr (avoid 2>&1).`,
+		Example: `  es9s
+  es9s doctor --short --no-color
+  es9s doctor --url http://localhost:9200 --json
+  es9s -P prod indices --unhealthy --sort size
+  es9s inspect payments* --mappings
+  es9s query logs-* -q "status:500" --size 10
+  es9s req POST /_query -d @query.json`,
 		Version:       resolveVersion(),
 		SilenceUsage:  true,
 		SilenceErrors: true,

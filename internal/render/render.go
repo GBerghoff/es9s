@@ -26,12 +26,14 @@ type FieldMapping struct {
 
 // InspectResult bundles index metadata, flattened mappings, settings, and sample docs.
 type InspectResult struct {
-	Index      string             `json:"index"`
-	Summary    *client.IndexInfo  `json:"summary,omitempty"`
-	Mappings   []FieldMapping     `json:"mappings,omitempty"`
-	Settings   map[string]any     `json:"settings,omitempty"`
-	SampleDocs []client.SearchHit `json:"sample_docs,omitempty"`
-	TotalHits  int64              `json:"total_hits,omitempty"`
+	Index         string             `json:"index"`
+	Summary       *client.IndexInfo  `json:"summary,omitempty"`
+	Mappings      []FieldMapping     `json:"mappings,omitempty"`
+	Settings      map[string]any     `json:"settings,omitempty"`
+	SampleDocs    []client.SearchHit `json:"sample_docs,omitempty"`
+	TotalHits     int64              `json:"total_hits,omitempty"`
+	Warnings      []string           `json:"warnings,omitempty"`
+	SampleWarning string             `json:"sample_warning,omitempty"`
 }
 
 // ExplainResult wraps raw allocation explain output alongside its translated diagnosis.
@@ -499,9 +501,13 @@ func DoctorText(rep *doctor.Report, st ui.Styles) string {
 		fmt.Fprintf(&b, "\n  %s %s (%s)\n", badge, st.Value.Render(sanitizeLine(f.Title)), sanitizeLine(f.Code))
 		fmt.Fprintf(&b, "    %s\n", sanitizeLine(f.Explanation))
 		if len(f.Indices) > 0 {
+			unit := "shards"
+			if f.ShardCount == 1 {
+				unit = "shard"
+			}
 			fmt.Fprintf(&b, "    %s %s", st.Dim.Render("Indices:"), sanitizeLine(strings.Join(f.Indices, ", ")))
 			if f.ShardCount > 0 {
-				fmt.Fprintf(&b, " (%d shards)", f.ShardCount)
+				fmt.Fprintf(&b, " (%d %s)", f.ShardCount, unit)
 			}
 			b.WriteByte('\n')
 		}
@@ -520,11 +526,12 @@ func IndicesText(indices []client.IndexInfo, st ui.Styles) string {
 	if len(indices) == 0 {
 		return st.Dim.Render("No indices matched.") + "\n"
 	}
+	idxW := calcColWidth(24, 60, len(indices), func(i int) string { return sanitizeLine(indices[i].Index) })
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "%-7s %-7s %-36s %4s %4s %10s %10s\n",
-		"HEALTH", "STATUS", "INDEX", "PRI", "REP", "DOCS", "SIZE")
-	b.WriteString(st.Divider.Render(strings.Repeat("-", 84)) + "\n")
+	fmt.Fprintf(&b, "%-7s %-7s %s %4s %4s %10s %10s\n",
+		"HEALTH", "STATUS", PadRight("INDEX", idxW), "PRI", "REP", "DOCS", "SIZE")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", idxW+48)) + "\n")
 
 	for _, idx := range indices {
 		healthVal := sanitizeLine(idx.Health)
@@ -540,7 +547,7 @@ func IndicesText(indices []client.IndexInfo, st ui.Styles) string {
 		fmt.Fprintf(&b, "%s %s %s %4d %4d %10d %10s\n",
 			health,
 			PadRight(sanitizeLine(idx.Status), 7),
-			PadRight(sanitizeLine(idx.Index), 36),
+			PadRight(sanitizeLine(idx.Index), idxW),
 			idx.Primary,
 			idx.Replica,
 			idx.DocsCount,
@@ -555,19 +562,21 @@ func ShardsText(shards []client.ShardInfo, st ui.Styles) string {
 	if len(shards) == 0 {
 		return st.Dim.Render("No shards matched.") + "\n"
 	}
+	idxW := calcColWidth(24, 56, len(shards), func(i int) string { return sanitizeLine(shards[i].Index) })
+	nodeW := calcColWidth(14, 32, len(shards), func(i int) string { return sanitizeLine(shards[i].Node) })
 	var b strings.Builder
 
 	fmt.Fprintf(&b, "%s %s %s %s %s %s %s %s\n",
-		PadRight("INDEX", 28),
+		PadRight("INDEX", idxW),
 		PadLeft("SHARD", 5),
 		PadRight("P/R", 3),
 		PadRight("STATE", 12),
 		PadLeft("DOCS", 10),
 		PadLeft("SIZE", 10),
-		PadRight("NODE", 18),
+		PadRight("NODE", nodeW),
 		"REASON",
 	)
-	b.WriteString(st.Divider.Render(strings.Repeat("-", 108)) + "\n")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", idxW+nodeW+62)) + "\n")
 
 	for _, sh := range shards {
 		prirep := sanitizeLine(sh.PriRep)
@@ -590,14 +599,14 @@ func ShardsText(shards []client.ShardInfo, st ui.Styles) string {
 		}
 
 		fmt.Fprintf(&b, "%s %5d %s %s %10d %s %s %s\n",
-			PadRight(sanitizeLine(sh.Index), 28),
+			PadRight(sanitizeLine(sh.Index), idxW),
 			sh.Shard,
 			PadRight(prirep, 3),
 			stateCell,
 			sh.Docs,
 			PadLeft(FormatBytes(sh.StoreBytes), 10),
-			PadRight(sanitizeLine(sh.Node), 18),
-			Truncate(sanitizeLine(sh.UnassignedReason), 24),
+			PadRight(sanitizeLine(sh.Node), nodeW),
+			Truncate(sanitizeLine(sh.UnassignedReason), 32),
 		)
 	}
 	return b.String()
@@ -608,26 +617,31 @@ func TasksText(tasks []client.TaskInfo, st ui.Styles) string {
 	if len(tasks) == 0 {
 		return st.Dim.Render("No tasks matched.") + "\n"
 	}
+	nodeW := calcColWidth(14, 32, len(tasks), func(i int) string { return sanitizeLine(tasks[i].Node) })
+	actW := calcColWidth(24, 44, len(tasks), func(i int) string { return sanitizeLine(tasks[i].Action) })
+	typeW := calcColWidth(8, 16, len(tasks), func(i int) string { return sanitizeLine(tasks[i].Type) })
+	runW := calcColWidth(7, 24, len(tasks), func(i int) string { return sanitizeLine(tasks[i].RunningTime) })
+	idW := calcColWidth(12, 36, len(tasks), func(i int) string { return sanitizeLine(tasks[i].TaskID) })
 	var b strings.Builder
 
 	fmt.Fprintf(&b, "%s %s %s %s %s %s\n",
-		PadRight("NODE", 18),
-		PadRight("ACTION", 30),
-		PadRight("TYPE", 10),
-		PadLeft("RUNNING", 9),
-		PadRight("TASK_ID", 16),
+		PadRight("NODE", nodeW),
+		PadRight("ACTION", actW),
+		PadRight("TYPE", typeW),
+		PadLeft("RUNNING", runW),
+		PadRight("TASK_ID", idW),
 		"DESCRIPTION",
 	)
-	b.WriteString(st.Divider.Render(strings.Repeat("-", 112)) + "\n")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", nodeW+actW+typeW+runW+idW+18)) + "\n")
 
 	for _, t := range tasks {
 		fmt.Fprintf(&b, "%s %s %s %s %s %s\n",
-			PadRight(sanitizeLine(t.Node), 18),
-			PadRight(sanitizeLine(t.Action), 30),
-			PadRight(sanitizeLine(t.Type), 10),
-			PadLeft(sanitizeLine(t.RunningTime), 9),
-			PadRight(sanitizeLine(t.TaskID), 16),
-			Truncate(sanitizeLine(t.Description), 32),
+			PadRight(sanitizeLine(t.Node), nodeW),
+			PadRight(sanitizeLine(t.Action), actW),
+			PadRight(sanitizeLine(t.Type), typeW),
+			PadLeft(sanitizeLine(t.RunningTime), runW),
+			PadRight(sanitizeLine(t.TaskID), idW),
+			Truncate(sanitizeLine(t.Description), 48),
 		)
 	}
 	return b.String()
@@ -704,6 +718,16 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 		)
 	}
 
+	if len(res.Warnings) > 0 || res.SampleWarning != "" {
+		b.WriteString("\n" + st.Section.Render("WARNINGS") + "\n")
+		for _, w := range res.Warnings {
+			fmt.Fprintf(&b, "  %s %s\n", st.Warn.Render("!"), sanitizeLine(w))
+		}
+		if res.SampleWarning != "" {
+			fmt.Fprintf(&b, "  %s %s\n", st.Warn.Render("!"), sanitizeLine(res.SampleWarning))
+		}
+	}
+
 	if len(res.Mappings) > 0 {
 		b.WriteString("\n" + st.Section.Render(fmt.Sprintf("MAPPINGS (%d fields)", len(res.Mappings))) + "\n")
 		for _, m := range res.Mappings {
@@ -734,7 +758,11 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 			if err != nil {
 				continue
 			}
-			fmt.Fprintf(&b, "  _id=%s\n%s\n", sanitizeLine(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
+			if hit.Index != "" {
+				fmt.Fprintf(&b, "  [%s] _id=%s\n%s\n", sanitizeLine(hit.Index), sanitizeLine(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
+			} else {
+				fmt.Fprintf(&b, "  _id=%s\n%s\n", sanitizeLine(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
+			}
 		}
 	}
 	return b.String()
@@ -754,7 +782,17 @@ func SearchText(res *client.SearchResponse, st ui.Styles) string {
 		len(res.Hits),
 		res.Took,
 	)
-	if len(res.Hits) == 0 {
+	if res.ShardFailed > 0 {
+		fmt.Fprintf(&b, "%s partial results: %d of %d shard(s) failed\n", st.Warn.Render("!"), res.ShardFailed, res.ShardTotal)
+		if res.Shards != nil {
+			limit := min(len(res.Shards.Failures), 3)
+			for i := 0; i < limit; i++ {
+				f := res.Shards.Failures[i]
+				fmt.Fprintf(&b, "  shard %s[%d]: %s\n", sanitizeLine(f.Index), f.Shard, sanitizeLine(f.Reason))
+			}
+		}
+	}
+	if len(res.Hits) == 0 && len(res.Aggregations) == 0 {
 		b.WriteString(st.Dim.Render("No documents matched.") + "\n")
 		return b.String()
 	}
@@ -770,6 +808,12 @@ func SearchText(res *client.SearchResponse, st ui.Styles) string {
 			continue
 		}
 		b.WriteString(indentLines(FormatJSON(docBytes, st), "  ") + "\n")
+	}
+	if len(res.Aggregations) > 0 {
+		b.WriteString("\n" + st.Section.Render("AGGREGATIONS") + "\n")
+		if aggBytes, err := encodeJSONCompact(res.Aggregations); err == nil {
+			b.WriteString(FormatJSON(aggBytes, st) + "\n")
+		}
 	}
 	return b.String()
 }
@@ -796,11 +840,13 @@ func AliasesText(aliases []client.AliasInfo, st ui.Styles) string {
 	if len(aliases) == 0 {
 		return st.Dim.Render("No aliases matched.") + "\n"
 	}
+	aliasW := calcColWidth(20, 48, len(aliases), func(i int) string { return sanitizeLine(aliases[i].Alias) })
+	idxW := calcColWidth(24, 56, len(aliases), func(i int) string { return sanitizeLine(aliases[i].Index) })
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "%-28s %-32s %-6s %-6s %-12s %-12s\n",
-		"ALIAS", "INDEX", "WRITE", "FILTER", "IDX_ROUTE", "SRCH_ROUTE")
-	b.WriteString(st.Divider.Render(strings.Repeat("-", 100)) + "\n")
+	fmt.Fprintf(&b, "%s %s %-6s %-6s %-12s %-12s\n",
+		PadRight("ALIAS", aliasW), PadRight("INDEX", idxW), "WRITE", "FILTER", "IDX_ROUTE", "SRCH_ROUTE")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", aliasW+idxW+40)) + "\n")
 
 	for _, a := range aliases {
 		writeCell := PadRight("no", 6)
@@ -812,8 +858,8 @@ func AliasesText(aliases []client.AliasInfo, st ui.Styles) string {
 			fltCell = "yes"
 		}
 		fmt.Fprintf(&b, "%s %s %s %-6s %s %s\n",
-			PadRight(sanitizeLine(a.Alias), 28),
-			PadRight(sanitizeLine(a.Index), 32),
+			PadRight(sanitizeLine(a.Alias), aliasW),
+			PadRight(sanitizeLine(a.Index), idxW),
 			writeCell,
 			fltCell,
 			PadRight(sanitizeLine(a.RoutingIndex), 12),
@@ -828,11 +874,12 @@ func NodesText(nodes []client.NodeInfo, st ui.Styles) string {
 	if len(nodes) == 0 {
 		return st.Dim.Render("No nodes matched.") + "\n"
 	}
+	nodeW := calcColWidth(16, 36, len(nodes), func(i int) string { return sanitizeLine(nodes[i].Name) })
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "%-22s %-15s %-12s %-2s %5s %6s %6s %5s %6s %6s\n",
-		"NODE", "IP", "ROLES", "M", "CPU%", "LOAD", "HEAP%", "RAM%", "DISK%", "SHARDS")
-	b.WriteString(st.Divider.Render(strings.Repeat("-", 96)) + "\n")
+	fmt.Fprintf(&b, "%s %-15s %-12s %-2s %5s %6s %6s %5s %6s %6s\n",
+		PadRight("NODE", nodeW), "IP", "ROLES", "M", "CPU%", "LOAD", "HEAP%", "RAM%", "DISK%", "SHARDS")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", nodeW+74)) + "\n")
 
 	for _, n := range nodes {
 		master := ""
@@ -855,7 +902,7 @@ func NodesText(nodes []client.NodeInfo, st ui.Styles) string {
 		}
 
 		fmt.Fprintf(&b, "%s %s %s %-2s %4.0f%% %6.2f %s %4.0f%% %s %6d\n",
-			PadRight(sanitizeLine(n.Name), 22),
+			PadRight(sanitizeLine(n.Name), nodeW),
 			PadRight(sanitizeLine(n.IP), 15),
 			PadRight(sanitizeLine(n.Role), 12),
 			master,
@@ -875,11 +922,13 @@ func ThreadPoolsText(pools []client.ThreadPoolInfo, st ui.Styles) string {
 	if len(pools) == 0 {
 		return st.Dim.Render("No thread pool entries matched.") + "\n"
 	}
+	nodeW := calcColWidth(16, 36, len(pools), func(i int) string { return sanitizeLine(pools[i].NodeName) })
+	poolW := calcColWidth(18, 44, len(pools), func(i int) string { return sanitizeLine(pools[i].Name) })
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "%-22s %-22s %7s %7s %9s %11s %6s\n",
-		"NODE", "POOL", "ACTIVE", "QUEUE", "REJECTED", "COMPLETED", "SIZE")
-	b.WriteString(st.Divider.Render(strings.Repeat("-", 90)) + "\n")
+	fmt.Fprintf(&b, "%s %s %7s %7s %9s %11s %6s\n",
+		PadRight("NODE", nodeW), PadRight("POOL", poolW), "ACTIVE", "QUEUE", "REJECTED", "COMPLETED", "SIZE")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", nodeW+poolW+46)) + "\n")
 
 	for _, tp := range pools {
 		queueCell := fmt.Sprintf("%7d", tp.Queue)
@@ -891,8 +940,8 @@ func ThreadPoolsText(pools []client.ThreadPoolInfo, st ui.Styles) string {
 			rejCell = st.Fail.Render(rejCell)
 		}
 		fmt.Fprintf(&b, "%s %s %7d %s %s %11d %6d\n",
-			PadRight(sanitizeLine(tp.NodeName), 22),
-			PadRight(sanitizeLine(tp.Name), 22),
+			PadRight(sanitizeLine(tp.NodeName), nodeW),
+			PadRight(sanitizeLine(tp.Name), poolW),
 			tp.Active,
 			queueCell,
 			rejCell,
@@ -901,6 +950,20 @@ func ThreadPoolsText(pools []client.ThreadPoolInfo, st ui.Styles) string {
 		)
 	}
 	return b.String()
+}
+
+func calcColWidth(minW, maxW, n int, at func(int) string) int {
+	w := minW
+	for i := 0; i < n; i++ {
+		cw := lipgloss.Width(at(i))
+		if cw > w {
+			w = cw
+		}
+	}
+	if w > maxW {
+		w = maxW
+	}
+	return w
 }
 
 // HotThreadsText renders formatted hot-threads sections for one or more nodes.

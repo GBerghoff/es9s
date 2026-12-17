@@ -18,10 +18,17 @@ func newShardsCmd(rt *cliRuntime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "shards",
+		Use:   "shards [index]",
 		Short: "List shard states, locations, and unassigned reasons",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Example: `  es9s shards --unassigned
+  es9s shards "payments*"
+  es9s shards --index logs-checkout --text`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetIndex, err := resolveTargetFlagOrArg(cmd, args, "index", index)
+			if err != nil {
+				return err
+			}
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
@@ -29,12 +36,12 @@ func newShardsCmd(rt *cliRuntime) *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			shards, err := c.CatShards(ctx, index)
+			shards, err := c.CatShards(ctx, targetIndex)
 			if err != nil {
 				return err
 			}
 
-			explicitDotPattern := strings.HasPrefix(strings.TrimSpace(index), ".")
+			explicitDotPattern := strings.HasPrefix(targetIndex, ".")
 			filtered := make([]client.ShardInfo, 0, len(shards))
 			for _, sh := range shards {
 				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(sh.Index) {

@@ -452,4 +452,50 @@ func TestShortRenderers(t *testing.T) {
 	if out := RawShort(&client.RawResponse{Method: "GET", Path: "/_cluster/health", StatusCode: http.StatusOK, DurationMs: 7, Body: []byte(`{"status":"green"}`)}, plain); !strings.Contains(out, "HTTP 200") || !strings.Contains(out, `{"status":"green"}`) {
 		t.Fatalf("unexpected RawShort:\n%s", out)
 	}
+
+	// Regression checks for UX fixes: untruncated fixes, task units, alias priority, shard warnings.
+	multiRep := &doctor.Report{
+		ClusterName: "es-local",
+		Flavor:      client.FlavorElasticsearch,
+		Version:     "8.17.0",
+		Status:      "red",
+		ExitCode:    exitcode.Critical,
+		Findings: []doctor.Finding{
+			{Code: "ROUTING_OR_TIER_MISMATCH", Severity: doctor.SeverityCritical, Title: "Routing mismatch", Fix: `es9s req PUT /fulfillment-events/_settings --allow-write -d '{"index":{"routing":{"allocation":{"require":{"rack":null}}}}}'`},
+			{Code: "SINGLE_NODE_REPLICA", Severity: doctor.SeverityWarning, Title: "Replica unassigned", Fix: `es9s req PUT /catalog-v1,catalog-v2/_settings --allow-write -d '{"index":{"number_of_replicas":0}}'`},
+		},
+	}
+	multiShort := DoctorShort(multiRep, plain)
+	if !strings.Contains(multiShort, "--allow-write -d '{\"index\":{\"number_of_replicas\":0}}'") || !strings.Contains(multiShort, `"rack":null`) {
+		t.Fatalf("expected untruncated multi-finding fixes in DoctorShort:\n%s", multiShort)
+	}
+
+	microTasks := []client.TaskInfo{{Node: "n1", Action: "cluster:monitor/tasks/lists", Type: "transport", RunningTime: "174.8micros", TaskID: "1FB7OpUHQfyLYdCe61oD6g:123"}}
+	if out := TasksText(microTasks, plain); !strings.Contains(out, "174.8micros") {
+		t.Fatalf("TasksText truncated RunningTime unit:\n%s", out)
+	}
+	if out := TasksShort(microTasks, plain); !strings.Contains(out, "174.8micros") {
+		t.Fatalf("TasksShort truncated RunningTime unit:\n%s", out)
+	}
+
+	aliasList := []client.AliasInfo{
+		{Alias: "a1", Index: "idx1"},
+		{Alias: "a2", Index: "idx2"},
+		{Alias: "a3", Index: "idx3"},
+		{Alias: "a4", Index: "idx4"},
+		{Alias: "payments-write", Index: "payments-2", IsWriteIndex: true, HasFilter: true},
+	}
+	if out := AliasesShort(aliasList, plain); !strings.Contains(out, "payments-write") || !strings.Contains(out, "[filter]") {
+		t.Fatalf("AliasesShort buried write-index alias:\n%s", out)
+	}
+
+	partialSearch := SearchText(&client.SearchResponse{
+		TotalHits: 1, TotalRel: "eq", Took: 2,
+		ShardTotal: 5, ShardFailed: 1,
+		Shards:       &client.SearchShards{Total: 5, Successful: 4, Failed: 1, Failures: []client.SearchShardFailure{{Index: "fulfillment-events", Shard: 0, Reason: "no_shard_available"}}},
+		Aggregations: map[string]any{"buckets": []any{1}},
+	}, plain)
+	if !strings.Contains(partialSearch, "partial results: 1 of 5 shard(s) failed") || !strings.Contains(partialSearch, "AGGREGATIONS") {
+		t.Fatalf("expected shard failure warning and AGGREGATIONS in SearchText:\n%s", partialSearch)
+	}
 }

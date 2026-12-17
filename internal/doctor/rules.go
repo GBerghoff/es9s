@@ -152,7 +152,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			Severity:    sev,
 			Title:       "Shard routing, tier, or awareness filter mismatch",
 			Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "No online data node satisfies the index routing or tier preferences."),
-			Fix:         fmt.Sprintf("Inspect index routing settings: es9s inspect %s --settings", indices[0]),
+			Fix:         routingMismatchFix(indices[0], lowerDecider, deciderExpl),
 			Indices:     indices,
 			Nodes:       deniedNodes,
 			ShardCount:  shardCount,
@@ -265,4 +265,66 @@ func firstSentence(parts ...string) string {
 		}
 	}
 	return ""
+}
+
+func routingMismatchFix(index, lowerDecider, expl string) string {
+	if op, attr, ok := parseRoutingAllocationFilter(expl); ok {
+		return fmt.Sprintf("Check node attrs (es9s req GET /_cat/nodeattrs) or clear filter: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"routing\":{\"allocation\":{\"%s\":{\"%s\":null}}}}}'", index, op, attr)
+	}
+	if lowerDecider == "filter" || lowerDecider == "awareness" {
+		return fmt.Sprintf("Inspect index routing settings (es9s inspect %s --settings) and node attrs (es9s req GET /_cat/nodeattrs).", index)
+	}
+	return fmt.Sprintf("Inspect index tier/routing settings: es9s inspect %s --settings", index)
+}
+
+func parseRoutingAllocationFilter(expl string) (op string, attr string, ok bool) {
+	lower := strings.ToLower(expl)
+	const prefix = "index.routing.allocation."
+	idx := strings.Index(lower, prefix)
+	if idx < 0 {
+		return "", "", false
+	}
+	rest := lower[idx+len(prefix):]
+	for _, cand := range []string{"require", "include", "exclude"} {
+		if strings.HasPrefix(rest, cand) {
+			op = cand
+			break
+		}
+	}
+	if op == "" {
+		return "", "", false
+	}
+	fIdx := strings.Index(lower, "filters [")
+	if fIdx < 0 {
+		return "", "", false
+	}
+	inner := expl[fIdx+len("filters ["):]
+	end := strings.IndexByte(inner, ']')
+	if end <= 0 {
+		return "", "", false
+	}
+	inner = strings.TrimSpace(inner[:end])
+	sep := strings.IndexAny(inner, ":=")
+	if sep <= 0 {
+		return "", "", false
+	}
+	attr = strings.TrimSpace(inner[:sep])
+	if !isSafeRoutingKey(attr) {
+		return "", "", false
+	}
+	return op, attr, true
+}
+
+func isSafeRoutingKey(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }

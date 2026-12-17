@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-  <img alt="es9s — Elasticsearch &amp; OpenSearch in your terminal" src="assets/banner.png">
+  <img alt="es9s: Elasticsearch &amp; OpenSearch in your terminal" src="assets/banner.png">
 </picture>
 
 # es9s
@@ -55,16 +55,16 @@ fix:     Set replicas to 0 for single-node clusters: es9s req PUT /payments-2026
 |---------|---------|
 | `es9s` | Launch interactive TUI (requires a TTY) |
 | `es9s doctor` | Diagnose cluster health, node thresholds, and unassigned shards with fixes |
-| `es9s indices` | List indices (shows `.ds-*` data streams; excludes `.system` indices by default) |
-| `es9s shards` | List shard states and unassigned reasons (`--index`, `--unassigned`) |
-| `es9s aliases` | List alias-to-index mappings (`--pattern`, `--write-only`) |
-| `es9s nodes` | List nodes (`--node`), `--thread-pools`, and `--hot-threads` |
+| `es9s indices [pattern]` | List indices (shows `.ds-*` data streams; excludes `.system` indices by default) |
+| `es9s shards [index]` | List shard states and unassigned reasons (`--index`, `--unassigned`) |
+| `es9s aliases [pattern]` | List alias-to-index mappings (`--pattern`, `--write-only`) |
+| `es9s nodes` | List nodes (`--node`), `--thread-pools` (`--active`), and `--hot-threads` |
 | `es9s tasks` | List active cluster tasks (`--node`, `--action`) |
-| `es9s explain` | Explain unassigned shard allocation (`--index`, `--shard`, `--primary`, `--raw`) |
+| `es9s explain [index]` | Explain unassigned shard allocation (`--index`, `--shard`, `--primary`, `--raw`) |
 | `es9s inspect <index>` | Show flattened field mappings (`--mappings`), `--settings`, and `--sample N` docs |
-| `es9s query [index]` | Search via Lucene (`-q`) or JSON DSL (`-d`), bounded by `--size` and `--fields` |
+| `es9s query [index]` | Search via Lucene (`-q`) or JSON DSL (`-d`, `@file`, or `-`), with `--size` and `--fields` |
 | `es9s req <METHOD> <PATH>` | Send a REST request (`-d`); mutating requests blocked unless `--allow-write` is set |
-| `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add`, `use`, `rm`) in `~/.config/es9s/config.yaml` |
+| `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add`, `use`, `rm`) |
 
 Pass `--short` (`-s`) for compact 4-8 line triage output, `--json` for JSON, or `--text` for table output when piped. Stdout switches to JSON automatically when piped unless `--text` or `--short` is passed.
 
@@ -103,7 +103,7 @@ CA certs load only for `https://` when `--insecure` is false, and config saves p
 
 ## Read-Only Safety & AI Agents
 
-`es9s` defaults to read-only mode (`[RO]`) in both the TUI and CLI. `GET`, `HEAD`, `OPTIONS`, and read-only `POST` endpoints (`_search`, `_msearch`, `_count`, `_explain`, `_sql`, `_ppl`, `_query` ES|QL, `_analyze`, `_field_caps`, `_rank_eval`, `_search_shards`, `_terms_enum`, `_validate/query`, `_cluster/allocation/explain`, `_render/search_template`) are allowed. Path encoding/traversal tricks and `PUT`/`DELETE`/`PATCH`/mutating `POST` endpoints fail with exit `5` unless `--allow-write` is passed. Redirects are disabled so credentials cannot leak across hosts.
+`es9s` defaults to read-only mode (`[RO]`) in both the TUI and CLI. `GET`, `HEAD`, `OPTIONS`, and read-only `POST` endpoints (`_search`, `_msearch`, `_count`, `_explain`, `_sql`, `_ppl`, `_plugins/_ppl`, `_plugins/_sql`, `_query` ES|QL, `_analyze`, `_field_caps`, `_rank_eval`, `_search_shards`, `_terms_enum`, `_validate/query`, `_cluster/allocation/explain`, `_render/search_template`) are allowed. Path encoding/traversal tricks and `PUT`/`DELETE`/`PATCH`/mutating `POST` endpoints fail with exit `5` unless `--allow-write` is passed. Redirects are disabled so credentials cannot leak across hosts.
 
 ```bash
 npx skills add GBerghoff/es9s

@@ -14,8 +14,11 @@ func newDoctorCmd(rt *cliRuntime) *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
 		Short: "Diagnose cluster health, unassigned shards, and node thresholds",
-		Long:  "Queries cluster health, node stats, shards, and allocation explain to report root causes and fixes.",
-		Args:  cobra.NoArgs,
+		Long:  "Queries cluster health, node stats, shards, and allocation explain to report root causes and fixes.\nExit codes: 0=green, 1=yellow/warning, 2=red/critical.",
+		Example: `  es9s doctor --short --no-color
+  es9s doctor --json
+  es9s -P prod doctor --text`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {

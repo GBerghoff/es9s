@@ -15,6 +15,8 @@ import (
 	"github.com/GBerghoff/es9s/internal/ui"
 )
 
+const maxStdinBodyBytes = 4 << 20 // 4 MiB limit for -d - / -d @-
+
 type cliRuntime struct {
 	stdin  io.Reader
 	stdout io.Writer
@@ -69,10 +71,10 @@ func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf.BoolVarP(&rt.insecure, "insecure", "k", false, "Skip TLS certificate verification")
 	pf.StringVar(&rt.timeout, "timeout", "", "HTTP request timeout (e.g. 15s)")
 	pf.StringVarP(&rt.profile, "profile", "P", "", "Profile name from config file")
-	pf.StringVar(&rt.configPath, "config", "", "Path to config file (default ~/.config/es9s/config.yaml)")
-	pf.BoolVar(&rt.jsonFlag, "json", false, "Emit machine-readable JSON output")
+	pf.StringVar(&rt.configPath, "config", "", "Path to config file (defaults to OS user config dir)")
+	pf.BoolVar(&rt.jsonFlag, "json", false, "Emit machine-readable JSON output (default when piped)")
 	pf.BoolVar(&rt.textFlag, "text", false, "Force human-readable text output even when piped")
-	pf.BoolVarP(&rt.shortFlag, "short", "s", false, "Print a compact summary for quick checks and AI agents")
+	pf.BoolVarP(&rt.shortFlag, "short", "s", false, "Print a compact summary (overrides piped JSON auto-switch)")
 	pf.BoolVar(&rt.allowWrite, "allow-write", false, "Allow mutating PUT/POST/DELETE/PATCH requests")
 	pf.BoolVar(&rt.noColor, "no-color", false, "Disable ANSI terminal colors")
 }
@@ -152,9 +154,32 @@ func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Re
 	return c, resolved, nil
 }
 
-func readDataOrFile(raw string) ([]byte, error) {
+func resolveTargetFlagOrArg(cmd *cobra.Command, args []string, flagName, flagVal string) (string, error) {
+	if len(args) == 0 {
+		return strings.TrimSpace(flagVal), nil
+	}
+	if cmd.Flags().Changed(flagName) {
+		return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("specify either a positional argument or --%s, not both", flagName), nil)
+	}
+	return strings.TrimSpace(args[0]), nil
+}
+
+func readDataOrFile(stdin io.Reader, raw string) ([]byte, error) {
 	if raw == "" {
 		return nil, nil
+	}
+	if raw == "-" || raw == "@-" {
+		if stdin == nil {
+			return nil, exitcode.New(exitcode.BadRequest, "cannot read body from stdin: input is nil", nil)
+		}
+		b, err := io.ReadAll(io.LimitReader(stdin, maxStdinBodyBytes+1))
+		if err != nil {
+			return nil, exitcode.New(exitcode.BadRequest, "read body from stdin", err)
+		}
+		if len(b) > maxStdinBodyBytes {
+			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("stdin request body exceeded %d MiB limit", maxStdinBodyBytes>>20), nil)
+		}
+		return b, nil
 	}
 	if strings.HasPrefix(raw, "@") {
 		path := strings.TrimSpace(strings.TrimPrefix(raw, "@"))

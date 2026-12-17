@@ -531,3 +531,77 @@ func TestScrubAndErrorSanitization(t *testing.T) {
 		t.Fatalf("apiKey secret leaked in error: %q", err2.Error())
 	}
 }
+
+func TestWildcardPatternsAndSearchShardsAggs(t *testing.T) {
+	ctx := context.Background()
+	var seenCatIdxURI, seenCatShardURI, seenWildcardSearchURI, seenSingleSearchURI string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/_cat/indices"):
+			seenCatIdxURI = r.RequestURI
+			_, _ = w.Write([]byte(`[{"health":"green","status":"open","index":"payments-1","pri":"1","rep":"0","docs.count":"1","docs.deleted":"0","store.size":"100"}]`))
+		case strings.HasPrefix(r.URL.Path, "/_cat/shards"):
+			seenCatShardURI = r.RequestURI
+			_, _ = w.Write([]byte(`[{"index":"payments-1","shard":"0","prirep":"p","state":"STARTED","docs":"1","store":"100","node":"n1"}]`))
+		case strings.HasSuffix(r.URL.Path, "/_search"):
+			if strings.Contains(r.URL.Path, "*") {
+				seenWildcardSearchURI = r.RequestURI
+				_, _ = w.Write([]byte(`{
+					"took":4,
+					"_shards":{"total":3,"successful":2,"skipped":0,"failed":1,"failures":[{"shard":0,"index":"broken-idx","node":"n1","reason":{"type":"no_shard_available_action_exception","reason":"No shard\u001b[31m available"}}]},
+					"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"payments-1","_id":"1","_source":{"status":200}}]},
+					"aggregations":{"by_status":{"buckets":[{"key":200,"doc_count":1}]}}
+				}`))
+				return
+			}
+			seenSingleSearchURI = r.RequestURI
+			_, _ = w.Write([]byte(`{"took":1,"_shards":{"total":1,"successful":1,"failed":0},"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.CatIndices(ctx, "payments*"); err != nil {
+		t.Fatalf("CatIndices wildcard failed: %v", err)
+	}
+	if !strings.HasPrefix(seenCatIdxURI, "/_cat/indices/payments*?") {
+		t.Fatalf("wildcard escaped unexpectedly: %s", seenCatIdxURI)
+	}
+
+	if _, err := c.CatShards(ctx, "payments*"); err != nil {
+		t.Fatalf("CatShards wildcard failed: %v", err)
+	}
+	if !strings.HasPrefix(seenCatShardURI, "/_cat/shards/payments*?") {
+		t.Fatalf("shard wildcard escaped unexpectedly: %s", seenCatShardURI)
+	}
+
+	res, err := c.Search(ctx, "payments*,logs*", "*", nil, 10, "", nil)
+	if err != nil {
+		t.Fatalf("Search wildcard failed: %v", err)
+	}
+	if !strings.HasPrefix(seenWildcardSearchURI, "/payments*,logs*/_search?") || !strings.Contains(seenWildcardSearchURI, "expand_wildcards=open") || !strings.Contains(seenWildcardSearchURI, "ignore_unavailable=true") {
+		t.Fatalf("unexpected wildcard search URI: %s", seenWildcardSearchURI)
+	}
+	if res.Shards == nil || res.Shards.Failed != 1 || len(res.Shards.Failures) != 1 || strings.Contains(res.Shards.Failures[0].Reason, "\x1b") {
+		t.Fatalf("expected sanitized shard failure metadata, got %+v", res.Shards)
+	}
+	if len(res.Aggregations) == 0 {
+		t.Fatal("expected Aggregations to be preserved")
+	}
+
+	if _, err := c.Search(ctx, "payments-1", "*", nil, 10, "", nil); err != nil {
+		t.Fatalf("single index Search failed: %v", err)
+	}
+	if strings.Contains(seenSingleSearchURI, "expand_wildcards") {
+		t.Fatalf("single index search should not force expand_wildcards=open: %s", seenSingleSearchURI)
+	}
+
+	if got := escapeIndexPattern("idx with space,payments*"); got != "idx%20with%20space,payments*" {
+		t.Fatalf("escapeIndexPattern = %q", got)
+	}
+}

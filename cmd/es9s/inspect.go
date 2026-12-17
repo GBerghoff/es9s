@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 )
 
@@ -24,7 +27,11 @@ func newInspectCmd(rt *cliRuntime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "inspect <index>",
 		Short: "Inspect flattened mappings, settings, and sample documents for an index",
-		Args:  cobra.ExactArgs(1),
+		Example: `  es9s inspect logs-checkout
+  es9s inspect payments-read --mappings --json
+  es9s inspect payments-2026 --settings --sample 3
+  es9s inspect audit-2024-closed --sample 0`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.sampleSet = cmd.Flags().Changed("sample")
 			if opts.sampleCount < 0 {
@@ -53,7 +60,7 @@ func newInspectCmd(rt *cliRuntime) *cobra.Command {
 }
 
 func buildInspectResult(ctx context.Context, c *client.Client, index string, opts inspectOptions) (*render.InspectResult, error) {
-	explicitSection := opts.showMappings || opts.showSettings || opts.sampleSet
+	explicitSection := opts.showMappings || opts.showSettings
 	wantSample := 0
 	if opts.sampleSet {
 		wantSample = opts.sampleCount
@@ -71,6 +78,11 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 			return nil, err
 		}
 		res.Mappings = render.FlattenMappings(mp)
+		for _, m := range res.Mappings {
+			if strings.Contains(m.Type, "|") {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("mapping conflict on field %q across indices: %s", m.Path, m.Type))
+			}
+		}
 	}
 	if opts.showSettings || !explicitSection {
 		st, err := c.IndexSettings(ctx, index)
@@ -80,8 +92,17 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 		res.Settings = st
 	}
 	if wantSample > 0 {
+		if !opts.sampleSet && res.Summary != nil && strings.EqualFold(strings.TrimSpace(res.Summary.Status), "close") {
+			res.SampleWarning = "skipped sample_docs: index is closed"
+			return res, nil
+		}
 		sr, err := c.Search(ctx, index, "", nil, wantSample, "", nil)
 		if err != nil {
+			code := exitcode.CodeOf(err)
+			if !opts.sampleSet && !explicitSection && (code == exitcode.BadRequest || code == exitcode.Critical) {
+				res.SampleWarning = "sample_docs unavailable: " + redact.SanitizeInline(err.Error())
+				return res, nil
+			}
 			return nil, err
 		}
 		if opts.rawOut {

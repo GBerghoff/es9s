@@ -15,12 +15,16 @@ func newNodesCmd(rt *cliRuntime) *cobra.Command {
 		nodeName    string
 		threadPools bool
 		hotThreads  bool
+		activeOnly  bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "nodes",
 		Short: "Inspect cluster nodes, thread-pool queues/rejections, and hot threads",
-		Args:  cobra.NoArgs,
+		Example: `  es9s nodes
+  es9s nodes --thread-pools --active --json
+  es9s nodes --hot-threads`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
@@ -31,9 +35,9 @@ func newNodesCmd(rt *cliRuntime) *cobra.Command {
 
 			switch {
 			case threadPools && hotThreads:
-				return runNodesCombined(ctx, c, rt, nodeName)
+				return runNodesCombined(ctx, c, rt, nodeName, activeOnly)
 			case threadPools:
-				return runNodesThreadPools(ctx, c, rt, nodeName)
+				return runNodesThreadPools(ctx, c, rt, nodeName, activeOnly)
 			case hotThreads:
 				return runNodesHotThreads(ctx, c, rt, nodeName)
 			default:
@@ -45,10 +49,21 @@ func newNodesCmd(rt *cliRuntime) *cobra.Command {
 	cmd.Flags().StringVar(&nodeName, "node", "", "Filter output to a specific node name")
 	cmd.Flags().BoolVar(&threadPools, "thread-pools", false, "Inspect _cat/thread_pool queue and rejected counts")
 	cmd.Flags().BoolVar(&hotThreads, "hot-threads", false, "Inspect _nodes/hot_threads CPU stacks")
+	cmd.Flags().BoolVar(&activeOnly, "active", false, "With --thread-pools, include only pools with active, queued, or rejected tasks")
 	return cmd
 }
 
-func runNodesCombined(ctx context.Context, c *client.Client, rt *cliRuntime, nodeName string) error {
+func filterActiveThreadPools(pools []client.ThreadPoolInfo) []client.ThreadPoolInfo {
+	out := make([]client.ThreadPoolInfo, 0, len(pools))
+	for _, tp := range pools {
+		if tp.Active > 0 || tp.Queue > 0 || tp.Rejected > 0 {
+			out = append(out, tp)
+		}
+	}
+	return out
+}
+
+func runNodesCombined(ctx context.Context, c *client.Client, rt *cliRuntime, nodeName string, activeOnly bool) error {
 	nodes, err := fetchFilteredNodes(ctx, c, nodeName)
 	if err != nil {
 		return err
@@ -56,6 +71,9 @@ func runNodesCombined(ctx context.Context, c *client.Client, rt *cliRuntime, nod
 	pools, err := c.CatThreadPool(ctx, nodeName)
 	if err != nil {
 		return err
+	}
+	if activeOnly {
+		pools = filterActiveThreadPools(pools)
 	}
 	hot, err := c.NodeHotThreads(ctx, nodeName)
 	if err != nil {
@@ -79,10 +97,13 @@ func runNodesCombined(ctx context.Context, c *client.Client, rt *cliRuntime, nod
 	return werr
 }
 
-func runNodesThreadPools(ctx context.Context, c *client.Client, rt *cliRuntime, nodeName string) error {
+func runNodesThreadPools(ctx context.Context, c *client.Client, rt *cliRuntime, nodeName string, activeOnly bool) error {
 	pools, err := c.CatThreadPool(ctx, nodeName)
 	if err != nil {
 		return err
+	}
+	if activeOnly {
+		pools = filterActiveThreadPools(pools)
 	}
 	return writeFormattedOutput(rt, pools, render.ThreadPoolsShort(pools, rt.styles()), render.ThreadPoolsText(pools, rt.styles()))
 }

@@ -16,10 +16,17 @@ func newAliasesCmd(rt *cliRuntime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "aliases",
+		Use:   "aliases [pattern]",
 		Short: "List alias-to-index mappings and write-index flags",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Example: `  es9s aliases
+  es9s aliases "payments*"
+  es9s aliases --write-only --json`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetPattern, err := resolveTargetFlagOrArg(cmd, args, "pattern", pattern)
+			if err != nil {
+				return err
+			}
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
@@ -27,7 +34,7 @@ func newAliasesCmd(rt *cliRuntime) *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			aliases, err := c.CatAliases(ctx, pattern)
+			aliases, err := c.CatAliases(ctx, targetPattern)
 			if err != nil {
 				return err
 			}
