@@ -229,31 +229,50 @@ func Resolve(file *File, env func(string) string, ov Overrides) (Resolved, error
 	}
 
 	profileName := firstNonEmpty(ov.Profile, env("ES9S_PROFILE"), file.ActiveProfile)
-	if profileName != "" {
-		prof, ok := file.Profiles[profileName]
-		if !ok {
-			return Resolved{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("profile %q not found", profileName), nil)
-		}
-		res.ProfileName = profileName
-		if prof.URL != "" {
-			res.URL = prof.URL
-		}
-		res.User = prof.User
-		res.Password = prof.Password
-		res.APIKey = prof.APIKey
-		res.Bearer = prof.Bearer
-		res.CACert = prof.CACert
-		res.Insecure = prof.Insecure
-		if prof.Timeout != "" {
-			d, err := time.ParseDuration(prof.Timeout)
-			if err != nil {
-				return Resolved{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid timeout %q in profile %q", prof.Timeout, profileName), err)
-			}
-			res.Timeout = d
-		}
+	if err := applyProfileConfig(&res, file, profileName); err != nil {
+		return Resolved{}, err
 	}
+	if err := applyEnvOverrides(&res, env); err != nil {
+		return Resolved{}, err
+	}
+	if err := applyFlagOverrides(&res, ov); err != nil {
+		return Resolved{}, err
+	}
+	if err := normalizeResolvedURL(&res); err != nil {
+		return Resolved{}, err
+	}
+	return res, nil
+}
 
-	// Environment variable overrides.
+func applyProfileConfig(res *Resolved, file *File, profileName string) error {
+	if profileName == "" {
+		return nil
+	}
+	prof, ok := file.Profiles[profileName]
+	if !ok {
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("profile %q not found", profileName), nil)
+	}
+	res.ProfileName = profileName
+	if prof.URL != "" {
+		res.URL = prof.URL
+	}
+	res.User = prof.User
+	res.Password = prof.Password
+	res.APIKey = prof.APIKey
+	res.Bearer = prof.Bearer
+	res.CACert = prof.CACert
+	res.Insecure = prof.Insecure
+	if prof.Timeout != "" {
+		d, err := time.ParseDuration(prof.Timeout)
+		if err != nil {
+			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid timeout %q in profile %q", prof.Timeout, profileName), err)
+		}
+		res.Timeout = d
+	}
+	return nil
+}
+
+func applyEnvOverrides(res *Resolved, env func(string) string) error {
 	if v := firstNonEmpty(env("ES9S_URL"), env("ES_URL"), env("ELASTICSEARCH_URL"), env("OPENSEARCH_URL")); v != "" {
 		res.URL = v
 	}
@@ -275,19 +294,21 @@ func Resolve(file *File, env func(string) string, ov Overrides) (Resolved, error
 	if v := firstNonEmpty(env("ES9S_INSECURE"), env("ES_INSECURE")); v != "" {
 		parsed, err := parseBoolEnv(v)
 		if err != nil {
-			return Resolved{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid insecure env value %q", v), err)
+			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid insecure env value %q", v), err)
 		}
 		res.Insecure = parsed
 	}
 	if v := strings.TrimSpace(env("ES9S_TIMEOUT")); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
-			return Resolved{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid ES9S_TIMEOUT %q", v), err)
+			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid ES9S_TIMEOUT %q", v), err)
 		}
 		res.Timeout = d
 	}
+	return nil
+}
 
-	// Explicit CLI flag overrides.
+func applyFlagOverrides(res *Resolved, ov Overrides) error {
 	if ov.URL != "" {
 		res.URL = ov.URL
 	}
@@ -312,29 +333,31 @@ func Resolve(file *File, env func(string) string, ov Overrides) (Resolved, error
 	if ov.Timeout != "" {
 		d, err := time.ParseDuration(ov.Timeout)
 		if err != nil {
-			return Resolved{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid --timeout %q", ov.Timeout), err)
+			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid --timeout %q", ov.Timeout), err)
 		}
 		res.Timeout = d
 	}
 	if ov.AllowWriteSet {
 		res.AllowWrite = ov.AllowWrite
 	}
-
 	if res.Timeout <= 0 {
-		return Resolved{}, exitcode.New(exitcode.BadRequest, "timeout must be positive", nil)
+		return exitcode.New(exitcode.BadRequest, "timeout must be positive", nil)
 	}
+	return nil
+}
 
-	// Parse URL, validate scheme/host, and strip embedded credentials.
+func normalizeResolvedURL(res *Resolved) error {
 	u, err := url.Parse(strings.TrimSpace(res.URL))
 	if err != nil {
-		return Resolved{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid URL %q", redact.URL(res.URL)), err)
+		safeErr := errors.New(redact.SanitizeInline(redact.ScrubSecrets(err.Error(), res.Password, res.APIKey, res.Bearer)))
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid URL %q", redact.SanitizeInline(redact.URL(res.URL))), safeErr)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return Resolved{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("unsupported URL scheme %q (expected http or https)", u.Scheme), nil)
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("unsupported URL scheme %q (expected http or https)", redact.SanitizeInline(u.Scheme)), nil)
 	}
 	if u.Host == "" {
-		return Resolved{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("URL missing host: %q", redact.URL(res.URL)), nil)
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("URL missing host: %q", redact.SanitizeInline(redact.URL(res.URL))), nil)
 	}
 	if u.User != nil {
 		if res.User == "" {
@@ -346,8 +369,7 @@ func Resolve(file *File, env func(string) string, ov Overrides) (Resolved, error
 		u.User = nil
 	}
 	res.URL = strings.TrimRight(u.String(), "/")
-
-	return res, nil
+	return nil
 }
 
 func firstNonEmpty(values ...string) string {

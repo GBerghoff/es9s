@@ -30,11 +30,15 @@ func newDoctorCmd(rt *cliRuntime) *cobra.Command {
 			}
 
 			if rt.useJSON() {
-				if err := render.WriteJSON(rt.stdout, rep); err != nil {
+				if err := render.WriteJSON(rt.output(), rep); err != nil {
+					return err
+				}
+			} else if rt.shortFlag {
+				if _, err := rt.output().Write([]byte(render.DoctorShort(rep, rt.styles()))); err != nil {
 					return err
 				}
 			} else {
-				if _, err := cmd.OutOrStdout().Write([]byte(render.DoctorText(rep, rt.styles()))); err != nil {
+				if _, err := rt.output().Write([]byte(render.DoctorText(rep, rt.styles()))); err != nil {
 					return err
 				}
 			}

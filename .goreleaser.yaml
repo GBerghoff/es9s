@@ -22,11 +22,11 @@ builds:
       - -s -w -X main.version={{.Version}}
 
 archives:
-  - format: tar.gz
+  - formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: "checksums.txt"
@@ -62,3 +62,21 @@ release:
   github:
     owner: GBerghoff
     name: es9s
+
+homebrew_casks:
+  - name: es9s
+    binaries:
+      - es9s
+    repository:
+      owner: GBerghoff
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/GBerghoff/es9s"
+    description: "Terminal UI and diagnostic CLI for Elasticsearch and OpenSearch"
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/es9s"]
+          end

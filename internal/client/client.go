@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/GBerghoff/es9s/internal/config"
@@ -25,9 +26,10 @@ const maxResponseBytes = 32 << 20 // 32 MiB safety cap per API call
 
 // Client communicates with Elasticsearch and OpenSearch clusters via raw JSON HTTP.
 type Client struct {
-	baseURL    *url.URL
-	cfg        config.Resolved
-	httpClient *http.Client
+	baseURL           *url.URL
+	cfg               config.Resolved
+	httpClient        *http.Client
+	useClusterManager atomic.Bool
 }
 
 // New constructs a Client from resolved configuration.
@@ -42,7 +44,8 @@ func New(cfg config.Resolved) (*Client, error) {
 
 	u, err := url.Parse(strings.TrimRight(cfg.URL, "/"))
 	if err != nil {
-		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q", redact.URL(cfg.URL)), err)
+		safeErr := errors.New(redact.SanitizeInline(redact.ScrubSecrets(err.Error(), cfg.Password, cfg.APIKey, cfg.Bearer)))
+		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q", redact.URL(cfg.URL)), safeErr)
 	}
 
 	tr := &http.Transport{
@@ -98,7 +101,12 @@ func (c *Client) AllowWrite() bool {
 	return c.cfg.AllowWrite
 }
 
-func (c *Client) buildURL(rawPath string) (string, error) {
+// Timeout returns the configured HTTP request timeout.
+func (c *Client) Timeout() time.Duration {
+	return c.cfg.Timeout
+}
+
+func (c *Client) buildURL(rawPath string) string {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		p = "/"
@@ -122,7 +130,7 @@ func (c *Client) buildURL(rawPath string) (string, error) {
 	u.Path = basePath + pathPart
 	u.RawPath = ""
 	u.RawQuery = rawQuery
-	return u.String(), nil
+	return u.String()
 }
 
 func (c *Client) applyAuth(req *http.Request) {
@@ -141,7 +149,24 @@ func (c *Client) applyAuth(req *http.Request) {
 }
 
 func (c *Client) scrub(s string) string {
-	return redact.ScrubSecrets(s, c.cfg.Password, c.cfg.APIKey, c.cfg.Bearer)
+	if c == nil {
+		return redact.ScrubSecrets(s)
+	}
+	secrets := make([]string, 0, 7)
+	secrets = append(secrets, c.cfg.Password, c.cfg.APIKey, c.cfg.Bearer)
+	if trimmedKey := strings.TrimSpace(c.cfg.APIKey); trimmedKey != "" {
+		secrets = append(secrets, trimmedKey)
+		if strings.Contains(trimmedKey, ":") {
+			secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(trimmedKey)))
+		}
+	}
+	if trimmedBearer := strings.TrimSpace(c.cfg.Bearer); trimmedBearer != "" {
+		secrets = append(secrets, trimmedBearer)
+	}
+	if c.cfg.User != "" || c.cfg.Password != "" {
+		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(c.cfg.User+":"+c.cfg.Password)))
+	}
+	return redact.ScrubSecrets(s, secrets...)
 }
 
 func (c *Client) doHTTP(ctx context.Context, method, rawPath string, body []byte) (int, http.Header, []byte, int64, error) {
@@ -154,10 +179,9 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, b
 		return 0, nil, nil, 0, err
 	}
 
-	targetURL, err := c.buildURL(rawPath)
-	if err != nil {
-		return 0, nil, nil, 0, err
-	}
+	safeM := redact.SanitizeInline(m)
+	safePath := redact.SanitizeInline(c.scrub(redact.URL(rawPath)))
+	targetURL := c.buildURL(rawPath)
 
 	var bodyReader io.Reader
 	if len(body) > 0 {
@@ -166,7 +190,8 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, b
 
 	req, err := http.NewRequestWithContext(ctx, m, targetURL, bodyReader)
 	if err != nil {
-		return 0, nil, nil, 0, exitcode.New(exitcode.BadRequest, fmt.Sprintf("build %s request for %s", m, rawPath), errors.New(c.scrub(err.Error())))
+		safeErr := errors.New(redact.SanitizeInline(c.scrub(err.Error())))
+		return 0, nil, nil, 0, exitcode.New(exitcode.BadRequest, fmt.Sprintf("build %s request for %s", safeM, safePath), safeErr)
 	}
 
 	if accept == "" {
@@ -183,34 +208,44 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, b
 	resp, err := c.httpClient.Do(req)
 	durMs := time.Since(start).Milliseconds()
 	if err != nil {
-		return 0, nil, nil, durMs, exitcode.New(exitcode.Connection, fmt.Sprintf("%s %s failed", m, rawPath), errors.New(c.scrub(err.Error())))
+		safeErr := errors.New(redact.SanitizeInline(c.scrub(err.Error())))
+		return 0, nil, nil, durMs, exitcode.New(exitcode.Connection, fmt.Sprintf("%s %s failed", safeM, safePath), safeErr)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return resp.StatusCode, redact.Headers(resp.Header), nil, durMs, exitcode.New(exitcode.Connection, fmt.Sprintf("read response for %s %s", m, rawPath), errors.New(c.scrub(err.Error())))
+		safeErr := errors.New(redact.SanitizeInline(c.scrub(err.Error())))
+		return resp.StatusCode, redact.Headers(resp.Header), nil, durMs, exitcode.New(exitcode.Connection, fmt.Sprintf("read response for %s %s", safeM, safePath), safeErr)
+	}
+	if len(respBytes) > maxResponseBytes {
+		return resp.StatusCode, redact.Headers(resp.Header), nil, durMs, exitcode.New(
+			exitcode.Connection,
+			fmt.Sprintf("response for %s %s exceeded %d MiB limit; narrow your query or pattern", safeM, safePath, maxResponseBytes>>20),
+			nil,
+		)
 	}
 	return resp.StatusCode, redact.Headers(resp.Header), respBytes, durMs, nil
 }
 
-// Do executes an HTTP request and maps non-2xx responses to semantic CodedErrors.
+// Do executes an HTTP request and maps non-2xx responses to exit-code-backed CodedErrors.
 func (c *Client) Do(ctx context.Context, method, rawPath string, body []byte) (int, []byte, error) {
 	status, _, respBytes, _, err := c.doHTTP(ctx, method, rawPath, body)
 	if err != nil {
 		return status, respBytes, err
 	}
-	if err := mapHTTPError(status, respBytes, rawPath); err != nil {
+	if err := c.mapHTTPError(status, respBytes, rawPath); err != nil {
 		return status, respBytes, err
 	}
 	return status, respBytes, nil
 }
 
-func mapHTTPError(status int, body []byte, rawPath string) error {
+func (c *Client) mapHTTPError(status int, body []byte, rawPath string) error {
 	if status >= 200 && status < 300 {
 		return nil
 	}
-	reason := extractErrorReason(body)
+	safePath := redact.SanitizeInline(c.scrub(redact.URL(rawPath)))
+	reason := redact.SanitizeInline(c.scrub(extractErrorReason(body)))
 	suffix := ""
 	if reason != "" {
 		suffix = ": " + reason
@@ -218,13 +253,13 @@ func mapHTTPError(status int, body []byte, rawPath string) error {
 
 	switch {
 	case status >= 300 && status < 400:
-		return exitcode.New(exitcode.Connection, fmt.Sprintf("%s returned redirect HTTP %d (redirects are disabled)", rawPath, status), nil)
+		return exitcode.New(exitcode.Connection, fmt.Sprintf("%s returned redirect HTTP %d (redirects are disabled)", safePath, status), nil)
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return exitcode.New(exitcode.Auth, fmt.Sprintf("authentication/authorization failed on %s (HTTP %d)%s", rawPath, status, suffix), nil)
+		return exitcode.New(exitcode.Auth, fmt.Sprintf("authentication/authorization failed on %s (HTTP %d)%s", safePath, status, suffix), nil)
 	case status >= 400 && status < 500:
-		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("request %s failed (HTTP %d)%s", rawPath, status, suffix), nil)
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("request %s failed (HTTP %d)%s", safePath, status, suffix), nil)
 	default:
-		return exitcode.New(exitcode.Critical, fmt.Sprintf("cluster error on %s (HTTP %d)%s", rawPath, status, suffix), nil)
+		return exitcode.New(exitcode.Critical, fmt.Sprintf("cluster error on %s (HTTP %d)%s", safePath, status, suffix), nil)
 	}
 }
 

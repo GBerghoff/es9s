@@ -1,0 +1,65 @@
+package main
+
+import (
+	"context"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/render"
+)
+
+func newShardsCmd(rt *cliRuntime) *cobra.Command {
+	var (
+		index         string
+		unassigned    bool
+		includeSystem bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "shards",
+		Short: "List shard states, locations, and unassigned reasons",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			c, cfg, err := rt.buildClient(cmd)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
+			defer cancel()
+
+			shards, err := c.CatShards(ctx, index)
+			if err != nil {
+				return err
+			}
+
+			explicitDotPattern := strings.HasPrefix(strings.TrimSpace(index), ".")
+			filtered := make([]client.ShardInfo, 0, len(shards))
+			for _, sh := range shards {
+				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(sh.Index) {
+					continue
+				}
+				if unassigned && sh.State != "UNASSIGNED" {
+					continue
+				}
+				filtered = append(filtered, sh)
+			}
+
+			if rt.useJSON() {
+				return render.WriteJSON(rt.output(), filtered)
+			}
+			if rt.shortFlag {
+				_, werr := rt.output().Write([]byte(render.ShardsShort(filtered, rt.styles())))
+				return werr
+			}
+			_, werr := rt.output().Write([]byte(render.ShardsText(filtered, rt.styles())))
+			return werr
+		},
+	}
+
+	cmd.Flags().StringVar(&index, "index", "", "Optional index name or glob pattern")
+	cmd.Flags().BoolVar(&unassigned, "unassigned", false, "Show only unassigned shards")
+	cmd.Flags().BoolVar(&includeSystem, "include-system", false, "Include dot-prefixed system indices")
+	return cmd
+}

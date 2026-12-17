@@ -10,6 +10,7 @@ import (
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 )
 
@@ -18,6 +19,7 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 		index   string
 		shard   int
 		primary bool
+		rawOut  bool
 	)
 
 	cmd := &cobra.Command{
@@ -34,76 +36,58 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 
 			info, ierr := c.Info(ctx)
 			if ierr != nil {
-				return ierr
+				if exitcode.CodeOf(ierr) == exitcode.Auth {
+					info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
+				} else {
+					return ierr
+				}
 			}
+			dataNodes := 1
 			health, herr := c.Health(ctx)
 			if herr != nil {
-				return herr
+				if exitcode.CodeOf(herr) != exitcode.Auth {
+					return herr
+				}
+			} else if health != nil {
+				dataNodes = health.NumberOfDataNodes
 			}
 
-			var req *client.ExplainRequest
-			if index != "" {
-				if !cmd.Flags().Changed("shard") {
-					shards, serr := c.CatShards(ctx, index)
-					if serr != nil {
-						return serr
-					}
-					found := false
-					for _, sh := range shards {
-						if sh.State == "UNASSIGNED" {
-							req = &client.ExplainRequest{
-								Index:   sh.Index,
-								Shard:   sh.Shard,
-								Primary: sh.Primary,
-							}
-							found = true
-							break
-						}
-					}
-					if !found {
-						out := &render.ExplainResult{Flavor: info.Flavor}
-						if rt.useJSON() {
-							return render.WriteJSON(rt.stdout, out)
-						}
-						_, werr := cmd.OutOrStdout().Write([]byte(fmt.Sprintf("No unassigned shards found for index %s.\n", index)))
-						return werr
-					}
-				} else {
-					if shard < 0 {
-						return exitcode.New(exitcode.BadRequest, "--shard must be >= 0", nil)
-					}
-					req = &client.ExplainRequest{
-						Index:   index,
-						Shard:   shard,
-						Primary: primary,
-					}
-				}
+			req, handled, ferr := resolveExplainTarget(ctx, c, cmd, index, shard, primary)
+			if ferr != nil {
+				return ferr
+			}
+			if !handled {
+				out := &render.ExplainResult{Flavor: info.Flavor}
+				return writeExplainEmpty(rt, out, fmt.Sprintf("No unassigned shards found for index %s.\n", redact.SanitizeInline(index)))
 			}
 
 			exp, err := c.AllocationExplain(ctx, req)
 			if err != nil {
 				if errors.Is(err, client.ErrNoUnassignedShards) {
-					out := &render.ExplainResult{Flavor: info.Flavor}
-					if rt.useJSON() {
-						return render.WriteJSON(rt.stdout, out)
-					}
-					_, werr := cmd.OutOrStdout().Write([]byte("No unassigned shards found.\n"))
-					return werr
+					return writeExplainEmpty(rt, &render.ExplainResult{Flavor: info.Flavor}, "No unassigned shards found.\n")
 				}
 				return err
 			}
 
-			finding := doctor.TranslateExplain(exp, health.NumberOfDataNodes, 1, []string{exp.Index})
+			finding := doctor.TranslateExplain(exp, dataNodes, 1, []string{exp.Index})
+			rawPayload := exp
+			if !rawOut {
+				rawPayload = render.PruneExplain(exp)
+			}
 			res := &render.ExplainResult{
 				Flavor:    info.Flavor,
-				Raw:       exp,
+				Raw:       rawPayload,
 				Diagnosis: &finding,
 			}
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.stdout, res)
+				return render.WriteJSON(rt.output(), res)
 			}
-			_, werr := cmd.OutOrStdout().Write([]byte(render.ExplainText(res, rt.styles())))
+			if rt.shortFlag {
+				_, werr := rt.output().Write([]byte(render.ExplainShort(res, rt.styles())))
+				return werr
+			}
+			_, werr := rt.output().Write([]byte(render.ExplainText(res, rt.styles())))
 			return werr
 		},
 	}
@@ -111,5 +95,49 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 	cmd.Flags().StringVar(&index, "index", "", "Index name to inspect")
 	cmd.Flags().IntVar(&shard, "shard", 0, "Shard number (auto-detects first unassigned shard if omitted)")
 	cmd.Flags().BoolVar(&primary, "primary", false, "Explain primary shard instead of replica when --shard is set")
+	cmd.Flags().BoolVar(&rawOut, "raw", false, "Include all node YES allocation deciders in output")
 	return cmd
+}
+
+func resolveExplainTarget(ctx context.Context, c *client.Client, cmd *cobra.Command, index string, shard int, primary bool) (*client.ExplainRequest, bool, error) {
+	if index == "" {
+		return nil, true, nil
+	}
+	if cmd.Flags().Changed("shard") {
+		if shard < 0 {
+			return nil, false, exitcode.New(exitcode.BadRequest, "--shard must be >= 0", nil)
+		}
+		return &client.ExplainRequest{
+			Index:   index,
+			Shard:   shard,
+			Primary: primary,
+		}, true, nil
+	}
+
+	shards, err := c.CatShards(ctx, index)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, sh := range shards {
+		if sh.State == "UNASSIGNED" {
+			return &client.ExplainRequest{
+				Index:   sh.Index,
+				Shard:   sh.Shard,
+				Primary: sh.Primary,
+			}, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func writeExplainEmpty(rt *cliRuntime, out *render.ExplainResult, plainMsg string) error {
+	if rt.useJSON() {
+		return render.WriteJSON(rt.output(), out)
+	}
+	if rt.shortFlag {
+		_, err := rt.output().Write([]byte(render.ExplainShort(out, rt.styles())))
+		return err
+	}
+	_, err := fmt.Fprint(rt.output(), plainMsg)
+	return err
 }

@@ -7,6 +7,9 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"charm.land/lipgloss/v2"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
@@ -64,52 +67,208 @@ func FormatBytes(b int64) string {
 	return fmt.Sprintf("%.1f %s", val, units[idx])
 }
 
-// Truncate shortens s to at most maxRunes characters, appending "..." when truncated.
-func Truncate(s string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
-	}
-	r := []rune(s)
-	if len(r) <= maxRunes {
-		return s
-	}
-	if maxRunes <= 3 {
-		return string(r[:maxRunes])
-	}
-	return string(r[:maxRunes-3]) + "..."
+func sanitizeLine(s string) string {
+	clean := redact.SanitizeTerminal(s)
+	return strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(clean)
 }
 
-// FlattenMappings extracts nested mapping properties into sorted dot-delimited FieldMappings.
-func FlattenMappings(raw map[string]any) []FieldMapping {
-	var out []FieldMapping
-	for _, idxVal := range raw {
-		idxMap, ok := idxVal.(map[string]any)
-		if !ok {
-			continue
+// Truncate shortens s to at most maxWidth terminal display columns, appending "..." when truncated.
+func Truncate(s string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if lipgloss.Width(s) <= maxWidth {
+		return s
+	}
+
+	// Normalize invalid UTF-8 before slicing so incomplete lead bytes cannot merge with suffix.
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\ufffd")
+		if lipgloss.Width(s) <= maxWidth {
+			return s
 		}
-		mappingsObj, ok := idxMap["mappings"].(map[string]any)
-		if !ok {
-			continue
+	}
+
+	suffix := ""
+	if maxWidth > 3 {
+		suffix = "..."
+	}
+
+	budget := maxWidth - len(suffix)
+	if budget > 256 {
+		res := truncateByOffsets(s, budget) + suffix
+		if lipgloss.Width(res) <= maxWidth {
+			return res
 		}
-		if props, ok := mappingsObj["properties"].(map[string]any); ok {
-			walkProperties("", props, &out)
-			continue
-		}
-		// ES 7 compatibility where a single mapping type wraps properties.
-		for _, typeVal := range mappingsObj {
-			typeMap, ok := typeVal.(map[string]any)
-			if !ok {
-				continue
+	}
+
+	i := 0
+	steps := 0
+	for i < len(s) {
+		steps++
+		if steps > 1024 {
+			res := truncateByOffsets(s, budget) + suffix
+			if lipgloss.Width(res) <= maxWidth {
+				return res
 			}
-			if props, ok := typeMap["properties"].(map[string]any); ok {
-				walkProperties("", props, &out)
+			break
+		}
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if lipgloss.Width(s[:i+size]+suffix) > maxWidth {
+			break
+		}
+		i += size
+	}
+	return s[:i] + suffix
+}
+
+func truncateByOffsets(s string, budget int) string {
+	offsets := make([]int, 0, min(len(s)+1, 256))
+	for i := range s {
+		offsets = append(offsets, i)
+	}
+	offsets = append(offsets, len(s))
+
+	lo, hi := 0, len(offsets)-1
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if lipgloss.Width(s[:offsets[mid]]) <= budget {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return s[:offsets[lo]]
+}
+
+// PadRight truncates s to width display columns and right-pads with spaces.
+func PadRight(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	clipped := Truncate(s, width)
+	pad := max(0, width-lipgloss.Width(clipped))
+	if pad == 0 {
+		return clipped
+	}
+	return clipped + strings.Repeat(" ", pad)
+}
+
+// PadLeft truncates s to width display columns and left-pads with spaces.
+func PadLeft(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	clipped := Truncate(s, width)
+	pad := max(0, width-lipgloss.Width(clipped))
+	if pad == 0 {
+		return clipped
+	}
+	return strings.Repeat(" ", pad) + clipped
+}
+
+// FlattenMappings extracts nested mapping properties into sorted, deduplicated dot-delimited FieldMappings.
+func FlattenMappings(raw map[string]any) []FieldMapping {
+	if len(raw) == 0 {
+		return nil
+	}
+	idxNames := make([]string, 0, len(raw))
+	for k := range raw {
+		idxNames = append(idxNames, k)
+	}
+	sort.Strings(idxNames)
+
+	var collected []FieldMapping
+	for _, idxName := range idxNames {
+		collectIndexMappings(raw[idxName], &collected)
+	}
+	return mergeFieldMappings(collected)
+}
+
+func collectIndexMappings(idxVal any, out *[]FieldMapping) {
+	idxMap, ok := idxVal.(map[string]any)
+	if !ok {
+		return
+	}
+	mappingsObj, ok := idxMap["mappings"].(map[string]any)
+	if !ok {
+		return
+	}
+	if props, ok := mappingsObj["properties"].(map[string]any); ok {
+		walkProperties("", props, out)
+		return
+	}
+	// ES 7 compatibility where a single mapping type wraps properties.
+	typeNames := make([]string, 0, len(mappingsObj))
+	for k := range mappingsObj {
+		typeNames = append(typeNames, k)
+	}
+	sort.Strings(typeNames)
+	for _, typeName := range typeNames {
+		typeMap, ok := mappingsObj[typeName].(map[string]any)
+		if !ok {
+			continue
+		}
+		if props, ok := typeMap["properties"].(map[string]any); ok {
+			walkProperties("", props, out)
+		}
+	}
+}
+
+func mergeFieldMappings(entries []FieldMapping) []FieldMapping {
+	if len(entries) == 0 {
+		return nil
+	}
+	type fieldAcc struct {
+		types     map[string]bool
+		subfields map[string]bool
+	}
+	byPath := make(map[string]*fieldAcc, len(entries))
+	for _, m := range entries {
+		acc, ok := byPath[m.Path]
+		if !ok {
+			acc = &fieldAcc{
+				types:     make(map[string]bool),
+				subfields: make(map[string]bool),
+			}
+			byPath[m.Path] = acc
+		}
+		for _, part := range strings.Split(m.Type, "|") {
+			if part != "" {
+				acc.types[part] = true
+			}
+		}
+		for _, sf := range m.Subfields {
+			if sf != "" {
+				acc.subfields[sf] = true
 			}
 		}
 	}
 
+	out := make([]FieldMapping, 0, len(byPath))
+	for path, acc := range byPath {
+		types := sortedMapKeys(acc.types)
+		out = append(out, FieldMapping{
+			Path:      path,
+			Type:      strings.Join(types, "|"),
+			Subfields: sortedMapKeys(acc.subfields),
+		})
+	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].Path < out[j].Path
 	})
+	return out
+}
+
+func sortedMapKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -172,19 +331,136 @@ func walkProperties(prefix string, props map[string]any, out *[]FieldMapping) {
 	}
 }
 
+// PruneExplain returns a shallow copy of exp containing only non-YES deciders per node,
+// and omits nodes whose node_decision is "yes" with no non-YES deciders remaining.
+func PruneExplain(exp *client.AllocationExplain) *client.AllocationExplain {
+	if exp == nil {
+		return nil
+	}
+	cp := *exp
+	if len(exp.NodeAllocationDecisions) == 0 {
+		return &cp
+	}
+
+	pruned := make([]client.NodeAllocationDecision, 0, len(exp.NodeAllocationDecisions))
+	for _, nd := range exp.NodeAllocationDecisions {
+		var kept []client.ExplainDecider
+		for _, d := range nd.Deciders {
+			if strings.EqualFold(strings.TrimSpace(d.Decision), "YES") {
+				continue
+			}
+			kept = append(kept, d)
+		}
+		if strings.EqualFold(strings.TrimSpace(nd.NodeDecision), "yes") && len(kept) == 0 {
+			continue
+		}
+		ndCopy := nd
+		ndCopy.Deciders = kept
+		pruned = append(pruned, ndCopy)
+	}
+	cp.NodeAllocationDecisions = pruned
+	return &cp
+}
+
+// CompactSearchHits returns a copy of hits where long numeric slices (len > 32)
+// in _source and fields are replaced with a compact summary string.
+func CompactSearchHits(hits []client.SearchHit) []client.SearchHit {
+	if hits == nil {
+		return nil
+	}
+	out := make([]client.SearchHit, len(hits))
+	for i, h := range hits {
+		out[i] = h
+		if m, changed := compactMap(h.Source); changed {
+			out[i].Source = m
+		}
+		if m, changed := compactMap(h.Fields); changed {
+			out[i].Fields = m
+		}
+	}
+	return out
+}
+
+func compactMap(m map[string]any) (map[string]any, bool) {
+	if len(m) == 0 {
+		return m, false
+	}
+	var cloned map[string]any
+	for k, v := range m {
+		nv, changed := compactValue(v)
+		if !changed {
+			continue
+		}
+		if cloned == nil {
+			cloned = make(map[string]any, len(m))
+			for ek, ev := range m {
+				cloned[ek] = ev
+			}
+		}
+		cloned[k] = nv
+	}
+	if cloned == nil {
+		return m, false
+	}
+	return cloned, true
+}
+
+func compactSlice(arr []any) (any, bool) {
+	if len(arr) > 32 && isNumericSlice(arr) {
+		return fmt.Sprintf("[<numeric_array len=%d>]", len(arr)), true
+	}
+	var cloned []any
+	for i, v := range arr {
+		nv, changed := compactValue(v)
+		if !changed {
+			continue
+		}
+		if cloned == nil {
+			cloned = make([]any, len(arr))
+			copy(cloned, arr)
+		}
+		cloned[i] = nv
+	}
+	if cloned == nil {
+		return arr, false
+	}
+	return cloned, true
+}
+
+func compactValue(v any) (any, bool) {
+	switch val := v.(type) {
+	case map[string]any:
+		return compactMap(val)
+	case []any:
+		return compactSlice(val)
+	default:
+		return v, false
+	}
+}
+
+func isNumericSlice(arr []any) bool {
+	for _, item := range arr {
+		switch item.(type) {
+		case float64, int, int64, json.Number:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // DoctorText renders a human-readable cluster doctor report.
 func DoctorText(rep *doctor.Report, st ui.Styles) string {
 	if rep == nil {
 		return ""
 	}
 	var b strings.Builder
-	s := redact.SanitizeTerminal
 
 	fmt.Fprintf(&b, "%s  %s (%s %s)  %s\n",
 		st.Title.Render("es9s doctor"),
-		s(rep.ClusterName),
-		s(string(rep.Flavor)),
-		s(rep.Version),
+		sanitizeLine(rep.ClusterName),
+		sanitizeLine(string(rep.Flavor)),
+		sanitizeLine(rep.Version),
 		st.HealthBadge(rep.Status),
 	)
 	fmt.Fprintf(&b, "Nodes: %d (%d data)  Shards: %d active (%d primary, %d unassigned, %d relocating, %d initializing)  MaxHeap: %.0f%%  MaxDisk: %.1f%%\n",
@@ -202,7 +478,7 @@ func DoctorText(rep *doctor.Report, st ui.Styles) string {
 	if len(rep.Warnings) > 0 {
 		b.WriteString("\n" + st.Section.Render("WARNINGS") + "\n")
 		for _, w := range rep.Warnings {
-			fmt.Fprintf(&b, "  %s %s\n", st.Warn.Render("!"), s(w))
+			fmt.Fprintf(&b, "  %s %s\n", st.Warn.Render("!"), sanitizeLine(w))
 		}
 	}
 
@@ -220,20 +496,20 @@ func DoctorText(rep *doctor.Report, st ui.Styles) string {
 		case doctor.SeverityWarning:
 			badge = st.Warn.Render("[WARN]")
 		}
-		fmt.Fprintf(&b, "\n  %s %s (%s)\n", badge, st.Value.Render(s(f.Title)), s(f.Code))
-		fmt.Fprintf(&b, "    %s\n", s(f.Explanation))
+		fmt.Fprintf(&b, "\n  %s %s (%s)\n", badge, st.Value.Render(sanitizeLine(f.Title)), sanitizeLine(f.Code))
+		fmt.Fprintf(&b, "    %s\n", sanitizeLine(f.Explanation))
 		if len(f.Indices) > 0 {
-			fmt.Fprintf(&b, "    %s %s", st.Dim.Render("Indices:"), s(strings.Join(f.Indices, ", ")))
+			fmt.Fprintf(&b, "    %s %s", st.Dim.Render("Indices:"), sanitizeLine(strings.Join(f.Indices, ", ")))
 			if f.ShardCount > 0 {
 				fmt.Fprintf(&b, " (%d shards)", f.ShardCount)
 			}
 			b.WriteByte('\n')
 		}
 		if len(f.Nodes) > 0 {
-			fmt.Fprintf(&b, "    %s %s\n", st.Dim.Render("Nodes:"), s(strings.Join(f.Nodes, ", ")))
+			fmt.Fprintf(&b, "    %s %s\n", st.Dim.Render("Nodes:"), sanitizeLine(strings.Join(f.Nodes, ", ")))
 		}
 		if f.Fix != "" {
-			fmt.Fprintf(&b, "    %s %s\n", st.Key.Render("Fix:"), s(f.Fix))
+			fmt.Fprintf(&b, "    %s %s\n", st.Key.Render("Fix:"), sanitizeLine(f.Fix))
 		}
 	}
 	return b.String()
@@ -245,32 +521,113 @@ func IndicesText(indices []client.IndexInfo, st ui.Styles) string {
 		return st.Dim.Render("No indices matched.") + "\n"
 	}
 	var b strings.Builder
-	s := redact.SanitizeTerminal
 
 	fmt.Fprintf(&b, "%-7s %-7s %-36s %4s %4s %10s %10s\n",
 		"HEALTH", "STATUS", "INDEX", "PRI", "REP", "DOCS", "SIZE")
 	b.WriteString(st.Divider.Render(strings.Repeat("-", 84)) + "\n")
 
 	for _, idx := range indices {
-		health := s(idx.Health)
-		switch idx.Health {
+		healthVal := sanitizeLine(idx.Health)
+		health := PadRight(healthVal, 7)
+		switch strings.ToLower(strings.TrimSpace(healthVal)) {
 		case "green":
-			health = st.Pass.Render(fmt.Sprintf("%-7s", idx.Health))
+			health = st.Pass.Render(health)
 		case "yellow":
-			health = st.Warn.Render(fmt.Sprintf("%-7s", idx.Health))
+			health = st.Warn.Render(health)
 		case "red":
-			health = st.Fail.Render(fmt.Sprintf("%-7s", idx.Health))
-		default:
-			health = fmt.Sprintf("%-7s", health)
+			health = st.Fail.Render(health)
 		}
-		fmt.Fprintf(&b, "%s %-7s %-36s %4d %4d %10d %10s\n",
+		fmt.Fprintf(&b, "%s %s %s %4d %4d %10d %10s\n",
 			health,
-			Truncate(s(idx.Status), 7),
-			Truncate(s(idx.Index), 36),
+			PadRight(sanitizeLine(idx.Status), 7),
+			PadRight(sanitizeLine(idx.Index), 36),
 			idx.Primary,
 			idx.Replica,
 			idx.DocsCount,
 			FormatBytes(idx.StoreBytes),
+		)
+	}
+	return b.String()
+}
+
+// ShardsText renders shard assignments and states as a fixed-width table.
+func ShardsText(shards []client.ShardInfo, st ui.Styles) string {
+	if len(shards) == 0 {
+		return st.Dim.Render("No shards matched.") + "\n"
+	}
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "%s %s %s %s %s %s %s %s\n",
+		PadRight("INDEX", 28),
+		PadLeft("SHARD", 5),
+		PadRight("P/R", 3),
+		PadRight("STATE", 12),
+		PadLeft("DOCS", 10),
+		PadLeft("SIZE", 10),
+		PadRight("NODE", 18),
+		"REASON",
+	)
+	b.WriteString(st.Divider.Render(strings.Repeat("-", 108)) + "\n")
+
+	for _, sh := range shards {
+		prirep := sanitizeLine(sh.PriRep)
+		if prirep == "" {
+			if sh.Primary {
+				prirep = "p"
+			} else {
+				prirep = "r"
+			}
+		}
+		stateRaw := strings.ToUpper(strings.TrimSpace(sanitizeLine(sh.State)))
+		stateCell := PadRight(stateRaw, 12)
+		switch stateRaw {
+		case "STARTED":
+			stateCell = st.Pass.Render(stateCell)
+		case "INITIALIZING", "RELOCATING":
+			stateCell = st.Warn.Render(stateCell)
+		case "UNASSIGNED":
+			stateCell = st.Fail.Render(stateCell)
+		}
+
+		fmt.Fprintf(&b, "%s %5d %s %s %10d %s %s %s\n",
+			PadRight(sanitizeLine(sh.Index), 28),
+			sh.Shard,
+			PadRight(prirep, 3),
+			stateCell,
+			sh.Docs,
+			PadLeft(FormatBytes(sh.StoreBytes), 10),
+			PadRight(sanitizeLine(sh.Node), 18),
+			Truncate(sanitizeLine(sh.UnassignedReason), 24),
+		)
+	}
+	return b.String()
+}
+
+// TasksText renders active cluster tasks as a fixed-width table.
+func TasksText(tasks []client.TaskInfo, st ui.Styles) string {
+	if len(tasks) == 0 {
+		return st.Dim.Render("No tasks matched.") + "\n"
+	}
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "%s %s %s %s %s %s\n",
+		PadRight("NODE", 18),
+		PadRight("ACTION", 30),
+		PadRight("TYPE", 10),
+		PadLeft("RUNNING", 9),
+		PadRight("TASK_ID", 16),
+		"DESCRIPTION",
+	)
+	b.WriteString(st.Divider.Render(strings.Repeat("-", 112)) + "\n")
+
+	for _, t := range tasks {
+		fmt.Fprintf(&b, "%s %s %s %s %s %s\n",
+			PadRight(sanitizeLine(t.Node), 18),
+			PadRight(sanitizeLine(t.Action), 30),
+			PadRight(sanitizeLine(t.Type), 10),
+			PadLeft(sanitizeLine(t.RunningTime), 9),
+			PadRight(sanitizeLine(t.TaskID), 16),
+			Truncate(sanitizeLine(t.Description), 32),
 		)
 	}
 	return b.String()
@@ -282,7 +639,6 @@ func ExplainText(res *ExplainResult, st ui.Styles) string {
 		return st.Pass.Render("No unassigned shards found.") + "\n"
 	}
 	var b strings.Builder
-	s := redact.SanitizeTerminal
 	raw := res.Raw
 
 	role := "replica"
@@ -291,38 +647,38 @@ func ExplainText(res *ExplainResult, st ui.Styles) string {
 	}
 	fmt.Fprintf(&b, "%s  %s[%d] (%s)  state=%s  can_allocate=%s\n",
 		st.Title.Render("es9s explain"),
-		s(raw.Index),
+		sanitizeLine(raw.Index),
 		raw.Shard,
 		role,
-		s(raw.CurrentState),
-		s(raw.CanAllocate),
+		sanitizeLine(raw.CurrentState),
+		sanitizeLine(raw.CanAllocate),
 	)
 	if raw.UnassignedInfo != nil && raw.UnassignedInfo.Reason != "" {
-		fmt.Fprintf(&b, "Reason: %s", s(raw.UnassignedInfo.Reason))
+		fmt.Fprintf(&b, "Reason: %s", sanitizeLine(raw.UnassignedInfo.Reason))
 		if raw.UnassignedInfo.At != "" {
-			fmt.Fprintf(&b, " at %s", s(raw.UnassignedInfo.At))
+			fmt.Fprintf(&b, " at %s", sanitizeLine(raw.UnassignedInfo.At))
 		}
 		b.WriteByte('\n')
 	}
 
 	if res.Diagnosis != nil {
 		b.WriteString("\n" + st.Section.Render("DIAGNOSIS") + "\n")
-		fmt.Fprintf(&b, "  %s (%s)\n", st.Value.Render(s(res.Diagnosis.Title)), s(res.Diagnosis.Code))
-		fmt.Fprintf(&b, "  %s\n", s(res.Diagnosis.Explanation))
+		fmt.Fprintf(&b, "  %s (%s)\n", st.Value.Render(sanitizeLine(res.Diagnosis.Title)), sanitizeLine(res.Diagnosis.Code))
+		fmt.Fprintf(&b, "  %s\n", sanitizeLine(res.Diagnosis.Explanation))
 		if res.Diagnosis.Fix != "" {
-			fmt.Fprintf(&b, "  %s %s\n", st.Key.Render("Fix:"), s(res.Diagnosis.Fix))
+			fmt.Fprintf(&b, "  %s %s\n", st.Key.Render("Fix:"), sanitizeLine(res.Diagnosis.Fix))
 		}
 	}
 
 	if len(raw.NodeAllocationDecisions) > 0 {
 		b.WriteString("\n" + st.Section.Render("NODE DECISIONS") + "\n")
 		for _, nd := range raw.NodeAllocationDecisions {
-			fmt.Fprintf(&b, "  %s: %s\n", s(nd.NodeName), s(nd.NodeDecision))
+			fmt.Fprintf(&b, "  %s: %s\n", sanitizeLine(nd.NodeName), sanitizeLine(nd.NodeDecision))
 			for _, dec := range nd.Deciders {
 				if strings.EqualFold(dec.Decision, "YES") {
 					continue
 				}
-				fmt.Fprintf(&b, "    - [%s] %s: %s\n", s(dec.Decision), s(dec.Decider), s(dec.Explanation))
+				fmt.Fprintf(&b, "    - [%s] %s: %s\n", sanitizeLine(dec.Decision), sanitizeLine(dec.Decider), sanitizeLine(dec.Explanation))
 			}
 		}
 	}
@@ -335,13 +691,12 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 		return ""
 	}
 	var b strings.Builder
-	s := redact.SanitizeTerminal
 
-	fmt.Fprintf(&b, "%s  %s\n", st.Title.Render("es9s inspect"), s(res.Index))
+	fmt.Fprintf(&b, "%s  %s\n", st.Title.Render("es9s inspect"), sanitizeLine(res.Index))
 	if res.Summary != nil {
 		fmt.Fprintf(&b, "Health: %s  Status: %s  Shards: %dp/%dr  Docs: %d  Size: %s\n",
-			s(res.Summary.Health),
-			s(res.Summary.Status),
+			sanitizeLine(res.Summary.Health),
+			sanitizeLine(res.Summary.Status),
 			res.Summary.Primary,
 			res.Summary.Replica,
 			res.Summary.DocsCount,
@@ -352,9 +707,9 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 	if len(res.Mappings) > 0 {
 		b.WriteString("\n" + st.Section.Render(fmt.Sprintf("MAPPINGS (%d fields)", len(res.Mappings))) + "\n")
 		for _, m := range res.Mappings {
-			line := fmt.Sprintf("  %-36s %s", s(m.Path), s(m.Type))
+			line := fmt.Sprintf("  %s %s", PadRight(sanitizeLine(m.Path), 36), sanitizeLine(m.Type))
 			if len(m.Subfields) > 0 {
-				line += " (" + s(strings.Join(m.Subfields, ", ")) + ")"
+				line += " (" + sanitizeLine(strings.Join(m.Subfields, ", ")) + ")"
 			}
 			b.WriteString(line + "\n")
 		}
@@ -362,7 +717,7 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 
 	if len(res.Settings) > 0 {
 		b.WriteString("\n" + st.Section.Render("SETTINGS") + "\n")
-		encoded, err := json.Marshal(res.Settings)
+		encoded, err := encodeJSONCompact(res.Settings)
 		if err == nil {
 			b.WriteString(FormatJSON(encoded, st) + "\n")
 		}
@@ -371,11 +726,15 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 	if len(res.SampleDocs) > 0 {
 		b.WriteString("\n" + st.Section.Render(fmt.Sprintf("SAMPLE DOCS (%d of %d)", len(res.SampleDocs), res.TotalHits)) + "\n")
 		for _, hit := range res.SampleDocs {
-			docBytes, err := json.Marshal(hit.Source)
+			payload := hit.Source
+			if len(payload) == 0 && len(hit.Fields) > 0 {
+				payload = hit.Fields
+			}
+			docBytes, err := encodeJSONCompact(payload)
 			if err != nil {
 				continue
 			}
-			fmt.Fprintf(&b, "  _id=%s\n%s\n", s(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
+			fmt.Fprintf(&b, "  _id=%s\n%s\n", sanitizeLine(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
 		}
 	}
 	return b.String()
@@ -387,12 +746,11 @@ func SearchText(res *client.SearchResponse, st ui.Styles) string {
 		return ""
 	}
 	var b strings.Builder
-	s := redact.SanitizeTerminal
 
 	fmt.Fprintf(&b, "%s  hits=%d (%s)  returned=%d  took=%dms\n",
 		st.Title.Render("es9s query"),
 		res.TotalHits,
-		s(res.TotalRel),
+		sanitizeLine(res.TotalRel),
 		len(res.Hits),
 		res.Took,
 	)
@@ -402,12 +760,12 @@ func SearchText(res *client.SearchResponse, st ui.Styles) string {
 	}
 
 	for i, hit := range res.Hits {
-		fmt.Fprintf(&b, "\n[%d] %s / %s\n", i+1, s(hit.Index), s(hit.ID))
+		fmt.Fprintf(&b, "\n[%d] %s / %s\n", i+1, sanitizeLine(hit.Index), sanitizeLine(hit.ID))
 		payload := hit.Source
 		if len(payload) == 0 {
 			payload = hit.Fields
 		}
-		docBytes, err := json.Marshal(payload)
+		docBytes, err := encodeJSONCompact(payload)
 		if err != nil {
 			continue
 		}
@@ -422,7 +780,7 @@ func RawText(res *client.RawResponse, st ui.Styles) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s -> HTTP %d (%dms)\n", res.Method, redact.SanitizeTerminal(res.Path), res.StatusCode, res.DurationMs)
+	fmt.Fprintf(&b, "%s %s -> HTTP %d (%dms)\n", sanitizeLine(res.Method), sanitizeLine(res.Path), res.StatusCode, res.DurationMs)
 	trimmed := bytes.TrimSpace(res.Body)
 	if len(trimmed) > 0 {
 		b.WriteString(FormatJSON(trimmed, st))
@@ -439,28 +797,27 @@ func AliasesText(aliases []client.AliasInfo, st ui.Styles) string {
 		return st.Dim.Render("No aliases matched.") + "\n"
 	}
 	var b strings.Builder
-	s := redact.SanitizeTerminal
 
 	fmt.Fprintf(&b, "%-28s %-32s %-6s %-6s %-12s %-12s\n",
 		"ALIAS", "INDEX", "WRITE", "FILTER", "IDX_ROUTE", "SRCH_ROUTE")
 	b.WriteString(st.Divider.Render(strings.Repeat("-", 100)) + "\n")
 
 	for _, a := range aliases {
-		writeCell := fmt.Sprintf("%-6s", "no")
+		writeCell := PadRight("no", 6)
 		if a.IsWriteIndex {
-			writeCell = st.Pass.Render(fmt.Sprintf("%-6s", "yes"))
+			writeCell = st.Pass.Render(PadRight("yes", 6))
 		}
 		fltCell := "no"
 		if a.HasFilter {
 			fltCell = "yes"
 		}
-		fmt.Fprintf(&b, "%-28s %-32s %s %-6s %-12s %-12s\n",
-			Truncate(s(a.Alias), 28),
-			Truncate(s(a.Index), 32),
+		fmt.Fprintf(&b, "%s %s %s %-6s %s %s\n",
+			PadRight(sanitizeLine(a.Alias), 28),
+			PadRight(sanitizeLine(a.Index), 32),
 			writeCell,
 			fltCell,
-			Truncate(s(a.RoutingIndex), 12),
-			Truncate(s(a.RoutingSearch), 12),
+			PadRight(sanitizeLine(a.RoutingIndex), 12),
+			PadRight(sanitizeLine(a.RoutingSearch), 12),
 		)
 	}
 	return b.String()
@@ -472,7 +829,6 @@ func NodesText(nodes []client.NodeInfo, st ui.Styles) string {
 		return st.Dim.Render("No nodes matched.") + "\n"
 	}
 	var b strings.Builder
-	s := redact.SanitizeTerminal
 
 	fmt.Fprintf(&b, "%-22s %-15s %-12s %-2s %5s %6s %6s %5s %6s %6s\n",
 		"NODE", "IP", "ROLES", "M", "CPU%", "LOAD", "HEAP%", "RAM%", "DISK%", "SHARDS")
@@ -498,10 +854,10 @@ func NodesText(nodes []client.NodeInfo, st ui.Styles) string {
 			diskCell = st.Warn.Render(diskCell)
 		}
 
-		fmt.Fprintf(&b, "%-22s %-15s %-12s %-2s %4.0f%% %6.2f %s %4.0f%% %s %6d\n",
-			Truncate(s(n.Name), 22),
-			Truncate(s(n.IP), 15),
-			Truncate(s(n.Role), 12),
+		fmt.Fprintf(&b, "%s %s %s %-2s %4.0f%% %6.2f %s %4.0f%% %s %6d\n",
+			PadRight(sanitizeLine(n.Name), 22),
+			PadRight(sanitizeLine(n.IP), 15),
+			PadRight(sanitizeLine(n.Role), 12),
 			master,
 			n.CPUPercent,
 			n.Load1m,
@@ -520,7 +876,6 @@ func ThreadPoolsText(pools []client.ThreadPoolInfo, st ui.Styles) string {
 		return st.Dim.Render("No thread pool entries matched.") + "\n"
 	}
 	var b strings.Builder
-	s := redact.SanitizeTerminal
 
 	fmt.Fprintf(&b, "%-22s %-22s %7s %7s %9s %11s %6s\n",
 		"NODE", "POOL", "ACTIVE", "QUEUE", "REJECTED", "COMPLETED", "SIZE")
@@ -535,9 +890,9 @@ func ThreadPoolsText(pools []client.ThreadPoolInfo, st ui.Styles) string {
 		if tp.Rejected > 0 {
 			rejCell = st.Fail.Render(rejCell)
 		}
-		fmt.Fprintf(&b, "%-22s %-22s %7d %s %s %11d %6d\n",
-			Truncate(s(tp.NodeName), 22),
-			Truncate(s(tp.Name), 22),
+		fmt.Fprintf(&b, "%s %s %7d %s %s %11d %6d\n",
+			PadRight(sanitizeLine(tp.NodeName), 22),
+			PadRight(sanitizeLine(tp.Name), 22),
 			tp.Active,
 			queueCell,
 			rejCell,
@@ -553,21 +908,30 @@ func HotThreadsText(res *client.HotThreadsResult, st ui.Styles) string {
 	if res == nil || strings.TrimSpace(res.Raw) == "" {
 		return st.Dim.Render("No hot threads reported.") + "\n"
 	}
-	s := redact.SanitizeTerminal
 	if len(res.Sections) == 0 {
-		return s(res.Raw) + "\n"
+		return redact.SanitizeTerminal(res.Raw) + "\n"
 	}
 	var b strings.Builder
 	for i, sec := range res.Sections {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		b.WriteString(st.Section.Render(s(sec.Header)) + "\n")
+		b.WriteString(st.Section.Render(sanitizeLine(sec.Header)) + "\n")
 		if sec.Body != "" {
-			b.WriteString(s(sec.Body) + "\n")
+			b.WriteString(redact.SanitizeTerminal(sec.Body) + "\n")
 		}
 	}
 	return b.String()
+}
+
+func encodeJSONCompact(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSpace(buf.Bytes()), nil
 }
 
 func indentLines(s, prefix string) string {

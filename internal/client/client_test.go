@@ -1,15 +1,18 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,13 +31,39 @@ func TestWriteGuard(t *testing.T) {
 		{"OPTIONS", "/", true},
 		{"POST", "/app-logs/_search?size=10", true},
 		{"POST", "/_msearch", true},
+		{"POST", "/_all/_search", true},
 		{"POST", "/app-logs/_count", true},
 		{"POST", "/app-logs/_explain/1", true},
+		{"POST", "/app-logs/_doc/1/_explain", true},
 		{"POST", "/_sql", true},
+		{"POST", "/_ppl", true},
+		{"POST", "/_query", true},
+		{"POST", "/_query/async", true},
+		{"POST", "/_plugins/_sql", true},
 		{"POST", "/_plugins/_ppl", true},
+		{"POST", "/_plugins/_sql/_explain", true},
+		{"POST", "/_opendistro/_sql", true},
+		{"POST", "/_opendistro/_ppl/_explain", true},
 		{"POST", "/_cluster/allocation/explain", true},
 		{"POST", "/app-logs/_validate/query", true},
+		{"POST", "/app-logs/_search/template", true},
+		{"POST", "/app-logs/_msearch/template", true},
+		{"POST", "/app-logs/_rank_eval", true},
+		{"POST", "/app-logs/_search_shards", true},
+		{"POST", "/app-logs/_terms_enum", true},
 		{"POST", "/_render/search_template", true},
+		{"POST", "/my-index/_doc/_search", false},
+		{"POST", "/_doc/_search", false},
+		{"POST", "/_search/_search", false},
+		{"POST", "/app-logs%2f_search", false},
+		{"POST", "/app-logs/%3f/_search", false},
+		{"POST", "/app-logs;v=1/_search", false},
+		{"POST", `/app-logs\_search`, false},
+		{"POST", "/app-logs/../_search", false},
+		{"POST", "/app-logs/./_search", false},
+		{"GET", "/_cluster/health\r\nEvil: true", false},
+		{"GET", "/_cluster/health\x00", false},
+		{"GET", "/_cluster/health\x7f", false},
 		{"POST", "/app-logs/_delete_by_query", false},
 		{"POST", "/app-logs/_update_by_query", false},
 		{"POST", "/_reindex", false},
@@ -82,91 +111,102 @@ func TestFlavorDetectionAndCatParsing(t *testing.T) {
 				t.Fatalf("New failed: %v", err)
 			}
 
-			info, err := c.Info(ctx)
-			if err != nil {
-				t.Fatalf("Info failed: %v", err)
-			}
-			if info.Flavor != flavor {
-				t.Fatalf("Flavor = %q, want %q", info.Flavor, flavor)
-			}
-
-			indices, err := c.CatIndices(ctx, "")
-			if err != nil {
-				t.Fatalf("CatIndices failed: %v", err)
-			}
-			if len(indices) != 2 || indices[0].DocsCount != 5 || indices[1].DocsCount != 0 {
-				t.Fatalf("unexpected indices: %+v", indices)
-			}
-
-			shards, err := c.CatShards(ctx, "")
-			if err != nil {
-				t.Fatalf("CatShards failed: %v", err)
-			}
-			if len(shards) != 2 || shards[1].State != "UNASSIGNED" || shards[1].UnassignedReason != "INDEX_CREATED" {
-				t.Fatalf("unexpected shards: %+v", shards)
-			}
-
-			nodes, err := c.CatNodes(ctx)
-			if err != nil {
-				t.Fatalf("CatNodes failed: %v", err)
-			}
-			if len(nodes) != 1 || !nodes[0].Master || nodes[0].DiskUsedPercent != 42.5 {
-				t.Fatalf("unexpected nodes: %+v", nodes)
-			}
-
-			tasks, err := c.CatTasks(ctx)
-			if err != nil {
-				t.Fatalf("CatTasks failed: %v", err)
-			}
-			if len(tasks) != 2 || tasks[0].RunningTime != "1.5s" {
-				t.Fatalf("expected longest task first, got: %+v", tasks)
-			}
-
-			aliases, err := c.CatAliases(ctx, "")
-			if err != nil {
-				t.Fatalf("CatAliases failed: %v", err)
-			}
-			if len(aliases) != 2 || aliases[0].Alias != "logs-read" || !aliases[0].HasFilter || !aliases[1].IsWriteIndex {
-				t.Fatalf("unexpected aliases: %+v", aliases)
-			}
-
-			filteredAliases, err := c.CatAliases(ctx, "pay*")
-			if err != nil || len(filteredAliases) != 1 || filteredAliases[0].Alias != "payments-write" {
-				t.Fatalf("unexpected filtered aliases: %+v err=%v", filteredAliases, err)
-			}
-
-			pools, err := c.CatThreadPool(ctx, "es-node-1")
-			if err != nil {
-				t.Fatalf("CatThreadPool failed: %v", err)
-			}
-			if len(pools) != 1 || pools[0].Rejected != 5 || pools[0].Queue != 4 {
-				t.Fatalf("unexpected thread pools: %+v", pools)
-			}
-
-			hot, err := c.NodeHotThreads(ctx, "es-node-1")
-			if err != nil {
-				t.Fatalf("NodeHotThreads failed: %v", err)
-			}
-			if len(hot.Sections) != 1 || hot.Sections[0].Node != "es-node-1" || !strings.Contains(hot.Sections[0].Body, "82.4%") {
-				t.Fatalf("unexpected hot threads: %+v", hot)
-			}
-
-			exp, err := c.AllocationExplain(ctx, nil)
-			if err != nil {
-				t.Fatalf("AllocationExplain failed: %v", err)
-			}
-			if exp.NodeAllocationDecisions[0].Deciders[0].Decider != "same_shard" {
-				t.Fatalf("unexpected decider: %+v", exp)
-			}
-
-			searchRes, err := c.Search(ctx, "app-logs", "status:500", nil, 5, "", nil)
-			if err != nil {
-				t.Fatalf("Search failed: %v", err)
-			}
-			if searchRes.TotalHits != 1 || len(searchRes.Hits) != 1 {
-				t.Fatalf("unexpected search results: %+v", searchRes)
-			}
+			assertFlavorCoreEndpoints(ctx, t, c, flavor)
+			assertFlavorExtendedEndpoints(ctx, t, c)
 		})
+	}
+}
+
+func assertFlavorCoreEndpoints(ctx context.Context, t *testing.T, c *Client, flavor Flavor) {
+	t.Helper()
+
+	info, err := c.Info(ctx)
+	if err != nil {
+		t.Fatalf("Info failed: %v", err)
+	}
+	if info.Flavor != flavor {
+		t.Fatalf("Flavor = %q, want %q", info.Flavor, flavor)
+	}
+
+	indices, err := c.CatIndices(ctx, "")
+	if err != nil {
+		t.Fatalf("CatIndices failed: %v", err)
+	}
+	if len(indices) != 2 || indices[0].DocsCount != 5 || indices[1].DocsCount != 0 {
+		t.Fatalf("unexpected indices: %+v", indices)
+	}
+
+	shards, err := c.CatShards(ctx, "")
+	if err != nil {
+		t.Fatalf("CatShards failed: %v", err)
+	}
+	if len(shards) != 2 || shards[1].State != "UNASSIGNED" || shards[1].UnassignedReason != "INDEX_CREATED" {
+		t.Fatalf("unexpected shards: %+v", shards)
+	}
+
+	nodes, err := c.CatNodes(ctx)
+	if err != nil {
+		t.Fatalf("CatNodes failed: %v", err)
+	}
+	if len(nodes) != 1 || !nodes[0].Master || nodes[0].DiskUsedPercent != 42.5 {
+		t.Fatalf("unexpected nodes: %+v", nodes)
+	}
+
+	tasks, err := c.CatTasks(ctx)
+	if err != nil {
+		t.Fatalf("CatTasks failed: %v", err)
+	}
+	if len(tasks) != 2 || tasks[0].RunningTime != "1.5s" {
+		t.Fatalf("expected longest task first, got: %+v", tasks)
+	}
+}
+
+func assertFlavorExtendedEndpoints(ctx context.Context, t *testing.T, c *Client) {
+	t.Helper()
+
+	aliases, err := c.CatAliases(ctx, "")
+	if err != nil {
+		t.Fatalf("CatAliases failed: %v", err)
+	}
+	if len(aliases) != 2 || aliases[0].Alias != "logs-read" || !aliases[0].HasFilter || !aliases[1].IsWriteIndex {
+		t.Fatalf("unexpected aliases: %+v", aliases)
+	}
+
+	filteredAliases, err := c.CatAliases(ctx, "pay*")
+	if err != nil || len(filteredAliases) != 1 || filteredAliases[0].Alias != "payments-write" {
+		t.Fatalf("unexpected filtered aliases: %+v err=%v", filteredAliases, err)
+	}
+
+	pools, err := c.CatThreadPool(ctx, "es-node-1")
+	if err != nil {
+		t.Fatalf("CatThreadPool failed: %v", err)
+	}
+	if len(pools) != 1 || pools[0].Rejected != 5 || pools[0].Queue != 4 {
+		t.Fatalf("unexpected thread pools: %+v", pools)
+	}
+
+	hot, err := c.NodeHotThreads(ctx, "es-node-1")
+	if err != nil {
+		t.Fatalf("NodeHotThreads failed: %v", err)
+	}
+	if len(hot.Sections) != 1 || hot.Sections[0].Node != "es-node-1" || !strings.Contains(hot.Sections[0].Body, "82.4%") {
+		t.Fatalf("unexpected hot threads: %+v", hot)
+	}
+
+	exp, err := c.AllocationExplain(ctx, nil)
+	if err != nil {
+		t.Fatalf("AllocationExplain failed: %v", err)
+	}
+	if exp.NodeAllocationDecisions[0].Deciders[0].Decider != "same_shard" {
+		t.Fatalf("unexpected decider: %+v", exp)
+	}
+
+	searchRes, err := c.Search(ctx, "app-logs", "status:500", nil, 5, "", nil)
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if searchRes.TotalHits != 1 || len(searchRes.Hits) != 1 {
+		t.Fatalf("unexpected search results: %+v", searchRes)
 	}
 }
 
@@ -341,5 +381,153 @@ func TestRedirectsAreBlocked(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "super-secret") {
 		t.Fatalf("secret leaked in redirect error: %v", err)
+	}
+}
+
+func TestWriteGuardSanitizesPath(t *testing.T) {
+	err := CheckWriteGuard("DELETE", "/app-logs\x1b[31m\n?token=secret123", false)
+	if exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest, got %d (%v)", exitcode.CodeOf(err), err)
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "\x1b") || strings.Contains(msg, "\n") || strings.Contains(msg, "secret123") {
+		t.Fatalf("write guard leaked control chars or secret: %q", msg)
+	}
+	if !strings.Contains(msg, "token=[REDACTED]") {
+		t.Fatalf("expected redacted query token in write guard error: %q", msg)
+	}
+}
+
+func TestClientHelpers(t *testing.T) {
+	c, err := New(config.Resolved{URL: "http://localhost:9200", Timeout: 12 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Timeout() != 12*time.Second {
+		t.Fatalf("Timeout() = %v, want 12s", c.Timeout())
+	}
+	if !IsSystemIndex(".security-7") || !IsSystemIndex(".kibana") {
+		t.Fatal("expected dot-prefixed index to be system index")
+	}
+	if IsSystemIndex(".ds-logs-2026.01.01-000001") || IsSystemIndex("app-logs") {
+		t.Fatal("unexpected IsSystemIndex=true for data stream or normal index")
+	}
+	encoded, err := json.Marshal(HotThreadsResult{
+		Raw:      "secret-raw-dump",
+		Sections: []HotThreadSection{{Node: "n1", Header: "::: {n1}", Body: "80% cpu"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "secret-raw-dump") || strings.Contains(string(encoded), `"raw"`) {
+		t.Fatalf("HotThreadsResult.Raw leaked into JSON: %s", encoded)
+	}
+}
+
+func TestResponseSizeLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		chunk := bytes.Repeat([]byte("a"), 1<<20)
+		for i := 0; i < 33; i++ {
+			_, _ = w.Write(chunk)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.CatIndices(context.Background(), "")
+	if exitcode.CodeOf(err) != exitcode.Connection {
+		t.Fatalf("expected Connection exit 3 for >32 MiB response, got %d (%v)", exitcode.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "exceeded 32 MiB limit") {
+		t.Fatalf("unexpected overflow error: %v", err)
+	}
+}
+
+func TestOpenSearchClusterManagerFallback(t *testing.T) {
+	ctx := context.Background()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		cols := r.URL.Query().Get("h")
+		if strings.Contains(cols, ",master,") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"illegal_argument_exception","reason":"No known column header [master]"}}`))
+			return
+		}
+		if !strings.Contains(cols, ",cluster_manager,") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"reason":"missing cluster_manager column"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"name":"os3-cm","ip":"10.0.0.1","node.role":"cluster_manager,data","cluster_manager":"*","cpu":"5","load_1m":"0.1","heap.percent":"30","ram.percent":"40","disk.used_percent":"20","disk.avail":"100","disk.total":"500"}]`))
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nodes, err := c.CatNodes(ctx)
+	if err != nil {
+		t.Fatalf("first CatNodes failed: %v", err)
+	}
+	if len(nodes) != 1 || !nodes[0].Master || nodes[0].Name != "os3-cm" {
+		t.Fatalf("unexpected nodes on fallback: %+v", nodes)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 calls on initial fallback, got %d", calls.Load())
+	}
+
+	nodes2, err := c.CatNodes(ctx)
+	if err != nil {
+		t.Fatalf("second CatNodes failed: %v", err)
+	}
+	if len(nodes2) != 1 || !nodes2[0].Master {
+		t.Fatalf("unexpected nodes on second call: %+v", nodes2)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("expected 3 total calls (cached cluster_manager), got %d", calls.Load())
+	}
+}
+
+func TestScrubAndErrorSanitization(t *testing.T) {
+	ctx := context.Background()
+	basicB64 := base64.StdEncoding.EncodeToString([]byte("elastic:my-pass"))
+	apiKeyB64 := base64.StdEncoding.EncodeToString([]byte("key1:key-secret"))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"reason":"bad\u001b[31m\n\u202eheader ` + basicB64 + ` and ` + apiKeyB64 + `"}}`))
+	}))
+	defer srv.Close()
+
+	cBasic, _ := New(config.Resolved{URL: srv.URL, User: "elastic", Password: "my-pass", Timeout: 5 * time.Second})
+	_, _, err := cBasic.Do(ctx, "GET", "/_cluster/health?token=url-tok", nil)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "bad header") {
+		t.Fatalf("expected sanitized reason in error: %q", msg)
+	}
+	if strings.Contains(msg, basicB64) || strings.Contains(msg, "my-pass") || strings.Contains(msg, "url-tok") {
+		t.Fatalf("basic secret leaked in error: %q", msg)
+	}
+	if strings.ContainsAny(msg, "\x1b\n\r\u202e") {
+		t.Fatalf("terminal/bidi escapes leaked in error: %q", msg)
+	}
+
+	cKey, _ := New(config.Resolved{URL: srv.URL, APIKey: "key1:key-secret", Timeout: 5 * time.Second})
+	_, _, err2 := cKey.Do(ctx, "GET", "/_cluster/health", nil)
+	if err2 == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err2.Error(), apiKeyB64) || strings.Contains(err2.Error(), "key-secret") {
+		t.Fatalf("apiKey secret leaked in error: %q", err2.Error())
 	}
 }

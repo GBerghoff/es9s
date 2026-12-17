@@ -11,14 +11,28 @@ linters:
     - unparam
     - gosec
     - prealloc
+    - gocognit
+  settings:
+    gocognit:
+      min-complexity: 45
   exclusions:
     rules:
       # G304: File path from variable - expected for CLI that reads user-specified files
       - linters: [gosec]
         text: "G304"
+      # G402: InsecureSkipVerify is explicitly controlled by user flag --insecure / ES_INSECURE
+      - linters: [gosec]
+        text: "G402"
       # G703: Path traversal via taint - expected for CLI that writes to user-specified paths
       - linters: [gosec]
         text: "G703"
+      # G704: SSRF via taint analysis is expected for a CLI targeting user-supplied cluster URLs
+      - linters: [gosec]
+        text: "G704"
+      # Test files intentionally construct fake credential URLs for redaction tests
+      - path: _test\.go
+        linters: [gosec]
+        text: "G101|G204"
 
 issues:
   max-issues-per-linter: 0

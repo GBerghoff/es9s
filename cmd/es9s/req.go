@@ -41,16 +41,20 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 					if json.Valid(trimmed) {
 						var v any
 						if uerr := json.Unmarshal(trimmed, &v); uerr == nil {
-							_ = render.WriteJSON(rt.stdout, v)
+							_ = render.WriteJSON(rt.output(), v)
 						}
 					} else {
-						_ = render.WriteJSON(rt.stdout, map[string]any{
+						_ = render.WriteJSON(rt.output(), map[string]any{
 							"status_code": resp.StatusCode,
 							"body":        string(trimmed),
 						})
 					}
 				} else if reqErr == nil {
-					_, werr := cmd.OutOrStdout().Write([]byte(render.RawText(resp, rt.styles())))
+					if rt.shortFlag {
+						_, werr := rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
+						return werr
+					}
+					_, werr := rt.output().Write([]byte(render.RawText(resp, rt.styles())))
 					return werr
 				}
 			}
@@ -60,9 +64,13 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 			}
 			if resp != nil && len(bytes.TrimSpace(resp.Body)) == 0 {
 				if rt.useJSON() {
-					return render.WriteJSON(rt.stdout, resp)
+					return render.WriteJSON(rt.output(), resp)
 				}
-				_, werr := cmd.OutOrStdout().Write([]byte(render.RawText(resp, rt.styles())))
+				if rt.shortFlag {
+					_, werr := rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
+					return werr
+				}
+				_, werr := rt.output().Write([]byte(render.RawText(resp, rt.styles())))
 				return werr
 			}
 			return nil

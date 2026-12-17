@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"path"
 	"sort"
@@ -167,10 +168,33 @@ func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, erro
 	return out, nil
 }
 
+func catNodesPath(useClusterManager bool) string {
+	col := "master"
+	if useClusterManager {
+		col = "cluster_manager"
+	}
+	return "/_cat/nodes?format=json&bytes=b&h=name,ip,node.role," + col + ",cpu,load_1m,heap.percent,ram.percent,disk.used_percent,disk.avail,disk.total"
+}
+
+func isCatNodesMasterError(status int, body []byte, err error) bool {
+	if status != http.StatusBadRequest {
+		var ce *exitcode.CodedError
+		if !errors.As(err, &ce) || ce == nil || ce.Code != exitcode.BadRequest {
+			return false
+		}
+	}
+	return strings.Contains(strings.ToLower(string(body)), "master") ||
+		strings.Contains(strings.ToLower(err.Error()), "master")
+}
+
 // CatNodes queries `/_cat/nodes` across Elasticsearch and OpenSearch clusters.
 func (c *Client) CatNodes(ctx context.Context) ([]NodeInfo, error) {
-	path := "/_cat/nodes?format=json&bytes=b&h=name,ip,node.role,master,cpu,load_1m,heap.percent,ram.percent,disk.used_percent,disk.avail,disk.total"
-	_, body, err := c.Do(ctx, "GET", path, nil)
+	useCM := c.useClusterManager.Load()
+	status, body, err := c.Do(ctx, "GET", catNodesPath(useCM), nil)
+	if err != nil && !useCM && isCatNodesMasterError(status, body, err) {
+		c.useClusterManager.Store(true)
+		_, body, err = c.Do(ctx, "GET", catNodesPath(true), nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -180,6 +204,7 @@ func (c *Client) CatNodes(ctx context.Context) ([]NodeInfo, error) {
 		IP              FlexString `json:"ip"`
 		NodeRole        FlexString `json:"node.role"`
 		Master          FlexString `json:"master"`
+		ClusterManager  FlexString `json:"cluster_manager"`
 		CPU             FlexString `json:"cpu"`
 		Load1m          FlexString `json:"load_1m"`
 		HeapPercent     FlexString `json:"heap.percent"`
@@ -194,11 +219,13 @@ func (c *Client) CatNodes(ctx context.Context) ([]NodeInfo, error) {
 
 	out := make([]NodeInfo, 0, len(rows))
 	for _, r := range rows {
+		isMaster := strings.TrimSpace(string(r.Master)) == "*" ||
+			strings.TrimSpace(string(r.ClusterManager)) == "*"
 		out = append(out, NodeInfo{
 			Name:            string(r.Name),
 			IP:              string(r.IP),
 			Role:            string(r.NodeRole),
-			Master:          strings.TrimSpace(string(r.Master)) == "*",
+			Master:          isMaster,
 			CPUPercent:      parseFloat64(r.CPU),
 			Load1m:          parseFloat64(r.Load1m),
 			HeapPercent:     parseFloat64(r.HeapPercent),
@@ -312,7 +339,7 @@ func (c *Client) AllocationExplain(ctx context.Context, req *ExplainRequest) (*A
 	if status == 400 && strings.Contains(strings.ToLower(string(respBytes)), "unable to find any unassigned shards") {
 		return nil, ErrNoUnassignedShards
 	}
-	if err := mapHTTPError(status, respBytes, "/_cluster/allocation/explain"); err != nil {
+	if err := c.mapHTTPError(status, respBytes, "/_cluster/allocation/explain"); err != nil {
 		return nil, err
 	}
 
@@ -485,7 +512,7 @@ func (c *Client) RawRequest(ctx context.Context, method, path string, body []byt
 		Headers:    hdrs,
 		Body:       respBytes,
 	}
-	if err := mapHTTPError(status, respBytes, p); err != nil {
+	if err := c.mapHTTPError(status, respBytes, p); err != nil {
 		return res, err
 	}
 	return res, nil
@@ -630,7 +657,7 @@ func (c *Client) NodeHotThreads(ctx context.Context, node string) (*HotThreadsRe
 	if err != nil {
 		return nil, err
 	}
-	if err := mapHTTPError(status, respBytes, reqPath); err != nil {
+	if err := c.mapHTTPError(status, respBytes, reqPath); err != nil {
 		return nil, err
 	}
 

@@ -122,6 +122,14 @@ func TestResolveErrors(t *testing.T) {
 	if exitcode.CodeOf(err) != exitcode.BadRequest {
 		t.Fatalf("expected BadRequest for bad scheme, got %v", err)
 	}
+
+	_, err = Resolve(nil, nil, Overrides{URL: "https://elastic:supersecret@bad host:9200/?token=toksecret"})
+	if exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for malformed URL, got %v", err)
+	}
+	if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "toksecret") {
+		t.Fatalf("malformed URL error leaked credentials: %v", err)
+	}
 }
 
 func TestLoadAndSavePreservesSymlink(t *testing.T) {

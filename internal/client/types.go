@@ -83,6 +83,11 @@ type IndexInfo struct {
 	PriStoreBytes int64  `json:"pri_store_bytes"`
 }
 
+// IsSystemIndex reports whether name is a hidden/system index (excluding data streams).
+func IsSystemIndex(name string) bool {
+	return strings.HasPrefix(name, ".") && !strings.HasPrefix(name, ".ds-")
+}
+
 // ShardInfo represents a parsed entry from `/_cat/shards`.
 type ShardInfo struct {
 	Index            string `json:"index"`
@@ -230,7 +235,7 @@ type HotThreadSection struct {
 
 // HotThreadsResult models `/_nodes/hot_threads`.
 type HotThreadsResult struct {
-	Raw      string             `json:"raw"`
+	Raw      string             `json:"-"`
 	Sections []HotThreadSection `json:"sections"`
 }
 

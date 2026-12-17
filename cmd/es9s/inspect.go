@@ -5,23 +5,31 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/render"
 )
 
+type inspectOptions struct {
+	showMappings bool
+	showSettings bool
+	sampleCount  int
+	sampleSet    bool
+	rawOut       bool
+}
+
 func newInspectCmd(rt *cliRuntime) *cobra.Command {
-	var (
-		showMappings bool
-		showSettings bool
-		sampleCount  int
-	)
+	var opts inspectOptions
 
 	cmd := &cobra.Command{
 		Use:   "inspect <index>",
 		Short: "Inspect flattened mappings, settings, and sample documents for an index",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			index := args[0]
+			opts.sampleSet = cmd.Flags().Changed("sample")
+			if opts.sampleCount < 0 {
+				return exitcode.New(exitcode.BadRequest, "--sample must be >= 0", nil)
+			}
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
@@ -29,73 +37,87 @@ func newInspectCmd(rt *cliRuntime) *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			sampleChanged := cmd.Flags().Changed("sample")
-			if sampleCount < 0 {
-				return exitcode.New(exitcode.BadRequest, "--sample must be >= 0", nil)
+			res, err := buildInspectResult(ctx, c, args[0], opts)
+			if err != nil {
+				return err
 			}
-			explicitSection := showMappings || showSettings || sampleChanged
-			wantSummary := !explicitSection
-			wantMappings := showMappings || !explicitSection
-			wantSettings := showSettings || !explicitSection
-			wantSample := 0
-			if sampleChanged {
-				wantSample = sampleCount
-			} else if !explicitSection {
-				wantSample = 3
-			}
-
-			res := &render.InspectResult{Index: index}
-
-			if wantSummary {
-				indices, err := c.CatIndices(ctx, index)
-				if err == nil {
-					for i := range indices {
-						if indices[i].Index == index {
-							res.Summary = &indices[i]
-							break
-						}
-					}
-					if res.Summary == nil && len(indices) == 1 {
-						res.Summary = &indices[0]
-					}
-				}
-			}
-
-			if wantMappings {
-				mp, err := c.IndexMappings(ctx, index)
-				if err != nil {
-					return err
-				}
-				res.Mappings = render.FlattenMappings(mp)
-			}
-
-			if wantSettings {
-				st, err := c.IndexSettings(ctx, index)
-				if err != nil {
-					return err
-				}
-				res.Settings = st
-			}
-
-			if wantSample > 0 {
-				sr, err := c.Search(ctx, index, "", nil, wantSample, "", nil)
-				if err != nil {
-					return err
-				}
-				res.SampleDocs = sr.Hits
-				res.TotalHits = sr.TotalHits
-			}
-
-			if rt.useJSON() {
-				return render.WriteJSON(rt.stdout, res)
-			}
-			_, werr := cmd.OutOrStdout().Write([]byte(render.InspectText(res, rt.styles())))
-			return werr
+			return writeInspectResult(rt, res)
 		},
 	}
 
-	cmd.Flags().BoolVar(&showMappings, "mappings", false, "Show flattened field mappings")
-	cmd.Flags().BoolVar(&showSettings, "settings", false, "Show index settings")
-	cmd.Flags().IntVar(&sampleCount, "sample", 3, "Number of sample documents to fetch")
+	cmd.Flags().BoolVar(&opts.showMappings, "mappings", false, "Show flattened field mappings")
+	cmd.Flags().BoolVar(&opts.showSettings, "settings", false, "Show index settings")
+	cmd.Flags().IntVar(&opts.sampleCount, "sample", 3, "Number of sample documents to fetch")
+	cmd.Flags().BoolVar(&opts.rawOut, "raw", false, "Keep full numeric vector arrays in sample documents")
 	return cmd
+}
+
+func buildInspectResult(ctx context.Context, c *client.Client, index string, opts inspectOptions) (*render.InspectResult, error) {
+	explicitSection := opts.showMappings || opts.showSettings || opts.sampleSet
+	wantSample := 0
+	if opts.sampleSet {
+		wantSample = opts.sampleCount
+	} else if !explicitSection {
+		wantSample = 3
+	}
+
+	res := &render.InspectResult{Index: index}
+	if !explicitSection {
+		res.Summary = lookupIndexSummary(ctx, c, index)
+	}
+	if opts.showMappings || !explicitSection {
+		mp, err := c.IndexMappings(ctx, index)
+		if err != nil {
+			return nil, err
+		}
+		res.Mappings = render.FlattenMappings(mp)
+	}
+	if opts.showSettings || !explicitSection {
+		st, err := c.IndexSettings(ctx, index)
+		if err != nil {
+			return nil, err
+		}
+		res.Settings = st
+	}
+	if wantSample > 0 {
+		sr, err := c.Search(ctx, index, "", nil, wantSample, "", nil)
+		if err != nil {
+			return nil, err
+		}
+		if opts.rawOut {
+			res.SampleDocs = sr.Hits
+		} else {
+			res.SampleDocs = render.CompactSearchHits(sr.Hits)
+		}
+		res.TotalHits = sr.TotalHits
+	}
+	return res, nil
+}
+
+func lookupIndexSummary(ctx context.Context, c *client.Client, index string) *client.IndexInfo {
+	indices, err := c.CatIndices(ctx, index)
+	if err != nil {
+		return nil
+	}
+	for i := range indices {
+		if indices[i].Index == index {
+			return &indices[i]
+		}
+	}
+	if len(indices) == 1 {
+		return &indices[0]
+	}
+	return nil
+}
+
+func writeInspectResult(rt *cliRuntime, res *render.InspectResult) error {
+	if rt.useJSON() {
+		return render.WriteJSON(rt.output(), res)
+	}
+	if rt.shortFlag {
+		_, err := rt.output().Write([]byte(render.InspectShort(res, rt.styles())))
+		return err
+	}
+	_, err := rt.output().Write([]byte(render.InspectText(res, rt.styles())))
+	return err
 }

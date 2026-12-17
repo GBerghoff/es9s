@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Build
+        run: go build ./...
+      - name: Test (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -v -count=1 ./...
+      - name: Race detector tests
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -race -count=1 ./...
+      - name: Vet
+        run: go vet ./...
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: Validate GoReleaser config
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: latest
+          args: check
+
+  live-clusters:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Start Elasticsearch and OpenSearch single-node containers
+        shell: bash
+        run: |
+          sudo sysctl -w vm.max_map_count=262144 || true
+          docker run -d --name es9s-live-es \
+            -p 127.0.0.1:9200:9200 \
+            -e "discovery.type=single-node" \
+            -e "xpack.security.enabled=false" \
+            -e "ES_JAVA_OPTS=-Xms512m -Xmx512m" \
+            docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+          docker run -d --name es9s-live-os \
+            -p 127.0.0.1:9201:9200 \
+            -e "discovery.type=single-node" \
+            -e "DISABLE_SECURITY_PLUGIN=true" \
+            -e "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m" \
+            opensearchproject/opensearch:2.19.0
+      - name: Wait for clusters to become healthy
+        shell: bash
+        run: |
+          wait_ready() {
+            local name="$1"
+            local port="$2"
+            local container="$3"
+            for i in $(seq 1 90); do
+              if curl -fsS "http://127.0.0.1:${port}/_cluster/health?wait_for_status=yellow&timeout=2s" >/dev/null 2>&1; then
+                echo "${name} is ready on port ${port}"
+                return 0
+              fi
+              sleep 2
+            done
+            echo "${name} failed to become ready; container logs:" >&2
+            docker logs "${container}" >&2 || true
+            return 1
+          }
+          wait_ready "Elasticsearch" 9200 es9s-live-es
+          wait_ready "OpenSearch" 9201 es9s-live-os
+      - name: Seed live cluster fixtures
+        shell: bash
+        run: |
+          seed_cluster() {
+            local flavor="$1"
+            local port="$2"
+            local base="http://127.0.0.1:${port}"
+            local vec_mapping
+            if [ "${flavor}" = "elasticsearch" ]; then
+              vec_mapping='{"type":"dense_vector","dims":64}'
+            else
+              vec_mapping='{"type":"knn_vector","dimension":64}'
+            fi
+
+            curl -fsS -X PUT "${base}/payments-2026" \
+              -H 'Content-Type: application/json' \
+              -d '{"settings":{"number_of_shards":1,"number_of_replicas":1},"aliases":{"payments-write":{"is_write_index":true}},"mappings":{"properties":{"timestamp":{"type":"date"},"service":{"type":"keyword"},"status":{"type":"integer"},"amount_cents":{"type":"long"},"message":{"type":"text"},"embedding":'"${vec_mapping}"'}}}' >/dev/null
+
+            python3 -c 'import json; print(json.dumps({"timestamp":"2026-12-17T00:00:00Z","service":"payments-api","status":200,"amount_cents":4200,"message":"payment authorized","embedding":[round(0.01*(i+1),2) for i in range(64)]}))' \
+              | curl -fsS -X POST "${base}/payments-2026/_doc?refresh=wait_for" \
+                  -H 'Content-Type: application/json' \
+                  -d @- >/dev/null
+
+            curl -fsS -X PUT "${base}/_index_template/logs-app-template" \
+              -H 'Content-Type: application/json' \
+              -d '{"index_patterns":["logs-app"],"data_stream":{},"priority":500,"template":{"settings":{"number_of_shards":1,"number_of_replicas":0}}}' >/dev/null
+
+            curl -fsS -X PUT "${base}/_data_stream/logs-app" >/dev/null
+
+            curl -fsS -X POST "${base}/logs-app/_doc?refresh=wait_for" \
+              -H 'Content-Type: application/json' \
+              -d '{"@timestamp":"2026-12-17T00:00:00Z","level":"info","service":"app","message":"startup complete"}' >/dev/null
+
+            curl -fsS "${base}/_cluster/health?wait_for_status=yellow&timeout=15s" >/dev/null
+
+            for i in $(seq 1 15); do
+              if curl -fsS "${base}/_cluster/allocation/explain" | grep -q "same_shard"; then
+                echo "Seeded ${flavor} on port ${port}"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Expected same_shard allocation explain on ${flavor} (${port})" >&2
+            curl -sS "${base}/_cluster/allocation/explain" >&2 || true
+            return 1
+          }
+
+          seed_cluster elasticsearch 9200
+          seed_cluster opensearch 9201
+      - name: Run live tests against Elasticsearch 8.17.0
+        env:
+          ES9S_LIVE_URL: http://127.0.0.1:9200
+          ES9S_LIVE_FLAVOR: elasticsearch
+        run: go test -v -tags=live ./...
+      - name: Run live tests against OpenSearch 2.19.0
+        env:
+          ES9S_LIVE_URL: http://127.0.0.1:9201
+          ES9S_LIVE_FLAVOR: opensearch
+        run: go test -v -tags=live ./...
+      - name: Clean up containers
+        if: always()
+        shell: bash
+        run: docker rm -f es9s-live-es es9s-live-os >/dev/null 2>&1 || true

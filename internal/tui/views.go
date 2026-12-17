@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 )
@@ -11,7 +12,7 @@ import (
 func (m Model) renderHeader() string {
 	w := max(20, m.width)
 	st := m.styles
-	s := redact.SanitizeTerminal
+	s := redact.SanitizeInline
 
 	cluster := "connecting..."
 	flavorVer := ""
@@ -47,9 +48,7 @@ func (m Model) renderHeader() string {
 	}
 
 	ctxBadge := ""
-	if m.demoMode {
-		ctxBadge = "  " + st.Accent.Render("[demo]")
-	} else if m.profileName != "" {
+	if m.profileName != "" {
 		ctxBadge = "  " + st.Accent.Render("[profile:"+s(m.profileName)+"]")
 	}
 
@@ -95,17 +94,17 @@ func (m Model) renderHeader() string {
 
 func (m Model) renderFooter() string {
 	st := m.styles
-	s := redact.SanitizeTerminal
+	s := redact.SanitizeInline
 
 	switch m.overlay {
 	case OverlayCommand:
-		return st.Accent.Render(":"+m.commandInput+"_") + "   " + st.Dim.Render("(Enter run | Esc cancel)")
+		return st.Accent.Render(":"+s(m.commandInput)+"_") + "   " + st.Dim.Render("(Enter run | Esc cancel)")
 	case OverlayFilter:
-		return st.Accent.Render("/"+m.filterInput+"_") + "   " + st.Dim.Render("(live filter | Enter keep | Esc clear)")
+		return st.Accent.Render("/"+s(m.filterInput)+"_") + "   " + st.Dim.Render("(live filter | Enter keep | Esc clear)")
 	case OverlayDetail:
 		return st.Dim.Render("[j/k/PgUp/PgDn] scroll  [g/G] top/bottom  [Esc/q] close")
 	case OverlayHelp:
-		return st.Dim.Render("[Esc/?/q] close help")
+		return st.Dim.Render("[j/k/PgUp/PgDn] scroll  [g/G] top/bottom  [Esc/?/q] close")
 	case OverlayConfirmWrite:
 		return st.Warn.Render("[y] confirm write  [n/Esc] cancel")
 	case OverlayProfiles:
@@ -176,9 +175,9 @@ func (m Model) renderBody(bodyHeight int) string {
 		tableRows := make([][]string, 0, len(rows))
 		for _, idx := range rows {
 			tableRows = append(tableRows, []string{
-				idx.Health,
-				idx.Status,
-				redact.SanitizeTerminal(idx.Index),
+				redact.SanitizeInline(idx.Health),
+				redact.SanitizeInline(idx.Status),
+				redact.SanitizeInline(idx.Index),
 				fmt.Sprintf("%d", idx.Primary),
 				fmt.Sprintf("%d", idx.Replica),
 				fmt.Sprintf("%d", idx.DocsCount),
@@ -202,14 +201,14 @@ func (m Model) renderBody(bodyHeight int) string {
 		tableRows := make([][]string, 0, len(rows))
 		for _, sh := range rows {
 			tableRows = append(tableRows, []string{
-				redact.SanitizeTerminal(sh.Index),
+				redact.SanitizeInline(sh.Index),
 				fmt.Sprintf("%d", sh.Shard),
-				sh.PriRep,
-				sh.State,
+				redact.SanitizeInline(sh.PriRep),
+				redact.SanitizeInline(sh.State),
 				fmt.Sprintf("%d", sh.Docs),
 				render.FormatBytes(sh.StoreBytes),
-				redact.SanitizeTerminal(sh.Node),
-				redact.SanitizeTerminal(sh.UnassignedReason),
+				redact.SanitizeInline(sh.Node),
+				redact.SanitizeInline(sh.UnassignedReason),
 			})
 		}
 		return renderTable(cols, tableRows, m.tableStates[ViewShards], m.width, bodyHeight, m.styles)
@@ -235,9 +234,9 @@ func (m Model) renderBody(bodyHeight int) string {
 				master = "*"
 			}
 			tableRows = append(tableRows, []string{
-				redact.SanitizeTerminal(n.Name),
-				redact.SanitizeTerminal(n.IP),
-				redact.SanitizeTerminal(n.Role),
+				redact.SanitizeInline(n.Name),
+				redact.SanitizeInline(n.IP),
+				redact.SanitizeInline(n.Role),
 				master,
 				fmt.Sprintf("%.0f", n.CPUPercent),
 				fmt.Sprintf("%.2f", n.Load1m),
@@ -262,12 +261,12 @@ func (m Model) renderBody(bodyHeight int) string {
 		tableRows := make([][]string, 0, len(rows))
 		for _, t := range rows {
 			tableRows = append(tableRows, []string{
-				redact.SanitizeTerminal(t.Node),
-				redact.SanitizeTerminal(t.Action),
-				redact.SanitizeTerminal(t.Type),
-				redact.SanitizeTerminal(t.RunningTime),
-				redact.SanitizeTerminal(t.TaskID),
-				redact.SanitizeTerminal(t.Description),
+				redact.SanitizeInline(t.Node),
+				redact.SanitizeInline(t.Action),
+				redact.SanitizeInline(t.Type),
+				redact.SanitizeInline(t.RunningTime),
+				redact.SanitizeInline(t.TaskID),
+				redact.SanitizeInline(t.Description),
 			})
 		}
 		return renderTable(cols, tableRows, m.tableStates[ViewTasks], m.width, bodyHeight, m.styles)
@@ -296,12 +295,12 @@ func (m Model) renderBody(bodyHeight int) string {
 				flt = "yes"
 			}
 			tableRows = append(tableRows, []string{
-				redact.SanitizeTerminal(a.Alias),
-				redact.SanitizeTerminal(a.Index),
+				redact.SanitizeInline(a.Alias),
+				redact.SanitizeInline(a.Index),
 				wr,
 				flt,
-				redact.SanitizeTerminal(a.RoutingIndex),
-				redact.SanitizeTerminal(a.RoutingSearch),
+				redact.SanitizeInline(a.RoutingIndex),
+				redact.SanitizeInline(a.RoutingSearch),
 			})
 		}
 		return renderTable(cols, tableRows, m.tableStates[ViewAliases], m.width, bodyHeight, m.styles)
@@ -309,14 +308,10 @@ func (m Model) renderBody(bodyHeight int) string {
 	return ""
 }
 
-func (m Model) renderDoctorView(bodyHeight int) string {
+func (m Model) doctorLines() []string {
 	if m.doctorRep == nil {
-		if m.loading {
-			return m.styles.Dim.Render("Fetching cluster diagnostics...")
-		}
-		return m.styles.Dim.Render("No diagnostics loaded yet. Press r to refresh.")
+		return nil
 	}
-
 	text := render.DoctorText(m.doctorRep, m.styles)
 	if f := strings.ToLower(strings.TrimSpace(m.currentFilter())); f != "" {
 		lines := strings.Split(text, "\n")
@@ -328,8 +323,24 @@ func (m Model) renderDoctorView(bodyHeight int) string {
 		}
 		text = strings.Join(filtered, "\n")
 	}
+	trimmed := strings.TrimRight(text, "\n")
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
 
-	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
+func (m Model) renderDoctorView(bodyHeight int) string {
+	if m.doctorRep == nil {
+		if m.loading {
+			return m.styles.Dim.Render("Fetching cluster diagnostics...")
+		}
+		return m.styles.Dim.Render("No diagnostics loaded yet. Press r to refresh.")
+	}
+	lines := m.doctorLines()
+	if len(lines) == 0 {
+		return m.styles.Dim.Render("(no matching lines)")
+	}
 	return sliceScrollableLines(lines, m.doctorScroll, bodyHeight)
 }
 
@@ -389,10 +400,10 @@ func (m Model) renderInputLine(fieldIdx int, label, val string) string {
 	if active {
 		lbl = st.SelectedRow.Render(fmt.Sprintf("%-8s", label))
 	}
-	return fmt.Sprintf("%s%s %s%s\n", prefix, lbl, redact.SanitizeTerminal(val), cursor)
+	return fmt.Sprintf("%s%s %s%s\n", prefix, lbl, redact.SanitizeInline(val), cursor)
 }
 
-func (m Model) renderHelpOverlay(bodyHeight int) string {
+func (m Model) helpLines() []string {
 	st := m.styles
 	var b strings.Builder
 	b.WriteString(st.Title.Render("Keybindings") + "\n\n")
@@ -404,14 +415,17 @@ func (m Model) renderHelpOverlay(bodyHeight int) string {
 	for _, r := range viewHelpRows {
 		fmt.Fprintf(&b, "  %-22s %s\n", st.Key.Render(r.Key), r.Desc)
 	}
-	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
-	return sliceScrollableLines(lines, 0, bodyHeight)
+	return strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
+}
+
+func (m Model) renderHelpOverlay(bodyHeight int) string {
+	return sliceScrollableLines(m.helpLines(), m.helpScroll, bodyHeight)
 }
 
 func (m Model) renderDetailOverlay(bodyHeight int) string {
 	st := m.styles
 	var b strings.Builder
-	b.WriteString(st.Title.Render(redact.SanitizeTerminal(m.detailTitle)) + "\n")
+	b.WriteString(st.Title.Render(redact.SanitizeInline(m.detailTitle)) + "\n")
 	b.WriteString(st.Divider.Render(strings.Repeat("-", max(0, m.width))) + "\n")
 	respHeight := max(1, bodyHeight-2)
 	b.WriteString(sliceScrollableLines(m.detailLines, m.detailScroll, respHeight))
@@ -420,12 +434,13 @@ func (m Model) renderDetailOverlay(bodyHeight int) string {
 
 func (m Model) renderConfirmOverlay(bodyHeight int) string {
 	st := m.styles
+	s := redact.SanitizeInline
 	var b strings.Builder
 	b.WriteString(st.Warn.Render("Confirm Write Request") + "\n\n")
-	fmt.Fprintf(&b, "  Method: %s\n", redact.SanitizeTerminal(m.pendingMethod))
-	fmt.Fprintf(&b, "  Path:   %s\n", redact.SanitizeTerminal(m.pendingPath))
+	fmt.Fprintf(&b, "  Method: %s\n", s(m.pendingMethod))
+	fmt.Fprintf(&b, "  Path:   %s\n", s(m.pendingPath))
 	if strings.TrimSpace(m.pendingBody) != "" {
-		fmt.Fprintf(&b, "  Body:   %s\n", render.Truncate(redact.SanitizeTerminal(m.pendingBody), max(20, m.width-14)))
+		fmt.Fprintf(&b, "  Body:   %s\n", render.Truncate(s(m.pendingBody), max(20, m.width-14)))
 	}
 	b.WriteString("\nPress [y] to execute or [n]/[Esc] to cancel.\n")
 	lines := strings.Split(strings.TrimRight(b.String(), "\n"), "\n")
@@ -434,7 +449,7 @@ func (m Model) renderConfirmOverlay(bodyHeight int) string {
 
 func (m Model) renderProfilesOverlay(bodyHeight int) string {
 	st := m.styles
-	s := redact.SanitizeTerminal
+	s := redact.SanitizeInline
 	var b strings.Builder
 	b.WriteString(st.Title.Render("Profiles / Contexts") + "\n")
 	if m.configPath != "" {
@@ -507,5 +522,5 @@ func matchesFilter(filter string, fields ...string) bool {
 }
 
 func isSystemIndex(name string) bool {
-	return strings.HasPrefix(name, ".")
+	return client.IsSystemIndex(name)
 }

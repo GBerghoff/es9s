@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
 	"github.com/GBerghoff/es9s/internal/client"
@@ -17,6 +18,7 @@ import (
 type cliRuntime struct {
 	stdin  io.Reader
 	stdout io.Writer
+	out    io.Writer
 	stderr io.Writer
 	env    func(string) string
 	isTTY  func(any) bool
@@ -33,8 +35,8 @@ type cliRuntime struct {
 	configPath string
 	jsonFlag   bool
 	textFlag   bool
+	shortFlag  bool
 	allowWrite bool
-	readWrite  bool
 	noColor    bool
 }
 
@@ -53,11 +55,7 @@ func isTerminal(v any) bool {
 	if !ok || f == nil {
 		return false
 	}
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+	return term.IsTerminal(f.Fd())
 }
 
 func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
@@ -74,23 +72,40 @@ func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf.StringVar(&rt.configPath, "config", "", "Path to config file (default ~/.config/es9s/config.yaml)")
 	pf.BoolVar(&rt.jsonFlag, "json", false, "Emit machine-readable JSON output")
 	pf.BoolVar(&rt.textFlag, "text", false, "Force human-readable text output even when piped")
+	pf.BoolVarP(&rt.shortFlag, "short", "s", false, "Print a compact summary for quick checks and AI agents")
 	pf.BoolVar(&rt.allowWrite, "allow-write", false, "Allow mutating PUT/POST/DELETE/PATCH requests")
-	pf.BoolVar(&rt.readWrite, "read-write", false, "Alias for --allow-write")
 	pf.BoolVar(&rt.noColor, "no-color", false, "Disable ANSI terminal colors")
+}
+
+func (rt *cliRuntime) validateOutputFlags() error {
+	if rt.jsonFlag && (rt.shortFlag || rt.textFlag) {
+		return exitcode.New(exitcode.BadRequest, "--json cannot be combined with --short or --text", nil)
+	}
+	if rt.shortFlag && rt.textFlag {
+		return exitcode.New(exitcode.BadRequest, "--short cannot be combined with --text", nil)
+	}
+	return nil
 }
 
 func (rt *cliRuntime) useJSON() bool {
 	if rt.jsonFlag {
 		return true
 	}
-	if rt.textFlag {
+	if rt.textFlag || rt.shortFlag {
 		return false
 	}
 	return !rt.isTTY(rt.stdout)
 }
 
+func (rt *cliRuntime) output() io.Writer {
+	if rt.out != nil {
+		return rt.out
+	}
+	return rt.stdout
+}
+
 func (rt *cliRuntime) styles() ui.Styles {
-	color := !rt.noColor && rt.env("NO_COLOR") == "" && rt.isTTY(rt.stdout) && !rt.useJSON()
+	color := !rt.noColor && rt.env("NO_COLOR") == "" && rt.env("TERM") != "dumb" && rt.isTTY(rt.stdout) && !rt.useJSON()
 	return ui.NewStyles(color)
 }
 
@@ -112,9 +127,6 @@ func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Re
 	}
 
 	flags := cmd.Flags()
-	allowWrite := rt.allowWrite || rt.readWrite
-	allowWriteSet := flags.Changed("allow-write") || flags.Changed("read-write")
-
 	resolved, err := config.Resolve(file, rt.env, config.Overrides{
 		Profile:       rt.profile,
 		URL:           rt.url,
@@ -126,8 +138,8 @@ func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Re
 		Insecure:      rt.insecure,
 		InsecureSet:   flags.Changed("insecure"),
 		Timeout:       rt.timeout,
-		AllowWrite:    allowWrite,
-		AllowWriteSet: allowWriteSet,
+		AllowWrite:    rt.allowWrite,
+		AllowWriteSet: flags.Changed("allow-write"),
 	})
 	if err != nil {
 		return nil, config.Resolved{}, err

@@ -6,77 +6,240 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // RedactedValue replaces secret values in display and log output.
 const RedactedValue = "[REDACTED]"
 
 var (
-	rawURLCredsRe = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@`)
-	ansiCSIRe     = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	ansiOSCRe     = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	ansiSingleRe  = regexp.MustCompile(`\x1b[@-Z\\-_]`)
-	secretKeyRes  = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)^authorization$`),
-		regexp.MustCompile(`(?i)^proxy-authorization$`),
-		regexp.MustCompile(`(?i)^x-api-key$`),
-		regexp.MustCompile(`(?i)^api[-_]?key$`),
-		regexp.MustCompile(`(?i)password`),
-		regexp.MustCompile(`(?i)secret`),
-		regexp.MustCompile(`(?i)token`),
-		regexp.MustCompile(`(?i)auth`),
-		regexp.MustCompile(`(?i)credential`),
-		regexp.MustCompile(`(?i)cookie`),
-		regexp.MustCompile(`(?i)session`),
-		regexp.MustCompile(`(?i)bearer`),
-		regexp.MustCompile(`(?i)jwt`),
-	}
+	embeddedURLRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>` + "`" + `]+`)
+	authHeaderRe  = regexp.MustCompile(`(?i)((?:proxy-)?authorization\s*[:=]\s*(?:bearer|apikey|basic)\s+)\S+`)
+	queryParamRe  = buildSensitiveQueryParamRegexp()
+
+	oscANSIRe   = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
+	oscC1Re     = regexp.MustCompile(`\x{009d}[^\x07\x{009c}]*(?:\x07|\x{009c})?`)
+	dcsANSIRe   = regexp.MustCompile(`\x1b[PX^_][\s\S]*?(?:\x07|\x1b\\|$)`)
+	dcsC1Re     = regexp.MustCompile(`[\x{0090}\x{0098}\x{009e}\x{009f}][\s\S]*?(?:\x07|\x{009c}|$)`)
+	csiANSIRe   = regexp.MustCompile(`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]?`)
+	csiC1Re     = regexp.MustCompile(`\x{009b}[0-9:;<=>?]*[ -/]*[@-~]?`)
+	escSingleRe = regexp.MustCompile(`\x1b[@-Z\\-_]`)
 )
 
-// URL removes embedded userinfo from raw URLs before display or logging.
+func buildSensitiveQueryParamRegexp() *regexp.Regexp {
+	keys := make([]string, 0, len(sensitiveQueryParams))
+	for k := range sensitiveQueryParams {
+		keys = append(keys, regexp.QuoteMeta(k))
+	}
+	sort.Strings(keys)
+	return regexp.MustCompile(`(?i)([?&](?:` + strings.Join(keys, "|") + `)=)[^&#\s"'<>` + "`" + `]+`)
+}
+
+var sensitiveQueryParams = map[string]struct{}{
+	"access_token":         {},
+	"api_key":              {},
+	"apikey":               {},
+	"auth":                 {},
+	"auth_token":           {},
+	"bearer":               {},
+	"client_secret":        {},
+	"code":                 {},
+	"credential":           {},
+	"credentials":          {},
+	"id_token":             {},
+	"jwt":                  {},
+	"key":                  {},
+	"passwd":               {},
+	"password":             {},
+	"private_key":          {},
+	"refresh_token":        {},
+	"secret":               {},
+	"session":              {},
+	"session_id":           {},
+	"sig":                  {},
+	"signature":            {},
+	"token":                {},
+	"x-amz-credential":     {},
+	"x-amz-security-token": {},
+	"x-amz-signature":      {},
+	"x-api-key":            {},
+}
+
+var sensitiveExactHeaders = map[string]struct{}{
+	"authorization":       {},
+	"cookie":              {},
+	"proxy-authorization": {},
+	"set-cookie":          {},
+	"x-api-key":           {},
+	"x-auth-token":        {},
+	"x-csrf-token":        {},
+	"x-xsrf-token":        {},
+}
+
+var sensitiveHeaderSubstrings = []string{
+	"secret",
+	"token",
+	"password",
+	"passwd",
+	"credential",
+	"session",
+	"cookie",
+	"bearer",
+	"jwt",
+	"api-key",
+	"api_key",
+	"apikey",
+	"access-key",
+	"access_key",
+	"private-key",
+	"private_key",
+	"signature",
+	"auth",
+}
+
+// URL removes embedded userinfo and sensitive query parameter values from raw URLs
+// before display or logging.
 func URL(raw string) string {
 	if raw == "" {
 		return ""
 	}
+	if !strings.Contains(raw, "://") && strings.ContainsAny(raw, "@?") {
+		return strings.TrimPrefix(URL("https://"+raw), "https://")
+	}
+
 	u, err := url.Parse(raw)
 	if err != nil {
-		return rawURLCredsRe.ReplaceAllString(raw, "${1}***@")
+		return scrubRawUserinfo(raw)
 	}
-	if u.User == nil {
-		return u.String()
+
+	changed := false
+	hadUser := u.User != nil
+	if hadUser {
+		u.User = nil
+		changed = true
 	}
-	u.User = nil
-	cleaned := u.String()
-	if idx := strings.Index(cleaned, "://"); idx >= 0 {
-		prefix := cleaned[:idx+3]
-		rest := cleaned[idx+3:]
-		return prefix + "***@" + rest
+
+	if u.RawQuery != "" {
+		scrubbedQuery, queryChanged := scrubRawQuery(u.RawQuery)
+		if queryChanged {
+			u.RawQuery = scrubbedQuery
+			changed = true
+		}
 	}
-	return cleaned
+
+	if !changed {
+		return raw
+	}
+
+	out := u.String()
+	if hadUser {
+		out = insertUserRedacted(out)
+	}
+	return out
 }
 
-// Headers clones h and masks sensitive header values with RedactedValue.
+func insertUserRedacted(u string) string {
+	if idx := strings.Index(u, "://"); idx >= 0 {
+		return u[:idx+3] + RedactedValue + "@" + u[idx+3:]
+	}
+	return RedactedValue + "@" + u
+}
+
+func scrubRawUserinfo(raw string) string {
+	schemeIdx := strings.Index(raw, "://")
+	start := 0
+	if schemeIdx >= 0 {
+		start = schemeIdx + 3
+	}
+	rest := raw[start:]
+	slashIdx := strings.IndexAny(rest, "/?#")
+	authority := rest
+	suffix := ""
+	if slashIdx >= 0 {
+		authority = rest[:slashIdx]
+		suffix = rest[slashIdx:]
+	}
+	if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+		authority = RedactedValue + "@" + authority[atIdx+1:]
+	}
+	if qIdx := strings.IndexByte(suffix, '?'); qIdx >= 0 {
+		queryPart := suffix[qIdx+1:]
+		frag := ""
+		if fIdx := strings.IndexByte(queryPart, '#'); fIdx >= 0 {
+			frag = queryPart[fIdx:]
+			queryPart = queryPart[:fIdx]
+		}
+		if scrubbed, changed := scrubRawQuery(queryPart); changed {
+			suffix = suffix[:qIdx+1] + scrubbed + frag
+		}
+	}
+	return raw[:start] + authority + suffix
+}
+
+func scrubRawQuery(rawQuery string) (string, bool) {
+	parts := strings.Split(rawQuery, "&")
+	changed := false
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		eq := strings.IndexByte(part, '=')
+		if eq < 0 {
+			continue
+		}
+		keyRaw := part[:eq]
+		key, err := url.QueryUnescape(keyRaw)
+		if err != nil {
+			key = keyRaw
+		}
+		if _, sensitive := sensitiveQueryParams[strings.ToLower(strings.TrimSpace(key))]; sensitive {
+			val := part[eq+1:]
+			if val != "" && val != RedactedValue {
+				parts[i] = keyRaw + "=" + RedactedValue
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return rawQuery, false
+	}
+	return strings.Join(parts, "&"), true
+}
+
+// Headers clones h, masks sensitive header values with RedactedValue, and
+// sanitizes header names and non-sensitive values via SanitizeInline.
 func Headers(h http.Header) http.Header {
 	if h == nil {
 		return nil
 	}
 	out := make(http.Header, len(h))
 	for k, vals := range h {
-		if isSensitiveHeader(k) {
-			out[k] = []string{RedactedValue}
+		safeKey := SanitizeInline(k)
+		if isSensitiveHeader(k) || isSensitiveHeader(safeKey) {
+			out[safeKey] = []string{RedactedValue}
 			continue
 		}
 		cp := make([]string, len(vals))
-		copy(cp, vals)
-		out[k] = cp
+		for i, v := range vals {
+			cp[i] = SanitizeInline(v)
+		}
+		out[safeKey] = cp
 	}
 	return out
 }
 
 func isSensitiveHeader(name string) bool {
-	for _, re := range secretKeyRes {
-		if re.MatchString(name) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	if _, ok := sensitiveExactHeaders[lower]; ok {
+		return true
+	}
+	for _, sub := range sensitiveHeaderSubstrings {
+		if strings.Contains(lower, sub) {
 			return true
 		}
 	}
@@ -91,41 +254,123 @@ func Secret(val string) string {
 	return RedactedValue
 }
 
-// ScrubSecrets replaces any non-empty secret strings in s with RedactedValue
-// and strips embedded URL credentials.
+// ScrubSecrets replaces embedded URL credentials/tokens, Authorization headers,
+// sensitive query parameters, and any non-empty secret strings in s with RedactedValue.
 func ScrubSecrets(s string, secrets ...string) string {
-	out := rawURLCredsRe.ReplaceAllString(s, "${1}***@")
+	out := embeddedURLRe.ReplaceAllStringFunc(s, URL)
+	out = queryParamRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	out = authHeaderRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	return replaceSecrets(out, secrets)
+}
+
+func replaceSecrets(s string, secrets []string) string {
+	unique := make([]string, 0, len(secrets))
+	seen := make(map[string]struct{}, len(secrets))
 	for _, sec := range secrets {
 		if sec == "" {
 			continue
 		}
-		out = strings.ReplaceAll(out, sec, RedactedValue)
+		if _, ok := seen[sec]; ok {
+			continue
+		}
+		seen[sec] = struct{}{}
+		unique = append(unique, sec)
 	}
-	return out
+	switch len(unique) {
+	case 0:
+		return s
+	case 1:
+		return strings.ReplaceAll(s, unique[0], RedactedValue)
+	}
+
+	sort.Slice(unique, func(i, j int) bool {
+		if len(unique[i]) != len(unique[j]) {
+			return len(unique[i]) > len(unique[j])
+		}
+		return unique[i] < unique[j]
+	})
+
+	pairs := make([]string, 0, len(unique)*2)
+	for _, sec := range unique {
+		pairs = append(pairs, sec, RedactedValue)
+	}
+	return strings.NewReplacer(pairs...).Replace(s)
 }
 
-// SanitizeTerminal strips ANSI escape sequences and C0 control characters
-// (other than newline and tab) from cluster-supplied text.
+// SanitizeTerminal strips terminal escape sequences (OSC, DCS/SOS/PM/APC, CSI,
+// 2-byte ESC), invalid UTF-8 bytes, C0/DEL/C1 control characters (other than
+// newline and tab), and Unicode BiDi controls from cluster-supplied text.
+// Clean strings return s without allocating.
 func SanitizeTerminal(s string) string {
-	if s == "" {
-		return ""
+	if s == "" || !needsTerminalSanitize(s) {
+		return s
 	}
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = ansiOSCRe.ReplaceAllString(s, "")
-	s = ansiCSIRe.ReplaceAllString(s, "")
-	s = ansiSingleRe.ReplaceAllString(s, "")
+
+	cleaned := strings.ReplaceAll(s, "\r\n", "\n")
+	cleaned = oscANSIRe.ReplaceAllString(cleaned, "")
+	cleaned = oscC1Re.ReplaceAllString(cleaned, "")
+	cleaned = dcsANSIRe.ReplaceAllString(cleaned, "")
+	cleaned = dcsC1Re.ReplaceAllString(cleaned, "")
+	cleaned = csiANSIRe.ReplaceAllString(cleaned, "")
+	cleaned = csiC1Re.ReplaceAllString(cleaned, "")
+	cleaned = escSingleRe.ReplaceAllString(cleaned, "")
 
 	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r == '\n' || r == '\t' {
+	b.Grow(len(cleaned))
+	for i := 0; i < len(cleaned); {
+		r, width := utf8.DecodeRuneInString(cleaned[i:])
+		if !isDirtyTerminalRune(r, width) {
 			b.WriteRune(r)
-			continue
 		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			continue
-		}
-		b.WriteRune(r)
+		i += width
 	}
 	return b.String()
+}
+
+// SanitizeInline sanitizes s via SanitizeTerminal and replaces newlines and
+// tabs with spaces for single-line output.
+func SanitizeInline(s string) string {
+	cleaned := SanitizeTerminal(s)
+	if !strings.ContainsAny(cleaned, "\n\t") {
+		return cleaned
+	}
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] == '\n' || cleaned[i] == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(cleaned[i])
+	}
+	return b.String()
+}
+
+func needsTerminalSanitize(s string) bool {
+	for i := 0; i < len(s); {
+		r, width := utf8.DecodeRuneInString(s[i:])
+		if isDirtyTerminalRune(r, width) {
+			return true
+		}
+		i += width
+	}
+	return false
+}
+
+func isDirtyTerminalRune(r rune, width int) bool {
+	if r == utf8.RuneError && width == 1 {
+		return true
+	}
+	if r == '\n' || r == '\t' {
+		return false
+	}
+	return r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isBiDiControl(r)
+}
+
+func isBiDiControl(r rune) bool {
+	return (r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x200e ||
+		r == 0x200f ||
+		r == 0x061c
 }

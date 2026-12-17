@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/GBerghoff/es9s/internal/render"
@@ -174,14 +173,8 @@ func computeColWidths(cols []Column, totalWidth int) []int {
 }
 
 func padCell(val string, width int, right bool) string {
-	if width <= 0 {
-		return ""
-	}
-	clipped := render.Truncate(val, width)
-	runeLen := len([]rune(clipped))
-	pad := max(0, width-runeLen)
 	if right {
-		return fmt.Sprintf("%s%s", strings.Repeat(" ", pad), clipped)
+		return render.PadLeft(val, width)
 	}
-	return fmt.Sprintf("%s%s", clipped, strings.Repeat(" ", pad))
+	return render.PadRight(val, width)
 }

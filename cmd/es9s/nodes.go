@@ -29,65 +29,16 @@ func newNodesCmd(rt *cliRuntime) *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			if threadPools && hotThreads {
-				nodes, err := fetchFilteredNodes(ctx, c, nodeName)
-				if err != nil {
-					return err
-				}
-				pools, err := c.CatThreadPool(ctx, nodeName)
-				if err != nil {
-					return err
-				}
-				hot, err := c.NodeHotThreads(ctx, nodeName)
-				if err != nil {
-					return err
-				}
-				if rt.useJSON() {
-					return render.WriteJSON(rt.stdout, map[string]any{
-						"nodes":        nodes,
-						"thread_pools": pools,
-						"hot_threads":  hot,
-					})
-				}
-				st := rt.styles()
-				out := render.NodesText(nodes, st) + "\n" + render.ThreadPoolsText(pools, st) + "\n" + render.HotThreadsText(hot, st)
-				_, werr := cmd.OutOrStdout().Write([]byte(out))
-				return werr
+			switch {
+			case threadPools && hotThreads:
+				return runNodesCombined(ctx, c, rt, nodeName)
+			case threadPools:
+				return runNodesThreadPools(ctx, c, rt, nodeName)
+			case hotThreads:
+				return runNodesHotThreads(ctx, c, rt, nodeName)
+			default:
+				return runNodesSummary(ctx, c, rt, nodeName)
 			}
-
-			if threadPools {
-				pools, err := c.CatThreadPool(ctx, nodeName)
-				if err != nil {
-					return err
-				}
-				if rt.useJSON() {
-					return render.WriteJSON(rt.stdout, pools)
-				}
-				_, werr := cmd.OutOrStdout().Write([]byte(render.ThreadPoolsText(pools, rt.styles())))
-				return werr
-			}
-
-			if hotThreads {
-				hot, err := c.NodeHotThreads(ctx, nodeName)
-				if err != nil {
-					return err
-				}
-				if rt.useJSON() {
-					return render.WriteJSON(rt.stdout, hot)
-				}
-				_, werr := cmd.OutOrStdout().Write([]byte(render.HotThreadsText(hot, rt.styles())))
-				return werr
-			}
-
-			nodes, err := fetchFilteredNodes(ctx, c, nodeName)
-			if err != nil {
-				return err
-			}
-			if rt.useJSON() {
-				return render.WriteJSON(rt.stdout, nodes)
-			}
-			_, werr := cmd.OutOrStdout().Write([]byte(render.NodesText(nodes, rt.styles())))
-			return werr
 		},
 	}
 
@@ -95,6 +46,73 @@ func newNodesCmd(rt *cliRuntime) *cobra.Command {
 	cmd.Flags().BoolVar(&threadPools, "thread-pools", false, "Inspect _cat/thread_pool queue and rejected counts")
 	cmd.Flags().BoolVar(&hotThreads, "hot-threads", false, "Inspect _nodes/hot_threads CPU stacks")
 	return cmd
+}
+
+func runNodesCombined(ctx context.Context, c *client.Client, rt *cliRuntime, nodeName string) error {
+	nodes, err := fetchFilteredNodes(ctx, c, nodeName)
+	if err != nil {
+		return err
+	}
+	pools, err := c.CatThreadPool(ctx, nodeName)
+	if err != nil {
+		return err
+	}
+	hot, err := c.NodeHotThreads(ctx, nodeName)
+	if err != nil {
+		return err
+	}
+	if rt.useJSON() {
+		return render.WriteJSON(rt.output(), map[string]any{
+			"nodes":        nodes,
+			"thread_pools": pools,
+			"hot_threads":  hot,
+		})
+	}
+	st := rt.styles()
+	if rt.shortFlag {
+		out := render.NodesShort(nodes, st) + "\n" + render.ThreadPoolsShort(pools, st) + "\n" + render.HotThreadsShort(hot, st)
+		_, werr := rt.output().Write([]byte(out))
+		return werr
+	}
+	out := render.NodesText(nodes, st) + "\n" + render.ThreadPoolsText(pools, st) + "\n" + render.HotThreadsText(hot, st)
+	_, werr := rt.output().Write([]byte(out))
+	return werr
+}
+
+func runNodesThreadPools(ctx context.Context, c *client.Client, rt *cliRuntime, nodeName string) error {
+	pools, err := c.CatThreadPool(ctx, nodeName)
+	if err != nil {
+		return err
+	}
+	return writeFormattedOutput(rt, pools, render.ThreadPoolsShort(pools, rt.styles()), render.ThreadPoolsText(pools, rt.styles()))
+}
+
+func runNodesHotThreads(ctx context.Context, c *client.Client, rt *cliRuntime, nodeName string) error {
+	hot, err := c.NodeHotThreads(ctx, nodeName)
+	if err != nil {
+		return err
+	}
+	return writeFormattedOutput(rt, hot, render.HotThreadsShort(hot, rt.styles()), render.HotThreadsText(hot, rt.styles()))
+}
+
+func runNodesSummary(ctx context.Context, c *client.Client, rt *cliRuntime, nodeName string) error {
+	nodes, err := fetchFilteredNodes(ctx, c, nodeName)
+	if err != nil {
+		return err
+	}
+	return writeFormattedOutput(rt, nodes, render.NodesShort(nodes, rt.styles()), render.NodesText(nodes, rt.styles()))
+}
+
+func writeFormattedOutput(rt *cliRuntime, jsonVal any, shortText, fullText string) error {
+	if rt.useJSON() {
+		return render.WriteJSON(rt.output(), jsonVal)
+	}
+	if rt.shortFlag {
+		_, err := rt.output().Write([]byte(shortText))
+		return err
+	}
+	_, err := rt.output().Write([]byte(fullText))
+	return err
 }
 
 func fetchFilteredNodes(ctx context.Context, c *client.Client, nodeFilter string) ([]client.NodeInfo, error) {

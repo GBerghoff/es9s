@@ -41,10 +41,10 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 			filtered := make([]client.IndexInfo, 0, len(indices))
 			explicitDotPattern := strings.HasPrefix(strings.TrimSpace(pattern), ".")
 			for _, idx := range indices {
-				if !includeSystem && !explicitDotPattern && strings.HasPrefix(idx.Index, ".") {
+				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(idx.Index) {
 					continue
 				}
-				if unhealthy && idx.Health == "green" {
+				if unhealthy && (idx.Health == "green" || idx.Status == "close") {
 					continue
 				}
 				filtered = append(filtered, idx)
@@ -55,9 +55,13 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 			}
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.stdout, filtered)
+				return render.WriteJSON(rt.output(), filtered)
 			}
-			_, err = cmd.OutOrStdout().Write([]byte(render.IndicesText(filtered, rt.styles())))
+			if rt.shortFlag {
+				_, err = rt.output().Write([]byte(render.IndicesShort(filtered, rt.styles())))
+				return err
+			}
+			_, err = rt.output().Write([]byte(render.IndicesText(filtered, rt.styles())))
 			return err
 		},
 	}

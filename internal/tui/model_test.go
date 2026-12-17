@@ -26,6 +26,7 @@ func newTUIMockServer() *httptest.Server {
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/_cat/indices"):
 			_, _ = w.Write([]byte(`[
 				{"health":"yellow","status":"open","index":"app-logs","pri":"1","rep":"1","docs.count":"12","docs.deleted":"0","store.size":"4096"},
+				{"health":"green","status":"open","index":".ds-logs-app-000001","pri":"1","rep":"0","docs.count":"3","docs.deleted":"0","store.size":"1024"},
 				{"health":"green","status":"open","index":".kibana","pri":"1","rep":"0","docs.count":"5","docs.deleted":"0","store.size":"2048"}
 			]`))
 		case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/_cat/shards"):
@@ -56,11 +57,13 @@ func newTUIMockServer() *httptest.Server {
 				"node_allocation_decisions":[{"node_name":"es1","node_decision":"no","deciders":[{"decider":"same_shard","decision":"NO","explanation":"already on node"}]}]
 			}`))
 		case r.URL.Path == "/app-logs/_mapping":
-			_, _ = w.Write([]byte(`{"app-logs":{"mappings":{"properties":{"status":{"type":"integer"}}}}}`))
+			_, _ = w.Write([]byte(`{"app-logs":{"mappings":{"properties":{"status":{"type":"integer"},"evil\u001b]52;c;cHduZWQ=\u0007field":{"type":"keyword"}}}}}`))
 		case r.URL.Path == "/app-logs/_settings":
 			_, _ = w.Write([]byte(`{"app-logs":{"settings":{"index":{"number_of_replicas":"1"}}}}`))
 		case strings.HasSuffix(r.URL.Path, "/_search"):
 			_, _ = w.Write([]byte(`{"took":2,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"app-logs","_id":"doc1","_source":{"status":500}}]}}`))
+		case r.Method == "DELETE" && r.URL.Path == "/app-logs":
+			_, _ = w.Write([]byte(`{"acknowledged":true}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -107,7 +110,7 @@ func TestTUIWorkflowAndNarrowResize(t *testing.T) {
 	}
 
 	m := NewModel(c, ui.NewStyles(false))
-	m = runModelCmd(t, m, m.fetchClusterCmd())
+	m = runModelCmd(t, m, m.fetchClusterCmd(m.fetchSeq))
 
 	viewStr := m.View().Content
 	if !strings.Contains(viewStr, "tui-es") || !strings.Contains(viewStr, "YELLOW") || !strings.Contains(viewStr, "SINGLE_NODE_REPLICA") {
@@ -132,8 +135,8 @@ func TestTUIWorkflowAndNarrowResize(t *testing.T) {
 		t.Fatalf("expected ViewIndices, got %v", m.activeView)
 	}
 	idxView := m.View().Content
-	if !strings.Contains(idxView, "app-logs") || strings.Contains(idxView, ".kibana") {
-		t.Fatalf("expected app-logs visible and .kibana hidden by default:\n%s", idxView)
+	if !strings.Contains(idxView, "app-logs") || !strings.Contains(idxView, ".ds-logs-app-000001") || strings.Contains(idxView, ".kibana") {
+		t.Fatalf("expected app-logs and .ds-logs-app-000001 visible and .kibana hidden by default:\n%s", idxView)
 	}
 
 	// Toggle system indices with '.'.
@@ -143,10 +146,10 @@ func TestTUIWorkflowAndNarrowResize(t *testing.T) {
 		t.Fatalf("expected .kibana visible after '.' toggle")
 	}
 
-	// Live '/' filter to "app".
+	// Live '/' filter to "app-logs".
 	next, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
 	m = next.(Model)
-	for _, kp := range pressText("app") {
+	for _, kp := range pressText("app-logs") {
 		next, _ = m.Update(kp)
 		m = next.(Model)
 	}
@@ -156,11 +159,12 @@ func TestTUIWorkflowAndNarrowResize(t *testing.T) {
 		t.Fatalf("expected live filter to keep only app-logs")
 	}
 
-	// Inspect mappings via 'm', then close overlay via Esc.
+	// Inspect mappings via 'm' (verifying OSC-52 escape stripping), then close overlay via Esc.
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
 	m = runModelCmd(t, next.(Model), cmd)
-	if m.overlay != OverlayDetail || !strings.Contains(m.View().Content, "status") {
-		t.Fatalf("expected mappings detail overlay, got overlay=%v view=%s", m.overlay, m.View().Content)
+	mappingView := m.View().Content
+	if m.overlay != OverlayDetail || !strings.Contains(mappingView, "evilfield") || !strings.Contains(mappingView, "status") || strings.Contains(mappingView, "\x1b]52") || strings.Contains(mappingView, "\x07") {
+		t.Fatalf("expected sanitized mappings detail overlay, got overlay=%v view=%q", m.overlay, mappingView)
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(Model)
@@ -179,13 +183,22 @@ func TestTUIWorkflowAndNarrowResize(t *testing.T) {
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(Model)
 
-	// Help overlay toggle '?'.
+	// Help overlay toggle '?' and scrolling on compact height.
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 90, Height: 14})
+	m = next.(Model)
 	next, _ = m.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
 	m = next.(Model)
 	if m.overlay != OverlayHelp || !strings.Contains(m.View().Content, "Keybindings") {
 		t.Fatalf("expected help overlay")
 	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'G', Text: "G"})
+	m = next.(Model)
+	if m.helpScroll == 0 || !strings.Contains(m.View().Content, "Query: Alt+Up/Dn") {
+		t.Fatalf("expected help overlay to scroll to bottom rows, scroll=%d view:\n%s", m.helpScroll, m.View().Content)
+	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = next.(Model)
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	m = next.(Model)
 
 	// Switch to Query view via '6', execute Search, then test RO block on REST DELETE.
@@ -244,16 +257,54 @@ func TestTUIAliasesNodesDrillDownHistoryAndContextSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c, err := client.New(config.Resolved{ProfileName: "alpha", URL: srvA.URL, Timeout: 5 * time.Second})
+	c, err := client.New(config.Resolved{ProfileName: "alpha", URL: srvA.URL, Timeout: 5 * time.Second, AllowWrite: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	m := NewModelWithOptions(c, ui.NewStyles(false), Options{ConfigPath: cfgPath, ProfileName: "alpha"})
-	m = runModelCmd(t, m, m.fetchClusterCmd())
+	m := NewModel(c, ui.NewStyles(false), Options{ConfigPath: cfgPath, ProfileName: "alpha"})
+	m = runModelCmd(t, m, m.fetchClusterCmd(m.fetchSeq))
+	if m.readOnly {
+		t.Fatal("expected initial [RW] mode when client AllowWrite=true")
+	}
+
+	// Verify tickMsg skips refresh while m.loading is true, and stale seq snapshots are dropped.
+	m.loading = true
+	_, tickCmd := m.Update(tickMsg{})
+	if tickCmd == nil {
+		t.Fatal("expected scheduleTickCmd while loading")
+	}
+	// Verify stale snapshot (seq != fetchSeq) does not clear loading or overwrite cluster name.
+	staleNext, _ := m.Update(clusterSnapshotMsg{seq: m.fetchSeq - 1, info: &client.ClusterInfo{ClusterName: "stale"}})
+	if !staleNext.(Model).loading || (staleNext.(Model).info != nil && staleNext.(Model).info.ClusterName == "stale") {
+		t.Fatal("expected stale clusterSnapshotMsg to be ignored")
+	}
+	m.loading = false
+
+	// ConfirmWrite must ignore Enter and require 'y'/'Y'.
+	next, _ := m.Update(tea.KeyPressMsg{Code: '6', Text: "6"})
+	m = next.(Model)
+	m.queryRestMode = true
+	m.restMethod = "DELETE"
+	m.restPath = "/app-logs"
+	next, cmd := m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if cmd != nil || m.overlay != OverlayConfirmWrite {
+		t.Fatalf("expected OverlayConfirmWrite, got overlay=%v", m.overlay)
+	}
+	next, enterCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.overlay != OverlayConfirmWrite || enterCmd != nil {
+		t.Fatalf("expected Enter NOT to confirm destructive write, overlay=%v", m.overlay)
+	}
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	m = runModelCmd(t, next.(Model), cmd)
+	if m.overlay != OverlayNone || !strings.Contains(m.statusMsg, "HTTP 200") {
+		t.Fatalf("expected 'y' to execute write, overlay=%v status=%q err=%q", m.overlay, m.statusMsg, m.errMsg)
+	}
 
 	// 1. Aliases view via '7' and jump to index via Enter.
-	next, _ := m.Update(tea.KeyPressMsg{Code: '7', Text: "7"})
+	next, _ = m.Update(tea.KeyPressMsg{Code: '7', Text: "7"})
 	m = next.(Model)
 	if m.activeView != ViewAliases || !strings.Contains(m.View().Content, "payments-write") {
 		t.Fatalf("expected ViewAliases with payments-write:\n%s", m.View().Content)
@@ -267,7 +318,6 @@ func TestTUIAliasesNodesDrillDownHistoryAndContextSwitch(t *testing.T) {
 	// 2. Nodes view drill-downs: 'p' thread pools and 't' hot threads.
 	next, _ = m.Update(tea.KeyPressMsg{Code: '4', Text: "4"})
 	m = next.(Model)
-	var cmd tea.Cmd
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
 	m = runModelCmd(t, next.(Model), cmd)
 	if m.overlay != OverlayDetail || !strings.Contains(m.View().Content, "search") || !strings.Contains(m.View().Content, "2") {
@@ -287,6 +337,7 @@ func TestTUIAliasesNodesDrillDownHistoryAndContextSwitch(t *testing.T) {
 	// 3. Query history recording & cycling.
 	next, _ = m.Update(tea.KeyPressMsg{Code: '6', Text: "6"})
 	m = next.(Model)
+	m.queryRestMode = false
 	m.queryIndex = "app-logs"
 	m.queryInput = "status:500"
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
@@ -298,8 +349,8 @@ func TestTUIAliasesNodesDrillDownHistoryAndContextSwitch(t *testing.T) {
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
 	m = runModelCmd(t, next.(Model), cmd)
 
-	if len(m.queryHistory) != 2 {
-		t.Fatalf("expected 2 query history entries, got %d", len(m.queryHistory))
+	if len(m.queryHistory) != 3 {
+		t.Fatalf("expected 3 query history entries, got %d", len(m.queryHistory))
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: '[', Text: "["})
 	m = next.(Model)
@@ -312,7 +363,7 @@ func TestTUIAliasesNodesDrillDownHistoryAndContextSwitch(t *testing.T) {
 		t.Fatalf("expected ']' to cycle forward to REST entry, got rest=%v path=%q", m.queryRestMode, m.restPath)
 	}
 
-	// 4. Context / profile switcher via 'c'.
+	// 4. Context / profile switcher via 'c' must reset write mode back to [RO].
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
 	m = next.(Model)
 	if m.overlay != OverlayProfiles || !strings.Contains(m.View().Content, "beta") {
@@ -322,7 +373,7 @@ func TestTUIAliasesNodesDrillDownHistoryAndContextSwitch(t *testing.T) {
 	m = next.(Model)
 	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = runModelCmd(t, next.(Model), cmd)
-	if m.overlay != OverlayNone || m.profileName != "beta" || !strings.Contains(m.View().Content, "cluster-b") {
-		t.Fatalf("expected profile switch to beta / cluster-b, got profile=%q view:\n%s", m.profileName, m.View().Content)
+	if m.overlay != OverlayNone || m.profileName != "beta" || !m.readOnly || !strings.Contains(m.View().Content, "[RO]") || !strings.Contains(m.View().Content, "cluster-b") {
+		t.Fatalf("expected profile switch to beta / cluster-b in [RO], got profile=%q ro=%v view:\n%s", m.profileName, m.readOnly, m.View().Content)
 	}
 }

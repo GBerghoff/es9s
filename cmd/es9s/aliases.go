@@ -43,9 +43,13 @@ func newAliasesCmd(rt *cliRuntime) *cobra.Command {
 			}
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.stdout, aliases)
+				return render.WriteJSON(rt.output(), aliases)
 			}
-			_, werr := cmd.OutOrStdout().Write([]byte(render.AliasesText(aliases, rt.styles())))
+			if rt.shortFlag {
+				_, werr := rt.output().Write([]byte(render.AliasesShort(aliases, rt.styles())))
+				return werr
+			}
+			_, werr := rt.output().Write([]byte(render.AliasesText(aliases, rt.styles())))
 			return werr
 		},
 	}
