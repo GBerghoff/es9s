@@ -67,11 +67,12 @@ homebrew_casks:
   - name: es9s
     binaries:
       - es9s
+    skip_upload: '{{ if or (eq (index .Env "REPO_PRIVATE") "true") (eq (index .Env "HOMEBREW_TAP_GITHUB_TOKEN") "") }}true{{ else }}auto{{ end }}'
     repository:
       owner: GBerghoff
       name: homebrew-tap
       branch: main
-      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+      token: '{{ index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}'
     homepage: "https://github.com/GBerghoff/es9s"
     description: "Terminal UI and diagnostic CLI for Elasticsearch and OpenSearch"
     hooks:

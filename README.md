@@ -5,7 +5,14 @@
 
 # es9s
 
+[![CI](https://github.com/GBerghoff/es9s/actions/workflows/ci.yml/badge.svg)](https://github.com/GBerghoff/es9s/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/GBerghoff/es9s)](https://github.com/GBerghoff/es9s/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)](https://github.com/GBerghoff/es9s/releases)
+
 A `k9s`-style terminal UI and read-safe CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Built for debugging clusters over SSH or `kubectl port-forward`, and for coding agents that need compact diagnostics instead of megabytes of raw cluster JSON.
+
+![es9s demo](assets/demo.gif)
 
 ## Install
 
