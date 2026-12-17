@@ -22,7 +22,10 @@ type inspectOptions struct {
 }
 
 func newInspectCmd(rt *cliRuntime) *cobra.Command {
-	var opts inspectOptions
+	var (
+		opts      inspectOptions
+		indexFlag string
+	)
 
 	cmd := &cobra.Command{
 		Use:   "inspect <index>",
@@ -31,20 +34,28 @@ func newInspectCmd(rt *cliRuntime) *cobra.Command {
   es9s inspect payments-read --mappings --json
   es9s inspect payments-2026 --settings --sample 3
   es9s inspect audit-2024-closed --sample 0`,
-		Args: cobra.ExactArgs(1),
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			targetIndex, err := resolveTargetFlagOrArg(cmd, args, "index", indexFlag)
+			if err != nil {
+				return err
+			}
+			if targetIndex == "" {
+				return exitcode.New(exitcode.BadRequest, "index name or pattern is required", nil)
+			}
 			opts.sampleSet = cmd.Flags().Changed("sample")
-			if opts.sampleCount < 0 {
-				return exitcode.New(exitcode.BadRequest, "--sample must be >= 0", nil)
+			if opts.sampleCount < 0 || opts.sampleCount > 10000 {
+				return exitcode.New(exitcode.BadRequest, "--sample must be between 0 and 10000", nil)
 			}
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			res, err := buildInspectResult(ctx, c, args[0], opts)
+			res, err := buildInspectResult(ctx, c, targetIndex, opts)
 			if err != nil {
 				return err
 			}
@@ -52,6 +63,7 @@ func newInspectCmd(rt *cliRuntime) *cobra.Command {
 		},
 	}
 
+	cmd.Flags().StringVar(&indexFlag, "index", "", "Index name or glob pattern")
 	cmd.Flags().BoolVar(&opts.showMappings, "mappings", false, "Show flattened field mappings")
 	cmd.Flags().BoolVar(&opts.showSettings, "settings", false, "Show index settings")
 	cmd.Flags().IntVar(&opts.sampleCount, "sample", 3, "Number of sample documents to fetch")

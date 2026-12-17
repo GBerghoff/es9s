@@ -1,12 +1,17 @@
 #!/bin/sh
 # es9s Linux / macOS installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/GBerghoff/es9s/main/install.sh | sh
-# Optional env vars: VERSION=v0.1.0 INSTALL_DIR="$HOME/.local/bin"
+# Rootless: curl -fsSL https://raw.githubusercontent.com/GBerghoff/es9s/main/install.sh | INSTALL_DIR="$HOME/.local/bin" sh
+# Optional env vars: VERSION=v0.1.0 (or ES9S_VERSION) INSTALL_DIR="$HOME/.local/bin" (or ES9S_INSTALL_DIR)
 set -eu
 
 REPO="GBerghoff/es9s"
 BINARY="es9s"
-INSTALL_DIR="${INSTALL_DIR:-/usr/local/bin}"
+INSTALL_DIR="${ES9S_INSTALL_DIR:-${INSTALL_DIR:-/usr/local/bin}}"
+case "$INSTALL_DIR" in
+    "~/"*) INSTALL_DIR="${HOME}/${INSTALL_DIR#\~/}" ;;
+    "~")   INSTALL_DIR="${HOME}" ;;
+esac
 
 OS="$(uname -s)"
 case "$OS" in
@@ -28,17 +33,32 @@ case "$ARCH" in
         ;;
 esac
 
-VERSION="${VERSION:-}"
+# Prefer native arm64 binary when running inside a Rosetta 2 terminal on Apple Silicon.
+if [ "$GOOS" = "darwin" ] && [ "$GOARCH" = "amd64" ]; then
+    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = "1" ]; then
+        GOARCH="arm64"
+    fi
+fi
+
+VERSION="${ES9S_VERSION:-${VERSION:-}}"
 if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
-    EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
-    VERSION="${EFFECTIVE_URL##*/}"
+    EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+    case "$EFFECTIVE_URL" in
+        */releases/tag/*)
+            VERSION="${EFFECTIVE_URL##*/releases/tag/}"
+            VERSION="${VERSION%%[?#]*}"
+            ;;
+        *)
+            VERSION=""
+            ;;
+    esac
 fi
 VER_NO_V="${VERSION#v}"
-VERSION="v${VER_NO_V}"
 if [ -z "$VER_NO_V" ] || [ "$VER_NO_V" = "latest" ]; then
-    echo "Failed to resolve latest es9s release version." >&2
+    echo "Failed to resolve latest ${BINARY} release (repository may be private or have no stable releases yet; set VERSION=vX.Y.Z)." >&2
     exit 1
 fi
+VERSION="v${VER_NO_V}"
 
 ARCHIVE_NAME="${BINARY}_${VER_NO_V}_${GOOS}_${GOARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
@@ -85,7 +105,7 @@ elif command -v sudo >/dev/null 2>&1; then
     sudo mv -f "${INSTALL_DIR}/.${BINARY}.tmp.$$" "${INSTALL_DIR}/${BINARY}"
 else
     echo "Cannot write to ${INSTALL_DIR} and sudo is not installed." >&2
-    echo "Re-run with: INSTALL_DIR=\"\$HOME/.local/bin\" sh" >&2
+    echo "Re-run with: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | INSTALL_DIR=\"\$HOME/.local/bin\" sh" >&2
     exit 1
 fi
 

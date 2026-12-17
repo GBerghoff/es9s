@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
@@ -43,12 +44,18 @@ type ExplainResult struct {
 	Diagnosis *doctor.Finding           `json:"diagnosis"`
 }
 
-// WriteJSON encodes v as 2-space indented JSON without HTML escaping.
+// WriteJSON encodes v as 2-space indented JSON without HTML escaping, while
+// escaping DEL, C1 control characters, and Unicode BiDi overrides as \uXXXX.
 func WriteJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	_, err := w.Write(redact.EscapeJSONControls(buf.Bytes()))
+	return err
 }
 
 // FormatBytes formats a byte count into human-readable units.
@@ -79,68 +86,17 @@ func Truncate(s string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\ufffd")
+	}
 	if lipgloss.Width(s) <= maxWidth {
 		return s
 	}
-
-	// Normalize invalid UTF-8 before slicing so incomplete lead bytes cannot merge with suffix.
-	if !utf8.ValidString(s) {
-		s = strings.ToValidUTF8(s, "\ufffd")
-		if lipgloss.Width(s) <= maxWidth {
-			return s
-		}
-	}
-
 	suffix := ""
 	if maxWidth > 3 {
 		suffix = "..."
 	}
-
-	budget := maxWidth - len(suffix)
-	if budget > 256 {
-		res := truncateByOffsets(s, budget) + suffix
-		if lipgloss.Width(res) <= maxWidth {
-			return res
-		}
-	}
-
-	i := 0
-	steps := 0
-	for i < len(s) {
-		steps++
-		if steps > 1024 {
-			res := truncateByOffsets(s, budget) + suffix
-			if lipgloss.Width(res) <= maxWidth {
-				return res
-			}
-			break
-		}
-		_, size := utf8.DecodeRuneInString(s[i:])
-		if lipgloss.Width(s[:i+size]+suffix) > maxWidth {
-			break
-		}
-		i += size
-	}
-	return s[:i] + suffix
-}
-
-func truncateByOffsets(s string, budget int) string {
-	offsets := make([]int, 0, min(len(s)+1, 256))
-	for i := range s {
-		offsets = append(offsets, i)
-	}
-	offsets = append(offsets, len(s))
-
-	lo, hi := 0, len(offsets)-1
-	for lo < hi {
-		mid := lo + (hi-lo+1)/2
-		if lipgloss.Width(s[:offsets[mid]]) <= budget {
-			lo = mid
-		} else {
-			hi = mid - 1
-		}
-	}
-	return s[:offsets[lo]]
+	return ansi.Truncate(s, maxWidth, suffix)
 }
 
 // PadRight truncates s to width display columns and right-pads with spaces.
@@ -196,13 +152,24 @@ func collectIndexMappings(idxVal any, out *[]FieldMapping) {
 	if !ok {
 		return
 	}
+	foundDirect := false
+	if runtimeProps, ok := mappingsObj["runtime"].(map[string]any); ok {
+		walkProperties("", runtimeProps, out)
+		foundDirect = true
+	}
 	if props, ok := mappingsObj["properties"].(map[string]any); ok {
 		walkProperties("", props, out)
+		foundDirect = true
+	}
+	if foundDirect {
 		return
 	}
 	// ES 7 compatibility where a single mapping type wraps properties.
 	typeNames := make([]string, 0, len(mappingsObj))
 	for k := range mappingsObj {
+		if strings.HasPrefix(k, "_") && k != "_doc" {
+			continue
+		}
 		typeNames = append(typeNames, k)
 	}
 	sort.Strings(typeNames)
@@ -293,44 +260,79 @@ func walkProperties(prefix string, props map[string]any, out *[]FieldMapping) {
 
 		typ, _ := def["type"].(string)
 		subProps, hasNested := def["properties"].(map[string]any)
-		if hasNested {
-			if typ == "" {
-				typ = "object"
-			}
-			*out = append(*out, FieldMapping{Path: fullPath, Type: typ})
-			walkProperties(fullPath, subProps, out)
-			continue
-		}
-
 		if typ == "" {
 			typ = "object"
 		}
-		var subfields []string
-		if fieldsObj, ok := def["fields"].(map[string]any); ok {
-			sfKeys := make([]string, 0, len(fieldsObj))
-			for sf := range fieldsObj {
-				sfKeys = append(sfKeys, sf)
-			}
-			sort.Strings(sfKeys)
-			for _, sf := range sfKeys {
-				sfDef, ok := fieldsObj[sf].(map[string]any)
-				if !ok {
-					subfields = append(subfields, sf)
-					continue
-				}
-				if sfType, ok := sfDef["type"].(string); ok && sfType != "" {
-					subfields = append(subfields, sf+":"+sfType)
-				} else {
-					subfields = append(subfields, sf)
-				}
-			}
-		}
+		typ = decorateMappingType(typ, def)
+		subfields := extractMappingSubfields(def)
 		*out = append(*out, FieldMapping{
 			Path:      fullPath,
 			Type:      typ,
 			Subfields: subfields,
 		})
+		if hasNested {
+			walkProperties(fullPath, subProps, out)
+		}
 	}
+}
+
+func decorateMappingType(typ string, def map[string]any) string {
+	switch typ {
+	case "dense_vector":
+		if dims := formatMappingInt(def["dims"]); dims != "" {
+			return fmt.Sprintf("dense_vector[%s]", dims)
+		}
+	case "knn_vector":
+		if dims := formatMappingInt(def["dimension"]); dims != "" {
+			return fmt.Sprintf("knn_vector[%s]", dims)
+		}
+	case "alias":
+		if target, ok := def["path"].(string); ok && strings.TrimSpace(target) != "" {
+			return "alias->" + strings.TrimSpace(target)
+		}
+	}
+	return typ
+}
+
+func formatMappingInt(v any) string {
+	switch n := v.(type) {
+	case json.Number:
+		return n.String()
+	case float64:
+		return fmt.Sprintf("%.0f", n)
+	case int:
+		return fmt.Sprintf("%d", n)
+	case int64:
+		return fmt.Sprintf("%d", n)
+	default:
+		return ""
+	}
+}
+
+func extractMappingSubfields(def map[string]any) []string {
+	fieldsObj, ok := def["fields"].(map[string]any)
+	if !ok || len(fieldsObj) == 0 {
+		return nil
+	}
+	sfKeys := make([]string, 0, len(fieldsObj))
+	for sf := range fieldsObj {
+		sfKeys = append(sfKeys, sf)
+	}
+	sort.Strings(sfKeys)
+	subfields := make([]string, 0, len(sfKeys))
+	for _, sf := range sfKeys {
+		sfDef, ok := fieldsObj[sf].(map[string]any)
+		if !ok {
+			subfields = append(subfields, sf)
+			continue
+		}
+		if sfType, ok := sfDef["type"].(string); ok && sfType != "" {
+			subfields = append(subfields, sf+":"+sfType)
+		} else {
+			subfields = append(subfields, sf)
+		}
+	}
+	return subfields
 }
 
 // PruneExplain returns a shallow copy of exp containing only non-YES deciders per node,

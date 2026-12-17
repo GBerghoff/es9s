@@ -1,6 +1,8 @@
 package redact
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -174,6 +176,11 @@ func TestSanitizeTerminalAndInline(t *testing.T) {
 			want: "safeevilisolrmrlmalmend",
 		},
 		{
+			name: "unclosed c1 byte does not truncate following lines or json",
+			in:   "{\"msg\":\"mojibake\u009dquote\",\n\"status\":200}",
+			want: "{\"msg\":\"mojibakequote\",\n\"status\":200}",
+		},
+		{
 			name: "invalid utf8 bytes",
 			in:   "ok\xff\xfe\xc3bad",
 			want: "okbad",
@@ -226,5 +233,20 @@ func TestSanitizeTerminalZeroAllocFastPath(t *testing.T) {
 	})
 	if inlineAllocs != 0 {
 		t.Fatalf("expected 0 allocs on inline clean fast path, got %.1f", inlineAllocs)
+	}
+}
+
+func TestEscapeJSONControls(t *testing.T) {
+	in := []byte("{\"idx\":\"evil\u009b31m\u202e\x7f\"}")
+	out := EscapeJSONControls(in)
+	if bytes.Contains(out, []byte("\u009b")) || bytes.Contains(out, []byte("\u202e")) || bytes.Contains(out, []byte{0x7f}) {
+		t.Fatalf("raw C1/BiDi/DEL remained in JSON output: %q", out)
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		t.Fatalf("escaped JSON failed to parse: %v (%s)", err, out)
+	}
+	if parsed["idx"] != "evil\u009b31m\u202e\x7f" {
+		t.Fatalf("round-trip JSON value changed: %q", parsed["idx"])
 	}
 }

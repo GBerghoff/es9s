@@ -36,7 +36,8 @@ func TestResolvePrecedenceAndURLCredentials(t *testing.T) {
 	}
 	env := func(k string) string { return envMap[k] }
 
-	// Env overrides profile.
+	// Implicit active_profile ("dev") is NOT leaked when ES_URL targets a different host ("env.local:9200"),
+	// so Timeout falls back to DefaultTimeout (15s) rather than dev's 20s, while ES_URL creds win.
 	got, err := Resolve(file, env, Overrides{})
 	if err != nil {
 		t.Fatalf("Resolve failed: %v", err)
@@ -47,18 +48,22 @@ func TestResolvePrecedenceAndURLCredentials(t *testing.T) {
 	if got.User != "envuser" || got.Password != "envpass" {
 		t.Fatalf("got creds (%q, %q), want (envuser, envpass)", got.User, got.Password)
 	}
+	if got.ProfileName != "" {
+		t.Fatalf("expected implicit profile not to bind to cross-host ES_URL, got %q", got.ProfileName)
+	}
 	if !got.Insecure {
 		t.Fatal("expected Insecure=true from ES_INSECURE")
 	}
-	if got.Timeout != 20*time.Second {
-		t.Fatalf("Timeout = %v, want 20s", got.Timeout)
+	if got.Timeout != DefaultTimeout {
+		t.Fatalf("Timeout = %v, want %v", got.Timeout, DefaultTimeout)
 	}
 
-	// CLI flags override env and profile.
+	// Explicit CLI -P prod with -u cliuser overrides prod's APIKey cleanly (layer-atomic auth!).
 	got2, err := Resolve(file, env, Overrides{
 		Profile:     "prod",
 		URL:         "https://cli.local:9200/",
 		User:        "cliuser",
+		Password:    "clipass",
 		Insecure:    false,
 		InsecureSet: true,
 		Timeout:     "5s",
@@ -67,8 +72,8 @@ func TestResolvePrecedenceAndURLCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve with CLI overrides failed: %v", err)
 	}
-	if got2.URL != "https://cli.local:9200" || got2.User != "cliuser" || got2.APIKey != "prod-api-key" {
-		t.Fatalf("unexpected resolved values: %+v", got2)
+	if got2.URL != "https://cli.local:9200" || got2.User != "cliuser" || got2.Password != "clipass" || got2.APIKey != "" {
+		t.Fatalf("unexpected resolved values (expected CLI basic auth to clear profile APIKey): %+v", got2)
 	}
 	if got2.Insecure {
 		t.Fatal("expected CLI --insecure=false override to win over env")
@@ -77,11 +82,30 @@ func TestResolvePrecedenceAndURLCredentials(t *testing.T) {
 		t.Fatalf("unexpected timeout/allowWrite: %+v", got2)
 	}
 
+	// Explicit -P prod with --url override for port-forwarding (no CLI auth flags) keeps prod's APIKey.
+	gotPortFwd, err := Resolve(file, nil, Overrides{
+		Profile: "prod",
+		URL:     "https://localhost:9200",
+	})
+	if err != nil || gotPortFwd.APIKey != "prod-api-key" || gotPortFwd.Timeout != 30*time.Second {
+		t.Fatalf("expected explicit -P prod to retain APIKey on port-forward URL: got=%+v err=%v", gotPortFwd, err)
+	}
+
+	// Implicit active_profile ("prod") MUST NOT leak prod-api-key when --url points elsewhere without -P.
+	fileProdActive := &File{ActiveProfile: "prod", Profiles: file.Profiles}
+	gotCrossOrigin, err := Resolve(fileProdActive, nil, Overrides{URL: "http://other-host:9200"})
+	if err != nil {
+		t.Fatalf("cross-origin Resolve failed: %v", err)
+	}
+	if gotCrossOrigin.APIKey != "" || gotCrossOrigin.ProfileName != "" {
+		t.Fatalf("CRITICAL: active_profile APIKey leaked to cross-origin --url! %+v", gotCrossOrigin)
+	}
+
 	red1 := got.RedactedSummary()
 	if red1.Password != redact.RedactedValue {
 		t.Fatalf("RedactedSummary leaked password: %+v", red1)
 	}
-	red2 := got2.RedactedSummary()
+	red2 := gotPortFwd.RedactedSummary()
 	if red2.APIKey != redact.RedactedValue || red2.Password != "" {
 		t.Fatalf("unexpected RedactedSummary for prod override: %+v", red2)
 	}
@@ -129,6 +153,34 @@ func TestResolveErrors(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "toksecret") {
 		t.Fatalf("malformed URL error leaked credentials: %v", err)
+	}
+
+	// Whitespace inside URL userinfo password must never leak via wrapped *url.Error.
+	_, err = Resolve(nil, nil, Overrides{URL: "https://admin:my secret pass@es.internal:9200"})
+	if exitcode.CodeOf(err) != exitcode.BadRequest || strings.Contains(err.Error(), "my secret pass") {
+		t.Fatalf("userinfo with spaces leaked or wrong code: %v", err)
+	}
+
+	// Conflicting CLI auth flags rejected.
+	_, err = Resolve(nil, nil, Overrides{APIKey: "k", Bearer: "b"})
+	if exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest on conflicting auth flags, got %v", err)
+	}
+
+	// Base URL ending in /_doc or containing # fragment rejected.
+	for _, badBase := range []string{
+		"http://localhost:9200/my-index/_doc",
+		"http://localhost:9200/#frag",
+		"http://localhost:9200/?scroll=1m",
+	} {
+		if _, err := Resolve(nil, nil, Overrides{URL: badBase}); exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected BadRequest for unsafe base URL %q, got %v", badBase, err)
+		}
+	}
+
+	// Huge timeout rejected before duration overflow.
+	if _, err := Resolve(nil, nil, Overrides{Timeout: "999999h"}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for oversized timeout, got %v", err)
 	}
 }
 

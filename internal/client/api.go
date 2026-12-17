@@ -16,6 +16,12 @@ import (
 	"github.com/GBerghoff/es9s/internal/redact"
 )
 
+func unmarshalJSONUseNumber(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(dst)
+}
+
 func escapeIndexPattern(target string) string {
 	trimmed := strings.TrimSpace(target)
 	if trimmed == "" {
@@ -31,6 +37,20 @@ func escapeIndexPattern(target string) string {
 		outComma = append(outComma, strings.Join(starParts, "*"))
 	}
 	return strings.Join(outComma, ",")
+}
+
+// MatchNodeFilter reports whether nodeName matches filter (case-insensitive exact or glob match).
+func MatchNodeFilter(nodeName, filter string) bool {
+	flt := strings.ToLower(strings.TrimSpace(filter))
+	if flt == "" {
+		return true
+	}
+	cand := strings.ToLower(strings.TrimSpace(nodeName))
+	if strings.ContainsAny(flt, "*?[") {
+		matched, err := path.Match(flt, cand)
+		return err == nil && matched
+	}
+	return cand == flt
 }
 
 // ErrNoUnassignedShards indicates `/_cluster/allocation/explain` found no unassigned shards.
@@ -56,6 +76,9 @@ func (c *Client) Info(ctx context.Context) (*ClusterInfo, error) {
 		} `json:"version"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("<")) {
+			return nil, exitcode.New(exitcode.Connection, "cluster endpoint returned HTML instead of JSON (check port, path, or SSO proxy)", nil)
+		}
 		return nil, exitcode.New(exitcode.BadRequest, "decode cluster info response", err)
 	}
 
@@ -98,13 +121,17 @@ func (c *Client) Health(ctx context.Context) (*ClusterHealth, error) {
 
 // CatIndices queries `/_cat/indices` with numeric byte/doc parsing.
 func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, error) {
-	path := "/_cat/indices"
-	if escaped := escapeIndexPattern(pattern); escaped != "" {
-		path += "/" + escaped
+	reqPath := "/_cat/indices"
+	escaped := escapeIndexPattern(pattern)
+	if escaped != "" {
+		reqPath += "/" + escaped
 	}
-	path += "?format=json&bytes=b&h=health,status,index,pri,rep,docs.count,docs.deleted,store.size,pri.store.size"
+	reqPath += "?format=json&bytes=b&h=health,status,index,pri,rep,docs.count,docs.deleted,store.size,pri.store.size"
+	if escaped != "" {
+		reqPath += "&expand_wildcards=all"
+	}
 
-	_, body, err := c.Do(ctx, "GET", path, nil)
+	_, body, err := c.Do(ctx, "GET", reqPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -143,13 +170,14 @@ func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, e
 
 // CatShards queries `/_cat/shards` optionally scoped to an index pattern.
 func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, error) {
-	path := "/_cat/shards"
-	if escaped := escapeIndexPattern(index); escaped != "" {
-		path += "/" + escaped
+	reqPath := "/_cat/shards"
+	escaped := escapeIndexPattern(index)
+	if escaped != "" {
+		reqPath += "/" + escaped
 	}
-	path += "?format=json&bytes=b&h=index,shard,prirep,state,docs,store,node,unassigned.reason"
+	reqPath += "?format=json&bytes=b&h=index,shard,prirep,state,docs,store,node,unassigned.reason"
 
-	_, body, err := c.Do(ctx, "GET", path, nil)
+	_, body, err := c.Do(ctx, "GET", reqPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -179,11 +207,59 @@ func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, erro
 			State:            strings.ToUpper(strings.TrimSpace(string(r.State))),
 			Docs:             parseInt64(r.Docs),
 			StoreBytes:       parseInt64(r.Store),
-			Node:             strings.TrimSpace(string(r.Node)),
-			UnassignedReason: strings.TrimSpace(string(r.UnassignedReason)),
+			Node:             normalizeCatDash(string(r.Node)),
+			UnassignedReason: normalizeCatDash(string(r.UnassignedReason)),
 		})
 	}
 	return out, nil
+}
+
+// CatNodeShardCounts queries `/_cat/allocation` for lightweight O(nodes) shard counts,
+// falling back to `/_cat/shards` only if `/_cat/allocation` is unavailable.
+func (c *Client) CatNodeShardCounts(ctx context.Context) (map[string]int, error) {
+	status, body, err := c.Do(ctx, "GET", "/_cat/allocation?format=json&h=node,shards", nil)
+	if err == nil {
+		var rows []struct {
+			Node   FlexString `json:"node"`
+			Shards FlexString `json:"shards"`
+		}
+		if uerr := json.Unmarshal(body, &rows); uerr == nil {
+			counts := make(map[string]int, len(rows))
+			for _, r := range rows {
+				n := normalizeCatDash(string(r.Node))
+				if n != "" && !strings.EqualFold(n, "UNASSIGNED") {
+					counts[n] = parseInt(r.Shards)
+				}
+			}
+			return counts, nil
+		}
+	}
+	if status != http.StatusNotFound && status != http.StatusBadRequest {
+		return nil, err
+	}
+	shards, serr := c.CatShards(ctx, "")
+	if serr != nil {
+		return nil, serr
+	}
+	return CountShardsByNode(shards), nil
+}
+
+// CountShardsByNode tallies allocated (including relocating) shards per source node name.
+func CountShardsByNode(shards []ShardInfo) map[string]int {
+	counts := make(map[string]int)
+	for _, sh := range shards {
+		n := strings.TrimSpace(sh.Node)
+		if n == "" {
+			continue
+		}
+		if arrowIdx := strings.Index(n, " -> "); arrowIdx > 0 {
+			n = strings.TrimSpace(n[:arrowIdx])
+		}
+		if n != "" {
+			counts[n]++
+		}
+	}
+	return counts
 }
 
 func catNodesPath(useClusterManager bool) string {
@@ -258,8 +334,8 @@ func (c *Client) CatNodes(ctx context.Context) ([]NodeInfo, error) {
 
 // CatTasks queries `/_cat/tasks?format=json&detailed=true` and sorts longest tasks first.
 func (c *Client) CatTasks(ctx context.Context) ([]TaskInfo, error) {
-	path := "/_cat/tasks?format=json&detailed=true&h=action,task_id,parent_task_id,type,start_time,timestamp,running_time,node,description"
-	_, body, err := c.Do(ctx, "GET", path, nil)
+	reqPath := "/_cat/tasks?format=json&detailed=true&h=action,task_id,parent_task_id,type,start_time,timestamp,running_time,node,description"
+	_, body, err := c.Do(ctx, "GET", reqPath, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +365,7 @@ func (c *Client) CatTasks(ctx context.Context) ([]TaskInfo, error) {
 		out = append(out, TaskInfo{
 			Node:          strings.TrimSpace(string(r.Node)),
 			TaskID:        strings.TrimSpace(string(r.TaskID)),
-			ParentTaskID:  strings.TrimSpace(string(r.ParentTaskID)),
+			ParentTaskID:  normalizeCatDash(string(r.ParentTaskID)),
 			Action:        strings.TrimSpace(string(r.Action)),
 			Type:          strings.TrimSpace(string(r.Type)),
 			StartTime:     start,
@@ -317,6 +393,8 @@ func parseRunningTimeNs(raw string) int64 {
 		{"nanos", 1},
 		{"ns", 1},
 		{"micros", 1e3},
+		{"µs", 1e3},
+		{"μs", 1e3},
 		{"us", 1e3},
 		{"ms", 1e6},
 		{"s", 1e9},
@@ -370,13 +448,20 @@ func (c *Client) AllocationExplain(ctx context.Context, req *ExplainRequest) (*A
 
 // IndexMappings returns the decoded `/<index>/_mapping` response.
 func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]any, error) {
-	path := "/" + escapeIndexPattern(index) + "/_mapping"
-	_, body, err := c.Do(ctx, "GET", path, nil)
+	escaped := escapeIndexPattern(index)
+	if escaped == "" {
+		return nil, exitcode.New(exitcode.BadRequest, "index name or pattern is required", nil)
+	}
+	reqPath := "/" + escaped + "/_mapping"
+	if strings.Contains(index, "*") || strings.HasPrefix(strings.TrimSpace(index), ".") {
+		reqPath += "?expand_wildcards=open,closed,hidden"
+	}
+	_, body, err := c.Do(ctx, "GET", reqPath, nil)
 	if err != nil {
 		return nil, err
 	}
 	var out map[string]any
-	if err := json.Unmarshal(body, &out); err != nil {
+	if err := unmarshalJSONUseNumber(body, &out); err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, "decode index mappings", err)
 	}
 	return out, nil
@@ -384,16 +469,34 @@ func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]an
 
 // IndexSettings returns the decoded `/<index>/_settings` response.
 func (c *Client) IndexSettings(ctx context.Context, index string) (map[string]any, error) {
-	path := "/" + escapeIndexPattern(index) + "/_settings"
-	_, body, err := c.Do(ctx, "GET", path, nil)
+	escaped := escapeIndexPattern(index)
+	if escaped == "" {
+		return nil, exitcode.New(exitcode.BadRequest, "index name or pattern is required", nil)
+	}
+	reqPath := "/" + escaped + "/_settings"
+	if strings.Contains(index, "*") || strings.HasPrefix(strings.TrimSpace(index), ".") {
+		reqPath += "?expand_wildcards=open,closed,hidden"
+	}
+	_, body, err := c.Do(ctx, "GET", reqPath, nil)
 	if err != nil {
 		return nil, err
 	}
 	var out map[string]any
-	if err := json.Unmarshal(body, &out); err != nil {
+	if err := unmarshalJSONUseNumber(body, &out); err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, "decode index settings", err)
 	}
 	return out, nil
+}
+
+// SearchOptions configures optional overrides for Client.SearchWithOptions.
+type SearchOptions struct {
+	Index        string
+	Query        string
+	DSL          []byte
+	Size         int
+	SizeExplicit bool
+	Sort         string
+	Fields       []string
 }
 
 // Search executes a read-only query against `<index>/_search`.
@@ -401,37 +504,61 @@ func (c *Client) Search(ctx context.Context, index, q string, dsl []byte, size i
 	if size <= 0 {
 		size = 10
 	}
+	return c.SearchWithOptions(ctx, SearchOptions{
+		Index:  index,
+		Query:  q,
+		DSL:    dsl,
+		Size:   size,
+		Sort:   sortExpr,
+		Fields: fields,
+	})
+}
 
-	trimmedIdx := strings.TrimSpace(index)
+// SearchWithOptions executes a read-only query with explicit size/zero-hit support.
+func (c *Client) SearchWithOptions(ctx context.Context, opts SearchOptions) (*SearchResponse, error) {
+	size := opts.Size
+	if size < 0 {
+		size = 10
+	}
+
+	trimmedIdx := strings.TrimSpace(opts.Index)
 	basePath := "/_search"
 	if escaped := escapeIndexPattern(trimmedIdx); escaped != "" {
 		basePath = "/" + escaped + "/_search"
 	}
 
 	params := url.Values{}
-	if trimmedIdx == "" || trimmedIdx == "_all" || strings.Contains(trimmedIdx, "*") {
+	hasDotOrDataStream := strings.HasPrefix(trimmedIdx, ".") || strings.Contains(trimmedIdx, ",.") || strings.Contains(trimmedIdx, ".ds-")
+	if trimmedIdx == "" || trimmedIdx == "_all" || strings.Contains(trimmedIdx, "*") || hasDotOrDataStream {
 		params.Set("ignore_unavailable", "true")
-		params.Set("expand_wildcards", "open")
+		if hasDotOrDataStream {
+			params.Set("expand_wildcards", "open,hidden")
+		} else {
+			params.Set("expand_wildcards", "open")
+		}
 	}
-	if len(bytes.TrimSpace(dsl)) == 0 && strings.TrimSpace(q) != "" {
-		params.Set("q", q)
+	if len(bytes.TrimSpace(opts.DSL)) == 0 && strings.TrimSpace(opts.Query) != "" {
+		params.Set("q", opts.Query)
 	}
-	if strings.TrimSpace(sortExpr) != "" {
-		params.Set("sort", strings.TrimSpace(sortExpr))
+	if strings.TrimSpace(opts.Sort) != "" {
+		params.Set("sort", strings.TrimSpace(opts.Sort))
 	}
-	if len(fields) > 0 {
-		params.Set("_source_includes", strings.Join(fields, ","))
+	if len(opts.Fields) > 0 {
+		params.Set("_source_includes", strings.Join(opts.Fields, ","))
 	}
 
 	var reqBody []byte
 	method := "GET"
-	if len(bytes.TrimSpace(dsl)) > 0 {
+	if len(bytes.TrimSpace(opts.DSL)) > 0 {
 		method = "POST"
 		var payload map[string]any
-		if err := json.Unmarshal(dsl, &payload); err != nil {
+		if err := unmarshalJSONUseNumber(opts.DSL, &payload); err != nil {
 			return nil, exitcode.New(exitcode.BadRequest, "invalid JSON DSL query body", err)
 		}
-		if _, hasSize := payload["size"]; !hasSize {
+		if payload == nil {
+			return nil, exitcode.New(exitcode.BadRequest, "JSON DSL query body must be an object", nil)
+		}
+		if _, hasSize := payload["size"]; !hasSize || opts.SizeExplicit {
 			payload["size"] = size
 		}
 		encoded, err := json.Marshal(payload)
@@ -454,7 +581,7 @@ func (c *Client) Search(ctx context.Context, index, q string, dsl []byte, size i
 	}
 
 	var raw rawSearchPayload
-	if err := json.Unmarshal(respBytes, &raw); err != nil {
+	if err := unmarshalJSONUseNumber(respBytes, &raw); err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, "decode search response", err)
 	}
 
@@ -553,13 +680,17 @@ func parseSearchTotal(raw json.RawMessage) (int64, string) {
 
 // RawRequest sends a user-supplied HTTP request after enforcing the read-only guard.
 // For HTTP >= 300 responses, RawResponse is still returned alongside the CodedError
-// so callers can inspect or forward the raw error body if appropriate.
-func (c *Client) RawRequest(ctx context.Context, method, path string, body []byte) (*RawResponse, error) {
+// so callers can inspect or forward the scrubbed error body.
+func (c *Client) RawRequest(ctx context.Context, method, reqPath string, body []byte) (*RawResponse, error) {
 	m := strings.ToUpper(strings.TrimSpace(method))
 	if m == "" {
 		return nil, exitcode.New(exitcode.BadRequest, "HTTP method is required", nil)
 	}
-	p := strings.TrimSpace(path)
+	p := strings.TrimSpace(reqPath)
+	lowerP := strings.ToLower(p)
+	if strings.HasPrefix(lowerP, "http://") || strings.HasPrefix(lowerP, "https://") {
+		return nil, exitcode.New(exitcode.BadRequest, "PATH must be a relative endpoint (e.g. /_cat/health); pass the cluster URL via --url", nil)
+	}
 	if p == "" {
 		p = "/"
 	}
@@ -571,13 +702,17 @@ func (c *Client) RawRequest(ctx context.Context, method, path string, body []byt
 	if err != nil {
 		return nil, err
 	}
+	safeRespBody := respBytes
+	if status >= 300 && len(respBytes) > 0 {
+		safeRespBody = []byte(c.scrub(string(respBytes)))
+	}
 	res := &RawResponse{
 		Method:     m,
-		Path:       p,
+		Path:       c.scrub(redact.URL(p)),
 		StatusCode: status,
 		DurationMs: durMs,
 		Headers:    hdrs,
-		Body:       respBytes,
+		Body:       safeRespBody,
 	}
 	if err := c.mapHTTPError(status, respBytes, p); err != nil {
 		return res, err
@@ -585,7 +720,8 @@ func (c *Client) RawRequest(ctx context.Context, method, path string, body []byt
 	return res, nil
 }
 
-// CatAliases queries `/_cat/aliases` and optionally filters by glob or substring pattern.
+// CatAliases queries `/_cat/aliases` and optionally filters by glob or substring pattern
+// against either alias name or target index name.
 func (c *Client) CatAliases(ctx context.Context, pattern string) ([]AliasInfo, error) {
 	reqPath := "/_cat/aliases?format=json&h=alias,index,filter,routing.index,routing.search,is_write_index"
 	_, body, err := c.Do(ctx, "GET", reqPath, nil)
@@ -605,7 +741,7 @@ func (c *Client) CatAliases(ctx context.Context, pattern string) ([]AliasInfo, e
 		return nil, exitcode.New(exitcode.BadRequest, "decode _cat/aliases response", err)
 	}
 
-	pat := strings.TrimSpace(pattern)
+	pat := strings.ToLower(strings.TrimSpace(pattern))
 	hasGlob := strings.ContainsAny(pat, "*?[")
 	if hasGlob {
 		if _, merr := path.Match(pat, ""); merr != nil {
@@ -618,12 +754,15 @@ func (c *Client) CatAliases(ctx context.Context, pattern string) ([]AliasInfo, e
 		aliasName := strings.TrimSpace(string(r.Alias))
 		indexName := strings.TrimSpace(string(r.Index))
 		if pat != "" {
+			lowerAlias := strings.ToLower(aliasName)
+			lowerIndex := strings.ToLower(indexName)
 			if hasGlob {
-				matched, _ := path.Match(pat, aliasName)
-				if !matched {
+				mAlias, _ := path.Match(pat, lowerAlias)
+				mIndex, _ := path.Match(pat, lowerIndex)
+				if !mAlias && !mIndex {
 					continue
 				}
-			} else if !strings.Contains(strings.ToLower(aliasName), strings.ToLower(pat)) {
+			} else if !strings.Contains(lowerAlias, pat) && !strings.Contains(lowerIndex, pat) {
 				continue
 			}
 		}
@@ -681,7 +820,7 @@ func (c *Client) CatThreadPool(ctx context.Context, node string) ([]ThreadPoolIn
 	out := make([]ThreadPoolInfo, 0, len(rows))
 	for _, r := range rows {
 		n := strings.TrimSpace(string(r.NodeName))
-		if nodeFilter != "" && !strings.EqualFold(n, nodeFilter) {
+		if !MatchNodeFilter(n, nodeFilter) {
 			continue
 		}
 		out = append(out, ThreadPoolInfo{
@@ -717,7 +856,7 @@ func (c *Client) CatThreadPool(ctx context.Context, node string) ([]ThreadPoolIn
 func (c *Client) NodeHotThreads(ctx context.Context, node string) (*HotThreadsResult, error) {
 	reqPath := "/_nodes/hot_threads"
 	if n := strings.TrimSpace(node); n != "" {
-		reqPath = "/_nodes/" + url.PathEscape(n) + "/hot_threads"
+		reqPath = "/_nodes/" + escapeIndexPattern(n) + "/hot_threads"
 	}
 
 	status, _, respBytes, _, err := c.doHTTPWithAccept(ctx, "GET", reqPath, nil, "text/plain, application/json;q=0.5")
@@ -736,11 +875,11 @@ func (c *Client) NodeHotThreads(ctx context.Context, node string) (*HotThreadsRe
 }
 
 func parseHotThreads(raw string) []HotThreadSection {
+	sections := make([]HotThreadSection, 0)
 	if strings.TrimSpace(raw) == "" {
-		return nil
+		return sections
 	}
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-	var sections []HotThreadSection
 	var current *HotThreadSection
 	var bodyLines []string
 

@@ -7,6 +7,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/render"
 )
 
@@ -19,34 +20,42 @@ func newNodesCmd(rt *cliRuntime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "nodes",
+		Use:   "nodes [node]",
 		Short: "Inspect cluster nodes, thread-pool queues/rejections, and hot threads",
 		Example: `  es9s nodes
   es9s nodes --thread-pools --active --json
-  es9s nodes --hot-threads`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+  es9s nodes --node "es-data-*" --hot-threads`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetNode, err := resolveTargetFlagOrArg(cmd, args, "node", nodeName)
+			if err != nil {
+				return err
+			}
+			if activeOnly && !threadPools {
+				return exitcode.New(exitcode.BadRequest, "--active requires --thread-pools", nil)
+			}
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
 			switch {
 			case threadPools && hotThreads:
-				return runNodesCombined(ctx, c, rt, nodeName, activeOnly)
+				return runNodesCombined(ctx, c, rt, targetNode, activeOnly)
 			case threadPools:
-				return runNodesThreadPools(ctx, c, rt, nodeName, activeOnly)
+				return runNodesThreadPools(ctx, c, rt, targetNode, activeOnly)
 			case hotThreads:
-				return runNodesHotThreads(ctx, c, rt, nodeName)
+				return runNodesHotThreads(ctx, c, rt, targetNode)
 			default:
-				return runNodesSummary(ctx, c, rt, nodeName)
+				return runNodesSummary(ctx, c, rt, targetNode)
 			}
 		},
 	}
 
-	cmd.Flags().StringVar(&nodeName, "node", "", "Filter output to a specific node name")
+	cmd.Flags().StringVar(&nodeName, "node", "", "Filter output to a specific node name or glob (e.g. 'es-data-*')")
 	cmd.Flags().BoolVar(&threadPools, "thread-pools", false, "Inspect _cat/thread_pool queue and rejected counts")
 	cmd.Flags().BoolVar(&hotThreads, "hot-threads", false, "Inspect _nodes/hot_threads CPU stacks")
 	cmd.Flags().BoolVar(&activeOnly, "active", false, "With --thread-pools, include only pools with active, queued, or rejected tasks")
@@ -141,19 +150,15 @@ func fetchFilteredNodes(ctx context.Context, c *client.Client, nodeFilter string
 	if err != nil {
 		return nil, err
 	}
-	shards, _ := c.CatShards(ctx, "")
-	counts := make(map[string]int, len(nodes))
-	for _, sh := range shards {
-		if sh.Node != "" {
-			counts[sh.Node]++
-		}
-	}
+	counts, _ := c.CatNodeShardCounts(ctx)
 
 	filter := strings.TrimSpace(nodeFilter)
 	out := make([]client.NodeInfo, 0, len(nodes))
 	for i := range nodes {
-		nodes[i].ShardCount = counts[nodes[i].Name]
-		if filter != "" && !strings.EqualFold(nodes[i].Name, filter) {
+		if counts != nil {
+			nodes[i].ShardCount = counts[nodes[i].Name]
+		}
+		if !client.MatchNodeFilter(nodes[i].Name, filter) {
 			continue
 		}
 		out = append(out, nodes[i])

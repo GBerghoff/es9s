@@ -8,12 +8,18 @@
 
     $Repo = "GBerghoff/es9s"
     $Binary = "es9s.exe"
-    $Version = if ($env:ES9S_VERSION) { $env:ES9S_VERSION.Trim() } else { "" }
+    $Version = if ($env:ES9S_VERSION) { $env:ES9S_VERSION.Trim() } elseif ($env:VERSION) { $env:VERSION.Trim() } else { "" }
     $InstallDir = if ($env:ES9S_INSTALL_DIR) { $env:ES9S_INSTALL_DIR.Trim() } else { Join-Path $env:LOCALAPPDATA "es9s\bin" }
+    if ($InstallDir -eq "~") {
+        $InstallDir = $HOME
+    } elseif ($InstallDir.StartsWith("~\") -or $InstallDir.StartsWith("~/")) {
+        $InstallDir = Join-Path $HOME $InstallDir.Substring(2)
+    }
+    $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 
-    $archEnv = $env:PROCESSOR_ARCHITECTURE
-    if ($env:PROCESSOR_ARCHITEW6432) {
-        $archEnv = $env:PROCESSOR_ARCHITEW6432
+    $archEnv = [Environment]::GetEnvironmentVariable("PROCESSOR_ARCHITECTURE", [EnvironmentVariableTarget]::Machine)
+    if (-not $archEnv) {
+        $archEnv = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     }
     switch ($archEnv.ToUpperInvariant()) {
         "AMD64" { $Arch = "amd64" }
@@ -47,13 +53,16 @@
                     "User-Agent"    = "es9s-installer"
                     "Authorization" = "Bearer $tok"
                 }
-                $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
-                $Version = $release.tag_name
+                try {
+                    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
+                    $Version = $release.tag_name
+                } catch {
+                }
             }
         }
     }
     if (-not $Version -or $Version -eq "latest") {
-        throw "Failed to resolve latest es9s release tag via redirect (set `$env:ES9S_VERSION to install a specific tag)."
+        throw "Failed to resolve latest es9s release tag (repository may be private or have no stable releases yet; set `$env:ES9S_VERSION to install a specific tag once public)."
     }
 
     $VerNoV = $Version.TrimStart('v')
@@ -131,7 +140,7 @@
             $env:Path = if ($env:Path) { "$env:Path;$InstallDir" } else { $InstallDir }
         }
         if ($env:GITHUB_PATH) {
-            Add-Content -LiteralPath $env:GITHUB_PATH -Value $InstallDir
+            [System.IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]@($InstallDir), (New-Object System.Text.UTF8Encoding($false)))
         }
 
         Write-Host "Installed es9s $Version to $(Join-Path $InstallDir $Binary)"

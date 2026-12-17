@@ -19,10 +19,10 @@ var (
 	authHeaderRe  = regexp.MustCompile(`(?i)((?:proxy-)?authorization\s*[:=]\s*(?:bearer|apikey|basic)\s+)\S+`)
 	queryParamRe  = buildSensitiveQueryParamRegexp()
 
-	oscANSIRe   = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
-	oscC1Re     = regexp.MustCompile(`\x{009d}[^\x07\x{009c}]*(?:\x07|\x{009c})?`)
-	dcsANSIRe   = regexp.MustCompile(`\x1b[PX^_][\s\S]*?(?:\x07|\x1b\\|$)`)
-	dcsC1Re     = regexp.MustCompile(`[\x{0090}\x{0098}\x{009e}\x{009f}][\s\S]*?(?:\x07|\x{009c}|$)`)
+	oscANSIRe   = regexp.MustCompile(`\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?`)
+	oscC1Re     = regexp.MustCompile(`\x{009d}[^\x07\x{009c}\n]*(?:\x07|\x{009c})`)
+	dcsANSIRe   = regexp.MustCompile(`\x1b[PX^_][\s\S]*?(?:\x07|\x1b\\)|\x1b[PX^_][^\n]*`)
+	dcsC1Re     = regexp.MustCompile(`[\x{0090}\x{0098}\x{009e}\x{009f}][^\x07\x{009c}\n]*(?:\x07|\x{009c})`)
 	csiANSIRe   = regexp.MustCompile(`\x1b\[[0-9:;<=>?]*[ -/]*[@-~]?`)
 	csiC1Re     = regexp.MustCompile(`\x{009b}[0-9:;<=>?]*[ -/]*[@-~]?`)
 	escSingleRe = regexp.MustCompile(`\x1b[@-Z\\-_]`)
@@ -373,4 +373,47 @@ func isBiDiControl(r rune) bool {
 		r == 0x200e ||
 		r == 0x200f ||
 		r == 0x061c
+}
+
+const hexDigits = "0123456789abcdef"
+
+// EscapeJSONControls replaces DEL (0x7f), UTF-8 C1 control characters (U+0080..U+009F),
+// and Unicode BiDi override characters in encoded JSON with valid \uXXXX JSON escapes
+// so raw terminal control or Trojan-Source sequences are never written to stdout.
+func EscapeJSONControls(b []byte) []byte {
+	if !needsJSONControlEscape(b) {
+		return b
+	}
+	out := make([]byte, 0, len(b)+16)
+	for i := 0; i < len(b); {
+		r, width := utf8.DecodeRune(b[i:])
+		if r == 0x7f || (r >= 0x80 && r <= 0x9f) || isBiDiControl(r) {
+			out = append(out, '\\', 'u',
+				hexDigits[(r>>12)&0xf],
+				hexDigits[(r>>8)&0xf],
+				hexDigits[(r>>4)&0xf],
+				hexDigits[r&0xf],
+			)
+			i += width
+			continue
+		}
+		out = append(out, b[i:i+width]...)
+		i += width
+	}
+	return out
+}
+
+func needsJSONControlEscape(b []byte) bool {
+	for i := 0; i < len(b); {
+		if b[i] < 0x7f {
+			i++
+			continue
+		}
+		r, width := utf8.DecodeRune(b[i:])
+		if r == 0x7f || (r >= 0x80 && r <= 0x9f) || isBiDiControl(r) {
+			return true
+		}
+		i += width
+	}
+	return false
 }

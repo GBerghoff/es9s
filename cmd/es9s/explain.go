@@ -34,22 +34,30 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if targetIndex == "" && (cmd.Flags().Changed("shard") || cmd.Flags().Changed("primary")) {
+				return exitcode.New(exitcode.BadRequest, "--shard and --primary require an index (pass <index> or --index)", nil)
+			}
+			if cmd.Flags().Changed("shard") && shard < 0 {
+				return exitcode.New(exitcode.BadRequest, "--shard must be >= 0", nil)
+			}
+
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
 			info, ierr := c.Info(ctx)
 			if ierr != nil {
-				if exitcode.CodeOf(ierr) == exitcode.Auth {
+				if client.IsHTTPForbidden(ierr) {
 					info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
 				} else {
 					return ierr
 				}
 			}
-			dataNodes := 1
+			dataNodes := 0
 			health, herr := c.Health(ctx)
 			if herr != nil {
 				if exitcode.CodeOf(herr) != exitcode.Auth {
@@ -65,7 +73,7 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 			}
 			if !handled {
 				out := &render.ExplainResult{Flavor: info.Flavor}
-				return writeExplainEmpty(rt, out, fmt.Sprintf("No unassigned shards found for index %s.\n", redact.SanitizeInline(targetIndex)))
+				return writeExplainEmpty(rt, out, fmt.Sprintf("No matching unassigned shards found for index %s.\n", redact.SanitizeInline(targetIndex)))
 			}
 
 			exp, err := c.AllocationExplain(ctx, req)
@@ -101,7 +109,7 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 
 	cmd.Flags().StringVar(&index, "index", "", "Index name to inspect")
 	cmd.Flags().IntVar(&shard, "shard", 0, "Shard number (auto-detects first unassigned shard if omitted)")
-	cmd.Flags().BoolVar(&primary, "primary", false, "Explain primary shard instead of replica when --shard is set")
+	cmd.Flags().BoolVar(&primary, "primary", false, "Explain primary shard instead of replica")
 	cmd.Flags().BoolVar(&rawOut, "raw", false, "Include all node YES allocation deciders in output")
 	return cmd
 }
@@ -110,10 +118,10 @@ func resolveExplainTarget(ctx context.Context, c *client.Client, cmd *cobra.Comm
 	if index == "" {
 		return nil, true, nil
 	}
-	if cmd.Flags().Changed("shard") {
-		if shard < 0 {
-			return nil, false, exitcode.New(exitcode.BadRequest, "--shard must be >= 0", nil)
-		}
+	shardChanged := cmd.Flags().Changed("shard")
+	primaryChanged := cmd.Flags().Changed("primary")
+
+	if shardChanged && primaryChanged {
 		return &client.ExplainRequest{
 			Index:   index,
 			Shard:   shard,
@@ -123,18 +131,63 @@ func resolveExplainTarget(ctx context.Context, c *client.Client, cmd *cobra.Comm
 
 	shards, err := c.CatShards(ctx, index)
 	if err != nil {
+		if shardChanged {
+			// Fall back to explicit request if _cat/shards is forbidden under partial RBAC.
+			return &client.ExplainRequest{
+				Index:   index,
+				Shard:   shard,
+				Primary: primary,
+			}, true, nil
+		}
 		return nil, false, err
 	}
-	for _, sh := range shards {
-		if sh.State == "UNASSIGNED" {
-			return &client.ExplainRequest{
-				Index:   sh.Index,
-				Shard:   sh.Shard,
-				Primary: sh.Primary,
-			}, true, nil
+
+	if shardChanged {
+		detectedPrimary, found := pickShardCopyPrimary(shards, shard)
+		if !found {
+			detectedPrimary = false
+		}
+		return &client.ExplainRequest{
+			Index:   index,
+			Shard:   shard,
+			Primary: detectedPrimary,
+		}, true, nil
+	}
+
+	// Prefer unassigned primary shards over unassigned replica shards when --primary is not set.
+	for _, wantPrimary := range []bool{true, false} {
+		if primaryChanged && wantPrimary != primary {
+			continue
+		}
+		for _, sh := range shards {
+			if sh.State == "UNASSIGNED" && sh.Primary == wantPrimary {
+				return &client.ExplainRequest{
+					Index:   sh.Index,
+					Shard:   sh.Shard,
+					Primary: sh.Primary,
+				}, true, nil
+			}
 		}
 	}
 	return nil, false, nil
+}
+
+func pickShardCopyPrimary(shards []client.ShardInfo, shardNum int) (primary bool, found bool) {
+	// 1. Unassigned primary, 2. Unassigned replica, 3. Any primary, 4. Any replica.
+	for _, unassignedOnly := range []bool{true, false} {
+		for _, wantPrimary := range []bool{true, false} {
+			for _, sh := range shards {
+				if sh.Shard != shardNum || sh.Primary != wantPrimary {
+					continue
+				}
+				if unassignedOnly && sh.State != "UNASSIGNED" {
+					continue
+				}
+				return sh.Primary, true
+			}
+		}
+	}
+	return false, false
 }
 
 func writeExplainEmpty(rt *cliRuntime, out *render.ExplainResult, plainMsg string) error {

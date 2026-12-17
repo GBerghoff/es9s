@@ -4,6 +4,7 @@ package doctor
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -32,6 +33,52 @@ type Finding struct {
 	RawDecider  string   `json:"raw_decider,omitempty"`
 }
 
+// SafeIndexTarget escapes and shell-quotes index names containing shell metacharacters
+// before interpolating them into recommended CLI commands.
+func SafeIndexTarget(target string) (pathSeg string, quoted bool) {
+	if target == "" || target == "<index>" {
+		return "<index>", false
+	}
+	if isPlainIndexList(target) {
+		return target, false
+	}
+	parts := strings.Split(target, ",")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(strings.TrimSpace(p))
+	}
+	return strings.Join(parts, ","), true
+}
+
+func formatSettingsPutCmd(target, body string) string {
+	seg, quote := SafeIndexTarget(target)
+	if quote {
+		return fmt.Sprintf("es9s req PUT '/%s/_settings' --allow-write -d '%s'", seg, body)
+	}
+	return fmt.Sprintf("es9s req PUT /%s/_settings --allow-write -d '%s'", seg, body)
+}
+
+func formatCLIArg(arg string) string {
+	if isPlainIndexList(arg) {
+		return arg
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+}
+
+func isPlainIndexList(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == '-' || c == '*' || c == ',' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // TranslateExplain converts a raw `_cluster/allocation/explain` payload into a Finding.
 func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount int, indices []string) Finding {
 	if exp == nil {
@@ -44,12 +91,29 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 		shardCount = 1
 	}
 
+	curState := strings.TrimSpace(exp.CurrentState)
+	if curState != "" && !strings.EqualFold(curState, "unassigned") {
+		return Finding{
+			Code:        "SHARD_ASSIGNED",
+			Severity:    SeverityInfo,
+			Title:       fmt.Sprintf("Shard is currently %s", strings.ToLower(curState)),
+			Explanation: firstSentence(exp.AllocateExplanation, "Shard is allocated and active."),
+			Indices:     indices,
+			ShardCount:  shardCount,
+		}
+	}
+
 	targetIndex := exp.Index
 	if len(indices) > 1 {
 		targetIndex = strings.Join(indices, ",")
 	}
 	if targetIndex == "" {
 		targetIndex = "<index>"
+	}
+
+	effectiveNodes := dataNodes
+	if effectiveNodes <= 0 {
+		effectiveNodes = max(1, len(exp.NodeAllocationDecisions))
 	}
 
 	decider, deciderExpl, deniedNodes := pickPrimaryDecider(exp)
@@ -69,7 +133,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			Severity:    SeverityWarning,
 			Title:       "Shard allocation delayed after a node left",
 			Explanation: "Replicas are waiting out index.unassigned.node_left.delayed_timeout before re-allocating elsewhere.",
-			Fix:         fmt.Sprintf("Wait for the node to rejoin, or lower delay: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"unassigned\":{\"node_left\":{\"delayed_timeout\":\"0\"}}}}'", targetIndex),
+			Fix:         "Wait for the node to rejoin, or lower delay: " + formatSettingsPutCmd(targetIndex, `{"index":{"unassigned":{"node_left":{"delayed_timeout":"0"}}}}`),
 			Indices:     indices,
 			Nodes:       deniedNodes,
 			ShardCount:  shardCount,
@@ -79,13 +143,13 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 
 	switch lowerDecider {
 	case "same_shard":
-		if dataNodes <= 1 {
+		if effectiveNodes <= 1 {
 			return Finding{
 				Code:        "SINGLE_NODE_REPLICA",
 				Severity:    SeverityWarning,
 				Title:       "Replica shards unassigned on single-node cluster",
 				Explanation: "Primary and replica copies of the same shard cannot live on the same data node (cluster has 1 data node).",
-				Fix:         fmt.Sprintf("Set replicas to 0 for single-node clusters: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"number_of_replicas\":0}}'", targetIndex),
+				Fix:         "Set replicas to 0 for single-node clusters: " + formatSettingsPutCmd(targetIndex, `{"index":{"number_of_replicas":0}}`),
 				Indices:     indices,
 				Nodes:       deniedNodes,
 				ShardCount:  shardCount,
@@ -96,8 +160,8 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			Code:        "EXCESS_REPLICAS",
 			Severity:    SeverityWarning,
 			Title:       "Replica count exceeds available data nodes",
-			Explanation: fmt.Sprintf("Cluster has %d data nodes, which is not enough to hold all replica copies without co-locating with an existing shard copy.", dataNodes),
-			Fix:         fmt.Sprintf("Add data nodes or reduce number_of_replicas below %d: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"number_of_replicas\":%d}}'", dataNodes, targetIndex, max(0, dataNodes-1)),
+			Explanation: fmt.Sprintf("Cluster has %d data nodes, which is not enough to hold all replica copies without co-locating with an existing shard copy.", effectiveNodes),
+			Fix:         fmt.Sprintf("Add data nodes or reduce number_of_replicas below %d: %s", effectiveNodes, formatSettingsPutCmd(targetIndex, fmt.Sprintf(`{"index":{"number_of_replicas":%d}}`, max(0, effectiveNodes-1)))),
 			Indices:     indices,
 			Nodes:       deniedNodes,
 			ShardCount:  shardCount,
@@ -147,12 +211,16 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 		if exp.Primary {
 			sev = SeverityCritical
 		}
+		idxArg := "<index>"
+		if len(indices) > 0 && indices[0] != "" {
+			idxArg = indices[0]
+		}
 		return Finding{
 			Code:        "ROUTING_OR_TIER_MISMATCH",
 			Severity:    sev,
 			Title:       "Shard routing, tier, or awareness filter mismatch",
 			Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "No online data node satisfies the index routing or tier preferences."),
-			Fix:         routingMismatchFix(indices[0], lowerDecider, deciderExpl),
+			Fix:         routingMismatchFix(idxArg, lowerDecider, deciderExpl),
 			Indices:     indices,
 			Nodes:       deniedNodes,
 			ShardCount:  shardCount,
@@ -198,12 +266,16 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 	if exp.Primary {
 		sev = SeverityCritical
 	}
+	idxArg := "<index>"
+	if len(indices) > 0 && indices[0] != "" {
+		idxArg = indices[0]
+	}
 	return Finding{
 		Code:        "ALLOCATION_BLOCKED",
 		Severity:    sev,
 		Title:       "Unassigned shard could not be allocated",
 		Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "Cluster allocation deciders prevented shard placement."),
-		Fix:         fmt.Sprintf("Run detailed explain: es9s explain --index %s --json", indices[0]),
+		Fix:         fmt.Sprintf("Run detailed explain: es9s explain --index %s --json", formatCLIArg(idxArg)),
 		Indices:     indices,
 		Nodes:       deniedNodes,
 		ShardCount:  shardCount,
@@ -269,12 +341,14 @@ func firstSentence(parts ...string) string {
 
 func routingMismatchFix(index, lowerDecider, expl string) string {
 	if op, attr, ok := parseRoutingAllocationFilter(expl); ok {
-		return fmt.Sprintf("Check node attrs (es9s req GET /_cat/nodeattrs) or clear filter: es9s req PUT /%s/_settings --allow-write -d '{\"index\":{\"routing\":{\"allocation\":{\"%s\":{\"%s\":null}}}}}'", index, op, attr)
+		body := fmt.Sprintf(`{"index":{"routing":{"allocation":{"%s":{"%s":null}}}}}`, op, attr)
+		return "Check node attrs (es9s req GET /_cat/nodeattrs) or clear filter: " + formatSettingsPutCmd(index, body)
 	}
+	safeIdx := formatCLIArg(index)
 	if lowerDecider == "filter" || lowerDecider == "awareness" {
-		return fmt.Sprintf("Inspect index routing settings (es9s inspect %s --settings) and node attrs (es9s req GET /_cat/nodeattrs).", index)
+		return fmt.Sprintf("Inspect index routing settings (es9s inspect %s --settings) and node attrs (es9s req GET /_cat/nodeattrs).", safeIdx)
 	}
-	return fmt.Sprintf("Inspect index tier/routing settings: es9s inspect %s --settings", index)
+	return fmt.Sprintf("Inspect index tier/routing settings: es9s inspect %s --settings", safeIdx)
 }
 
 func parseRoutingAllocationFilter(expl string) (op string, attr string, ok bool) {
