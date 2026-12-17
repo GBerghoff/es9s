@@ -17,12 +17,16 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "req <METHOD> <PATH>",
 		Short: "Send a raw REST request (mutating methods require --allow-write)",
-		Args:  cobra.ExactArgs(2),
+		Example: `  es9s req GET /_cluster/settings
+  es9s req POST /_query -d @esql.json
+  es9s req POST /_plugins/_ppl -d @ppl.json
+  echo '{"index":{"number_of_replicas":0}}' | es9s req PUT /billing-ledger/_settings --allow-write -d -`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			method := strings.ToUpper(strings.TrimSpace(args[0]))
 			path := strings.TrimSpace(args[1])
 
-			bodyBytes, err := readDataOrFile(bodyRaw)
+			bodyBytes, err := readDataOrFile(rt.stdin, bodyRaw)
 			if err != nil {
 				return err
 			}
@@ -77,6 +81,6 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVarP(&bodyRaw, "data", "d", "", "JSON request body or @file path")
+	cmd.Flags().StringVarP(&bodyRaw, "data", "d", "", "JSON request body, @file path, or - for stdin")
 	return cmd
 }

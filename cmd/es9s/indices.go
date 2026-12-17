@@ -22,10 +22,17 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "indices",
+		Use:   "indices [pattern]",
 		Short: "List cluster indices with health, doc counts, and store size",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Example: `  es9s indices
+  es9s indices "payments*"
+  es9s indices --unhealthy --sort size --text`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetPattern, err := resolveTargetFlagOrArg(cmd, args, "pattern", pattern)
+			if err != nil {
+				return err
+			}
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
@@ -33,13 +40,13 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			indices, err := c.CatIndices(ctx, pattern)
+			indices, err := c.CatIndices(ctx, targetPattern)
 			if err != nil {
 				return err
 			}
 
 			filtered := make([]client.IndexInfo, 0, len(indices))
-			explicitDotPattern := strings.HasPrefix(strings.TrimSpace(pattern), ".")
+			explicitDotPattern := strings.HasPrefix(targetPattern, ".")
 			for _, idx := range indices {
 				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(idx.Index) {
 					continue

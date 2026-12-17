@@ -23,10 +23,17 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "explain",
+		Use:   "explain [index]",
 		Short: "Explain why an unassigned shard cannot be allocated",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Example: `  es9s explain
+  es9s explain fulfillment-events
+  es9s explain --index payments-2026 --shard 0 --json`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetIndex, err := resolveTargetFlagOrArg(cmd, args, "index", index)
+			if err != nil {
+				return err
+			}
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
@@ -52,13 +59,13 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 				dataNodes = health.NumberOfDataNodes
 			}
 
-			req, handled, ferr := resolveExplainTarget(ctx, c, cmd, index, shard, primary)
+			req, handled, ferr := resolveExplainTarget(ctx, c, cmd, targetIndex, shard, primary)
 			if ferr != nil {
 				return ferr
 			}
 			if !handled {
 				out := &render.ExplainResult{Flavor: info.Flavor}
-				return writeExplainEmpty(rt, out, fmt.Sprintf("No unassigned shards found for index %s.\n", redact.SanitizeInline(index)))
+				return writeExplainEmpty(rt, out, fmt.Sprintf("No unassigned shards found for index %s.\n", redact.SanitizeInline(targetIndex)))
 			}
 
 			exp, err := c.AllocationExplain(ctx, req)

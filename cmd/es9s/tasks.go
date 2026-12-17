@@ -19,7 +19,9 @@ func newTasksCmd(rt *cliRuntime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "tasks",
 		Short: "List running cluster tasks sorted longest-first",
-		Args:  cobra.NoArgs,
+		Example: `  es9s tasks
+  es9s tasks --action search --json`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, cfg, err := rt.buildClient(cmd)
 			if err != nil {

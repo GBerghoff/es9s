@@ -182,17 +182,36 @@ type SearchHit struct {
 	Fields map[string]any `json:"fields,omitempty"`
 }
 
+// SearchShardFailure captures a sanitized shard-level failure from `_search`.
+type SearchShardFailure struct {
+	Shard  int    `json:"shard"`
+	Index  string `json:"index,omitempty"`
+	Node   string `json:"node,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// SearchShards summarizes shard execution health from `_search` when failures occur.
+type SearchShards struct {
+	Total      int                  `json:"total"`
+	Successful int                  `json:"successful"`
+	Skipped    int                  `json:"skipped,omitempty"`
+	Failed     int                  `json:"failed"`
+	Failures   []SearchShardFailure `json:"failures,omitempty"`
+}
+
 // SearchResponse models a trimmed `_search` response.
 type SearchResponse struct {
-	Took         int64       `json:"took"`
-	TimedOut     bool        `json:"timed_out"`
-	TotalHits    int64       `json:"total_hits"`
-	TotalRel     string      `json:"total_relation,omitempty"`
-	Hits         []SearchHit `json:"hits"`
-	RawResponse  []byte      `json:"-"`
-	ShardTotal   int         `json:"-"`
-	ShardFailed  int         `json:"-"`
-	ShardSkipped int         `json:"-"`
+	Took         int64          `json:"took"`
+	TimedOut     bool           `json:"timed_out"`
+	TotalHits    int64          `json:"total_hits"`
+	TotalRel     string         `json:"total_relation,omitempty"`
+	Hits         []SearchHit    `json:"hits"`
+	Aggregations map[string]any `json:"aggregations,omitempty"`
+	Shards       *SearchShards  `json:"shards,omitempty"`
+	RawResponse  []byte         `json:"-"`
+	ShardTotal   int            `json:"-"`
+	ShardFailed  int            `json:"-"`
+	ShardSkipped int            `json:"-"`
 }
 
 // RawResponse captures the outcome of a direct REST call (`es9s req`).

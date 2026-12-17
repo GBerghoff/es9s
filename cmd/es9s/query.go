@@ -22,8 +22,12 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "query [index]",
-		Short: "Execute a read-only search query against an index",
-		Args:  cobra.MaximumNArgs(1),
+		Short: "Execute a read-only search query against an index or pattern",
+		Example: `  es9s query logs-checkout -q "status:502" --size 10
+  es9s query "payments*" -q "*" --fields @timestamp,status,trace_id --json
+  es9s query payments-read -d @query.json
+  echo '{"query":{"match_all":{}}}' | es9s query logs-checkout -d -`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			index := "_all"
 			if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
@@ -32,8 +36,11 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 			if size <= 0 {
 				return exitcode.New(exitcode.BadRequest, "--size must be > 0", nil)
 			}
+			if strings.TrimSpace(luceneQuery) != "" && strings.TrimSpace(dslRaw) != "" {
+				return exitcode.New(exitcode.BadRequest, "--query and --data cannot be combined", nil)
+			}
 
-			dslBytes, err := readDataOrFile(dslRaw)
+			dslBytes, err := readDataOrFile(rt.stdin, dslRaw)
 			if err != nil {
 				return err
 			}
@@ -76,7 +83,7 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 	}
 
 	cmd.Flags().StringVarP(&luceneQuery, "query", "q", "", "Lucene query string (e.g. 'status:500')")
-	cmd.Flags().StringVarP(&dslRaw, "data", "d", "", "JSON Query DSL body or @file path")
+	cmd.Flags().StringVarP(&dslRaw, "data", "d", "", "JSON Query DSL body, @file path, or - for stdin")
 	cmd.Flags().IntVar(&size, "size", 10, "Maximum number of hits to return")
 	cmd.Flags().StringVar(&sortExpr, "sort", "", "Sort expression (e.g. timestamp:desc)")
 	cmd.Flags().StringVar(&fieldsCSV, "fields", "", "Comma-separated _source fields to include")

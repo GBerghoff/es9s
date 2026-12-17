@@ -15,7 +15,10 @@ import (
 func newProfileCmd(rt *cliRuntime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "profile",
-		Short: "Manage saved cluster profiles in ~/.config/es9s/config.yaml",
+		Short: "Manage saved cluster profiles in the es9s config file",
+		Example: `  es9s profile list
+  es9s profile add prod --url https://es.internal:9200 -u elastic -p secret --use
+  es9s profile use prod`,
 	}
 
 	cmd.AddCommand(newProfileListCmd(rt))
@@ -108,11 +111,11 @@ func newProfileShowCmd(rt *cliRuntime) *cobra.Command {
 					"profile": red,
 				})
 			}
-			_, werr := fmt.Fprintf(rt.output(), "Profile: %s (active=%v)\nURL:     %s\nUser:    %s\nPass:    %s\nAPIKey:  %s\nBearer:  %s\nCACert:  %s\nInsecure:%v\n",
+			_, werr := fmt.Fprintf(rt.output(), "Profile:  %s (active=%v)\nURL:      %s\nUser:     %s\nPass:     %s\nAPIKey:   %s\nBearer:   %s\nCACert:   %s\nInsecure: %v\nTimeout:  %s\n",
 				redact.SanitizeInline(name), name == file.ActiveProfile,
 				redact.SanitizeInline(red.URL), redact.SanitizeInline(red.User),
 				redact.Secret(prof.Password), redact.Secret(prof.APIKey), redact.Secret(prof.Bearer),
-				redact.SanitizeInline(red.CACert), red.Insecure)
+				redact.SanitizeInline(red.CACert), red.Insecure, redact.SanitizeInline(red.Timeout))
 			return werr
 		},
 	}

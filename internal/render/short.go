@@ -45,6 +45,7 @@ func DoctorShort(rep *doctor.Report, st ui.Styles) string {
 	}
 
 	limit := min(len(rep.Findings), 3)
+	seenFix := make(map[string]bool, limit)
 	for i := 0; i < limit; i++ {
 		f := rep.Findings[i]
 		fmt.Fprintf(&b, "issue:   %s %s (%s)\n", severityBadge(f.Severity, st), Truncate(sanitizeLine(f.Title), 64), sanitizeLine(f.Code))
@@ -52,8 +53,13 @@ func DoctorShort(rep *doctor.Report, st ui.Styles) string {
 	if len(rep.Findings) > limit {
 		fmt.Fprintf(&b, "more:    +%d more finding(s)\n", len(rep.Findings)-limit)
 	}
-	if rep.Findings[0].Fix != "" {
-		fmt.Fprintf(&b, "fix:     %s\n", Truncate(sanitizeLine(rep.Findings[0].Fix), 100))
+	for i := 0; i < limit; i++ {
+		fix := sanitizeLine(rep.Findings[i].Fix)
+		if fix == "" || seenFix[fix] {
+			continue
+		}
+		seenFix[fix] = true
+		fmt.Fprintf(&b, "fix:     %s\n", fix)
 	}
 	return b.String()
 }
@@ -83,7 +89,7 @@ func ExplainShort(res *ExplainResult, st ui.Styles) string {
 	if res.Diagnosis != nil {
 		fmt.Fprintf(&b, "cause:   %s (%s)\n", Truncate(sanitizeLine(res.Diagnosis.Title), 64), sanitizeLine(res.Diagnosis.Code))
 		if res.Diagnosis.Fix != "" {
-			fmt.Fprintf(&b, "fix:     %s\n", Truncate(sanitizeLine(res.Diagnosis.Fix), 100))
+			fmt.Fprintf(&b, "fix:     %s\n", sanitizeLine(res.Diagnosis.Fix))
 		}
 	} else if raw.AllocateExplanation != "" {
 		fmt.Fprintf(&b, "detail:  %s\n", Truncate(sanitizeLine(raw.AllocateExplanation), 100))
@@ -121,10 +127,20 @@ func InspectShort(res *InspectResult, st ui.Styles) string {
 	}
 	fmt.Fprintf(&b, "fields:  %s\n", summarizeFieldMappings(res.Mappings, 4))
 	if len(res.Settings) > 0 {
-		fmt.Fprintf(&b, "settings: %d top-level key(s)\n", len(res.Settings))
+		label := "index(es)"
+		if len(res.Settings) == 1 {
+			label = "index"
+		}
+		fmt.Fprintf(&b, "settings: %d %s\n", len(res.Settings), label)
 	}
 	if len(res.SampleDocs) > 0 || res.TotalHits > 0 {
 		fmt.Fprintf(&b, "samples: %d of %d hit(s)\n", len(res.SampleDocs), res.TotalHits)
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(&b, "warn:    %s\n", sanitizeLine(w))
+	}
+	if res.SampleWarning != "" {
+		fmt.Fprintf(&b, "warn:    %s\n", sanitizeLine(res.SampleWarning))
 	}
 	return b.String()
 }
@@ -146,6 +162,12 @@ func SearchShort(res *client.SearchResponse, st ui.Styles) string {
 		res.Took,
 		res.TimedOut,
 	)
+	if res.ShardFailed > 0 {
+		fmt.Fprintf(&b, "warn:    partial results (%d of %d shard(s) failed)\n", res.ShardFailed, res.ShardTotal)
+	}
+	if len(res.Aggregations) > 0 {
+		fmt.Fprintf(&b, "aggs:    %d aggregation(s)\n", len(res.Aggregations))
+	}
 	if len(res.Hits) == 0 {
 		fmt.Fprintf(&b, "docs:    %s\n", st.Dim.Render("none"))
 		return b.String()
@@ -157,9 +179,9 @@ func SearchShort(res *client.SearchResponse, st ui.Styles) string {
 		h := compacted[i]
 		fmt.Fprintf(&b, "  [%d] %s/%s %s\n",
 			i+1,
-			Truncate(sanitizeLine(h.Index), 24),
-			Truncate(sanitizeLine(h.ID), 20),
-			compactHitPreview(h, 72),
+			Truncate(sanitizeLine(h.Index), 36),
+			Truncate(sanitizeLine(h.ID), 22),
+			compactHitPreview(h, 120),
 		)
 	}
 	if len(compacted) > limit {
@@ -196,9 +218,14 @@ func IndicesShort(indices []client.IndexInfo, st ui.Styles) string {
 	limit := min(len(ordered), shortItemLimit)
 	for i := 0; i < limit; i++ {
 		idx := ordered[i]
-		fmt.Fprintf(&b, "  %s %s %dp/%dr docs=%d size=%s\n",
+		statusTag := ""
+		if strings.EqualFold(strings.TrimSpace(idx.Status), "close") {
+			statusTag = " (closed)"
+		}
+		fmt.Fprintf(&b, "  %s %s%s %dp/%dr docs=%d size=%s\n",
 			PadRight(sanitizeLine(idx.Health), 6),
-			Truncate(sanitizeLine(idx.Index), 28),
+			Truncate(sanitizeLine(idx.Index), 44),
+			statusTag,
 			idx.Primary,
 			idx.Replica,
 			idx.DocsCount,
@@ -254,7 +281,7 @@ func ShardsShort(shards []client.ShardInfo, st ui.Styles) string {
 			extra += " reason=" + Truncate(sanitizeLine(sh.UnassignedReason), 24)
 		}
 		fmt.Fprintf(&b, "  %s[%d](%s) %s%s\n",
-			Truncate(sanitizeLine(sh.Index), 24),
+			Truncate(sanitizeLine(sh.Index), 40),
 			sh.Shard,
 			prirep,
 			sanitizeLine(sh.State),
@@ -406,17 +433,23 @@ func AliasesShort(aliases []client.AliasInfo, st ui.Styles) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "aliases: %d mapping(s) (%d write-index)\n", len(aliases), writeCount)
-	limit := min(len(aliases), shortItemLimit)
+	ordered := prioritizeAliases(aliases)
+	limit := min(len(ordered), shortItemLimit)
 	for i := 0; i < limit; i++ {
-		a := aliases[i]
-		fmt.Fprintf(&b, "  %s -> %s (write=%v)\n",
-			Truncate(sanitizeLine(a.Alias), 24),
-			Truncate(sanitizeLine(a.Index), 28),
+		a := ordered[i]
+		flt := ""
+		if a.HasFilter {
+			flt = " [filter]"
+		}
+		fmt.Fprintf(&b, "  %s -> %s (write=%v%s)\n",
+			Truncate(sanitizeLine(a.Alias), 32),
+			Truncate(sanitizeLine(a.Index), 40),
 			a.IsWriteIndex,
+			flt,
 		)
 	}
-	if len(aliases) > limit {
-		fmt.Fprintf(&b, "more:    +%d more mapping(s)\n", len(aliases)-limit)
+	if len(ordered) > limit {
+		fmt.Fprintf(&b, "more:    +%d more mapping(s)\n", len(ordered)-limit)
 	}
 	return b.String()
 }
@@ -431,11 +464,11 @@ func TasksShort(tasks []client.TaskInfo, st ui.Styles) string {
 	limit := min(len(tasks), shortItemLimit)
 	for i := 0; i < limit; i++ {
 		t := tasks[i]
-		fmt.Fprintf(&b, "  %-8s %s %s (%s)\n",
-			Truncate(sanitizeLine(t.RunningTime), 8),
-			Truncate(sanitizeLine(t.Node), 16),
-			Truncate(sanitizeLine(t.Action), 32),
-			Truncate(sanitizeLine(t.TaskID), 16),
+		fmt.Fprintf(&b, "  %-12s %s %s (%s)\n",
+			sanitizeLine(t.RunningTime),
+			Truncate(sanitizeLine(t.Node), 20),
+			Truncate(sanitizeLine(t.Action), 36),
+			Truncate(sanitizeLine(t.TaskID), 28),
 		)
 	}
 	if len(tasks) > limit {
@@ -562,6 +595,27 @@ func prioritizeShards(shards []client.ShardInfo) []client.ShardInfo {
 	copy(out, shards)
 	sort.SliceStable(out, func(i, j int) bool {
 		return rank(out[i].State) < rank(out[j].State)
+	})
+	return out
+}
+
+func prioritizeAliases(aliases []client.AliasInfo) []client.AliasInfo {
+	rank := func(a client.AliasInfo) int {
+		switch {
+		case a.IsWriteIndex && a.HasFilter:
+			return 0
+		case a.IsWriteIndex:
+			return 1
+		case a.HasFilter:
+			return 2
+		default:
+			return 3
+		}
+	}
+	out := make([]client.AliasInfo, len(aliases))
+	copy(out, aliases)
+	sort.SliceStable(out, func(i, j int) bool {
+		return rank(out[i]) < rank(out[j])
 	})
 	return out
 }

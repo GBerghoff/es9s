@@ -13,7 +13,25 @@ import (
 	"strings"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
 )
+
+func escapeIndexPattern(target string) string {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return ""
+	}
+	commaParts := strings.Split(trimmed, ",")
+	outComma := make([]string, 0, len(commaParts))
+	for _, part := range commaParts {
+		starParts := strings.Split(strings.TrimSpace(part), "*")
+		for i, seg := range starParts {
+			starParts[i] = url.PathEscape(seg)
+		}
+		outComma = append(outComma, strings.Join(starParts, "*"))
+	}
+	return strings.Join(outComma, ",")
+}
 
 // ErrNoUnassignedShards indicates `/_cluster/allocation/explain` found no unassigned shards.
 var ErrNoUnassignedShards = errors.New("no unassigned shards found")
@@ -81,8 +99,8 @@ func (c *Client) Health(ctx context.Context) (*ClusterHealth, error) {
 // CatIndices queries `/_cat/indices` with numeric byte/doc parsing.
 func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, error) {
 	path := "/_cat/indices"
-	if strings.TrimSpace(pattern) != "" {
-		path += "/" + url.PathEscape(strings.TrimSpace(pattern))
+	if escaped := escapeIndexPattern(pattern); escaped != "" {
+		path += "/" + escaped
 	}
 	path += "?format=json&bytes=b&h=health,status,index,pri,rep,docs.count,docs.deleted,store.size,pri.store.size"
 
@@ -126,8 +144,8 @@ func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, e
 // CatShards queries `/_cat/shards` optionally scoped to an index pattern.
 func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, error) {
 	path := "/_cat/shards"
-	if strings.TrimSpace(index) != "" {
-		path += "/" + url.PathEscape(strings.TrimSpace(index))
+	if escaped := escapeIndexPattern(index); escaped != "" {
+		path += "/" + escaped
 	}
 	path += "?format=json&bytes=b&h=index,shard,prirep,state,docs,store,node,unassigned.reason"
 
@@ -352,7 +370,7 @@ func (c *Client) AllocationExplain(ctx context.Context, req *ExplainRequest) (*A
 
 // IndexMappings returns the decoded `/<index>/_mapping` response.
 func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]any, error) {
-	path := "/" + url.PathEscape(strings.TrimSpace(index)) + "/_mapping"
+	path := "/" + escapeIndexPattern(index) + "/_mapping"
 	_, body, err := c.Do(ctx, "GET", path, nil)
 	if err != nil {
 		return nil, err
@@ -366,7 +384,7 @@ func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]an
 
 // IndexSettings returns the decoded `/<index>/_settings` response.
 func (c *Client) IndexSettings(ctx context.Context, index string) (map[string]any, error) {
-	path := "/" + url.PathEscape(strings.TrimSpace(index)) + "/_settings"
+	path := "/" + escapeIndexPattern(index) + "/_settings"
 	_, body, err := c.Do(ctx, "GET", path, nil)
 	if err != nil {
 		return nil, err
@@ -384,13 +402,18 @@ func (c *Client) Search(ctx context.Context, index, q string, dsl []byte, size i
 		size = 10
 	}
 
+	trimmedIdx := strings.TrimSpace(index)
 	basePath := "/_search"
-	if strings.TrimSpace(index) != "" {
-		basePath = "/" + url.PathEscape(strings.TrimSpace(index)) + "/_search"
+	if escaped := escapeIndexPattern(trimmedIdx); escaped != "" {
+		basePath = "/" + escaped + "/_search"
 	}
 
 	params := url.Values{}
-	if strings.TrimSpace(q) != "" {
+	if trimmedIdx == "" || trimmedIdx == "_all" || strings.Contains(trimmedIdx, "*") {
+		params.Set("ignore_unavailable", "true")
+		params.Set("expand_wildcards", "open")
+	}
+	if len(bytes.TrimSpace(dsl)) == 0 && strings.TrimSpace(q) != "" {
 		params.Set("q", q)
 	}
 	if strings.TrimSpace(sortExpr) != "" {
@@ -430,24 +453,13 @@ func (c *Client) Search(ctx context.Context, index, q string, dsl []byte, size i
 		return nil, err
 	}
 
-	var raw struct {
-		Took     int64 `json:"took"`
-		TimedOut bool  `json:"timed_out"`
-		Shards   struct {
-			Total   int `json:"total"`
-			Failed  int `json:"failed"`
-			Skipped int `json:"skipped"`
-		} `json:"_shards"`
-		Hits struct {
-			Total json.RawMessage `json:"total"`
-			Hits  []SearchHit     `json:"hits"`
-		} `json:"hits"`
-	}
+	var raw rawSearchPayload
 	if err := json.Unmarshal(respBytes, &raw); err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, "decode search response", err)
 	}
 
 	totalHits, totalRel := parseSearchTotal(raw.Hits.Total)
+	shardHealth := c.extractSearchShards(&raw.Shards)
 
 	return &SearchResponse{
 		Took:         raw.Took,
@@ -455,11 +467,66 @@ func (c *Client) Search(ctx context.Context, index, q string, dsl []byte, size i
 		TotalHits:    totalHits,
 		TotalRel:     totalRel,
 		Hits:         raw.Hits.Hits,
+		Aggregations: raw.Aggregations,
+		Shards:       shardHealth,
 		RawResponse:  respBytes,
 		ShardTotal:   raw.Shards.Total,
 		ShardFailed:  raw.Shards.Failed,
 		ShardSkipped: raw.Shards.Skipped,
 	}, nil
+}
+
+type rawSearchShards struct {
+	Total      int `json:"total"`
+	Successful int `json:"successful"`
+	Skipped    int `json:"skipped"`
+	Failed     int `json:"failed"`
+	Failures   []struct {
+		Shard  int    `json:"shard"`
+		Index  string `json:"index"`
+		Node   string `json:"node"`
+		Reason struct {
+			Type   string `json:"type"`
+			Reason string `json:"reason"`
+		} `json:"reason"`
+	} `json:"failures"`
+}
+
+type rawSearchPayload struct {
+	Took     int64           `json:"took"`
+	TimedOut bool            `json:"timed_out"`
+	Shards   rawSearchShards `json:"_shards"`
+	Hits     struct {
+		Total json.RawMessage `json:"total"`
+		Hits  []SearchHit     `json:"hits"`
+	} `json:"hits"`
+	Aggregations map[string]any `json:"aggregations"`
+}
+
+func (c *Client) extractSearchShards(shards *rawSearchShards) *SearchShards {
+	if shards == nil || shards.Failed <= 0 {
+		return nil
+	}
+	failures := make([]SearchShardFailure, 0, len(shards.Failures))
+	for _, f := range shards.Failures {
+		reason := strings.TrimSpace(f.Reason.Reason)
+		if reason == "" {
+			reason = strings.TrimSpace(f.Reason.Type)
+		}
+		failures = append(failures, SearchShardFailure{
+			Shard:  f.Shard,
+			Index:  redact.SanitizeInline(c.scrub(f.Index)),
+			Node:   redact.SanitizeInline(c.scrub(f.Node)),
+			Reason: redact.SanitizeInline(c.scrub(reason)),
+		})
+	}
+	return &SearchShards{
+		Total:      shards.Total,
+		Successful: shards.Successful,
+		Skipped:    shards.Skipped,
+		Failed:     shards.Failed,
+		Failures:   failures,
+	}
 }
 
 func parseSearchTotal(raw json.RawMessage) (int64, string) {

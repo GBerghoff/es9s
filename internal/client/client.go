@@ -125,10 +125,34 @@ func (c *Client) buildURL(rawPath string) string {
 		rawQuery = rawQuery[:fIdx]
 	}
 
-	u := *c.baseURL
 	basePath := strings.TrimRight(c.baseURL.Path, "/")
-	u.Path = basePath + pathPart
-	u.RawPath = ""
+	fullPath := basePath + pathPart
+	segs := strings.Split(fullPath, "/")
+	decodedSegs := make([]string, len(segs))
+	rawSegs := make([]string, len(segs))
+	rawValid := true
+	escReplacer := strings.NewReplacer("%2A", "*", "%2C", ",")
+	for i, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		unesc, err := url.PathUnescape(seg)
+		if err != nil {
+			rawValid = false
+			break
+		}
+		decodedSegs[i] = unesc
+		rawSegs[i] = escReplacer.Replace(url.PathEscape(unesc))
+	}
+
+	u := *c.baseURL
+	if rawValid {
+		u.Path = strings.Join(decodedSegs, "/")
+		u.RawPath = strings.Join(rawSegs, "/")
+	} else {
+		u.Path = fullPath
+		u.RawPath = ""
+	}
 	u.RawQuery = rawQuery
 	return u.String()
 }

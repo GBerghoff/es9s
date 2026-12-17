@@ -99,7 +99,8 @@ func newCLIMockServer(opts mockCLIServerOpts) *httptest.Server {
 			]`))
 		case r.Method == "GET" && r.URL.Path == "/_cat/thread_pool":
 			_, _ = w.Write([]byte(`[
-				{"node_name":"n1","name":"search","active":"2","queue":"4","rejected":"1","completed":"100","size":"8"}
+				{"node_name":"n1","name":"search","active":"2","queue":"4","rejected":"1","completed":"100","size":"8"},
+				{"node_name":"n1","name":"flush","active":"0","queue":"0","rejected":"0","completed":"50","size":"4"}
 			]`))
 		case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/hot_threads"):
 			w.Header().Set("Content-Type", "text/plain")
@@ -115,6 +116,13 @@ func newCLIMockServer(opts mockCLIServerOpts) *httptest.Server {
 				return
 			}
 			_, _ = w.Write([]byte(`{"index":"app-logs","shard":0,"primary":false,"current_state":"unassigned","can_allocate":"no","allocate_explanation":"same shard","unassigned_info":{"reason":"INDEX_CREATED"},"node_allocation_decisions":[{"node_name":"n1","node_decision":"no","deciders":[{"decider":"disk_threshold","decision":"YES","explanation":"enough disk"},{"decider":"same_shard","decision":"NO","explanation":"a copy is already on this node"}]},{"node_name":"n2","node_decision":"yes","deciders":[{"decider":"same_shard","decision":"YES","explanation":"ok"}]}]}`))
+		case r.URL.Path == "/archived-closed/_mapping":
+			_, _ = w.Write([]byte(`{"archived-closed":{"mappings":{"properties":{"actor":{"type":"keyword"}}}}}`))
+		case r.URL.Path == "/archived-closed/_settings":
+			_, _ = w.Write([]byte(`{"archived-closed":{"settings":{"index":{"number_of_shards":"1","number_of_replicas":"0"}}}}`))
+		case r.URL.Path == "/archived-closed/_search":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"index_closed_exception","reason":"closed"}}`))
 		case r.URL.Path == "/app-logs/_mapping":
 			_, _ = w.Write([]byte(`{"app-logs":{"mappings":{"properties":{"status":{"type":"integer"},"message":{"type":"text"}}}}}`))
 		case r.URL.Path == "/app-logs/_settings":
@@ -136,10 +144,10 @@ func newCLIMockServer(opts mockCLIServerOpts) *httptest.Server {
 	}))
 }
 
-func runTestCLI(cfgPath string, tty bool, args ...string) (stdout string, stderr string, code int) {
+func runTestCLIWithStdin(cfgPath, stdinData string, tty bool, args ...string) (stdout string, stderr string, code int) {
 	var outBuf, errBuf bytes.Buffer
 	rt := &cliRuntime{
-		stdin:  strings.NewReader(""),
+		stdin:  strings.NewReader(stdinData),
 		stdout: &outBuf,
 		stderr: &errBuf,
 		env:    func(string) string { return "" },
@@ -151,6 +159,10 @@ func runTestCLI(cfgPath string, tty bool, args ...string) (stdout string, stderr
 		_, _ = fmt.Fprintln(&errBuf, redact.SanitizeInline(err.Error()))
 	}
 	return outBuf.String(), errBuf.String(), exitcode.CodeOf(err)
+}
+
+func runTestCLI(cfgPath string, tty bool, args ...string) (stdout string, stderr string, code int) {
+	return runTestCLIWithStdin(cfgPath, "", tty, args...)
 }
 
 func TestCLIDoctorExitCodesAndFlavors(t *testing.T) {
@@ -378,5 +390,55 @@ func TestCLIReqProfilesAliasesAndNodes(t *testing.T) {
 	out, _, code = runTestCLI(cfgPath, false, "nodes", "--url", srv.URL, "--hot-threads")
 	if code != 0 || !strings.Contains(out, "55.0% cpu usage") || strings.Contains(out, `"raw":`) {
 		t.Fatalf("nodes --hot-threads failed or serialized duplicate raw field (code=%d):\n%s", code, out)
+	}
+}
+
+func TestCLIErgonomicsAndResilience(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	srv := newCLIMockServer(mockCLIServerOpts{flavor: "elasticsearch", status: "yellow"})
+	defer srv.Close()
+
+	// Positional target aliases work consistently across indices, shards, aliases, and explain.
+	for _, args := range [][]string{
+		{"indices", "app*", "--url", srv.URL},
+		{"shards", "app*", "--url", srv.URL},
+		{"aliases", "logs*", "--url", srv.URL},
+		{"explain", "app-logs", "--url", srv.URL},
+	} {
+		out, errOut, code := runTestCLI(cfgPath, false, args...)
+		if code != 0 || out == "" {
+			t.Fatalf("positional command %v failed: code=%d out=%q err=%q", args, code, out, errOut)
+		}
+	}
+
+	// Conflicting positional arg and flag rejected cleanly.
+	if _, errOut, code := runTestCLI(cfgPath, false, "explain", "app-logs", "--index", "app-logs", "--url", srv.URL); code != exitcode.BadRequest || !strings.Contains(errOut, "not both") {
+		t.Fatalf("expected conflict on positional + --index, got code=%d err=%q", code, errOut)
+	}
+
+	// inspect closed index succeeds cleanly with mappings/settings and sample_warning.
+	out, _, code := runTestCLI(cfgPath, false, "inspect", "archived-closed", "--url", srv.URL, "--json")
+	if code != 0 || !strings.Contains(out, "actor") || !strings.Contains(out, "sample_warning") {
+		t.Fatalf("expected graceful closed-index inspect, got code=%d\n%s", code, out)
+	}
+	// inspect --sample 1 retains mappings & settings.
+	out, _, code = runTestCLI(cfgPath, false, "inspect", "app-logs", "--url", srv.URL, "--sample", "1", "--json")
+	if code != 0 || !strings.Contains(out, `"mappings"`) || !strings.Contains(out, `"settings"`) || !strings.Contains(out, `"sample_docs"`) {
+		t.Fatalf("expected inspect --sample 1 to keep mappings and settings, got code=%d\n%s", code, out)
+	}
+
+	// query rejects -q + -d combined and accepts stdin via -d -.
+	if _, errOut, code := runTestCLI(cfgPath, false, "query", "app-logs", "-q", "status:500", "-d", `{}`, "--url", srv.URL); code != exitcode.BadRequest || !strings.Contains(errOut, "cannot be combined") {
+		t.Fatalf("expected -q + -d conflict exit 5, got code=%d err=%q", code, errOut)
+	}
+	out, _, code = runTestCLIWithStdin(cfgPath, `{"query":"FROM app-logs"}`, false, "req", "POST", "/_query", "-d", "-", "--url", srv.URL)
+	if code != 0 || !strings.Contains(out, "500") {
+		t.Fatalf("expected -d - stdin body to succeed, got code=%d\n%s", code, out)
+	}
+
+	// nodes --thread-pools --active excludes idle 0/0/0 pools.
+	out, _, code = runTestCLI(cfgPath, false, "nodes", "--thread-pools", "--active", "--url", srv.URL)
+	if code != 0 || !strings.Contains(out, "search") || strings.Contains(out, "flush") {
+		t.Fatalf("expected --active to filter idle flush pool, got code=%d\n%s", code, out)
 	}
 }

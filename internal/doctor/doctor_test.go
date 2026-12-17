@@ -346,6 +346,15 @@ func TestTranslateExplainVariants(t *testing.T) {
 			wantSev:  SeverityWarning,
 		},
 		{
+			name:     "routing require filter mismatch",
+			decider:  "filter",
+			primary:  true,
+			nodes:    1,
+			expl:     `node does not match index setting [index.routing.allocation.require] filters [rack:"rack-99"]`,
+			wantCode: "ROUTING_OR_TIER_MISMATCH",
+			wantSev:  SeverityCritical,
+		},
+		{
 			name:     "node_version",
 			decider:  "node_version",
 			primary:  true,
@@ -401,6 +410,9 @@ func TestTranslateExplainVariants(t *testing.T) {
 			f := TranslateExplain(&exp, tc.nodes, 2, []string{"events"})
 			if f.Code != tc.wantCode || f.Severity != tc.wantSev {
 				t.Fatalf("got (%s, %s), want (%s, %s)", f.Code, f.Severity, tc.wantCode, tc.wantSev)
+			}
+			if tc.decider == "filter" && (!strings.Contains(f.Fix, "--allow-write") || !strings.Contains(f.Fix, `"rack":null`)) {
+				t.Fatalf("expected actionable rack null fix, got %q", f.Fix)
 			}
 		})
 	}
