@@ -502,3 +502,171 @@ func TestDiagnoseParallelExecutionAndSkipsCatShardsOnGreen(t *testing.T) {
 		t.Fatalf("unexpected report: %+v", rep)
 	}
 }
+
+func TestDiagnoseLifecycleGroupingAndISM(t *testing.T) {
+	ctx := context.Background()
+
+	// 40 stuck indices with identical (Policy, Action, ErrorType) must collapse into 1 ILM_POLICY_ERROR finding.
+	errs := make([]client.LifecycleError, 0, 40)
+	for i := 40; i >= 1; i-- {
+		errs = append(errs, client.LifecycleError{
+			Index:     "logs-app-" + strings.Repeat("0", max(0, 6-len(itoaTest(i)))) + itoaTest(i),
+			Policy:    "logs-hot-warm",
+			Phase:     "hot",
+			Action:    "rollover",
+			ErrorType: "illegal_argument_exception",
+			Reason:    "index.lifecycle.rollover_alias [logs-write] does not point to index",
+			Source:    "ilm",
+		})
+	}
+
+	rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+		Info:            &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+		Health:          &client.ClusterHealth{ClusterName: "es-ilm", Status: "green", NumberOfNodes: 3, NumberOfDataNodes: 3},
+		LifecycleErrors: errs,
+	})
+	if err != nil {
+		t.Fatalf("DiagnoseSnapshot failed: %v", err)
+	}
+	if rep.ExitCode != exitcode.Warning || len(rep.Findings) != 1 {
+		t.Fatalf("expected 1 grouped warning finding (exit 1), got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+	}
+	f := rep.Findings[0]
+	if f.Code != "ILM_POLICY_ERROR" || f.Severity != SeverityWarning || len(f.Indices) != 40 || f.Indices[0] != "logs-app-000001" {
+		t.Fatalf("unexpected grouped ILM finding: %+v", f)
+	}
+	if !strings.Contains(f.Explanation, `Policy "logs-hot-warm" failed during rollover`) || !strings.Contains(f.Fix, "es9s aliases logs-write") || !strings.Contains(f.Fix, "/_ilm/retry --allow-write") {
+		t.Fatalf("unexpected ILM explanation or fix: expl=%q fix=%q", f.Explanation, f.Fix)
+	}
+
+	// OpenSearch live Diagnose against /_plugins/_ism/explain produces ISM_POLICY_ERROR.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"os1","cluster_name":"os-prod","version":{"distribution":"opensearch","number":"2.17.1"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"os-prod","status":"green","number_of_nodes":2,"number_of_data_nodes":2,"active_primary_shards":4,"active_shards":8,"unassigned_shards":0}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"os1","ip":"10.0.0.1","node.role":"dimr","master":"*","cpu":"15","load_1m":"0.4","heap.percent":"50","ram.percent":"60","disk.used_percent":"40.0","disk.avail":"500000000000","disk.total":"1000000000000"}]`))
+		case "/_ilm/explain":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_index_name_exception"}`))
+		case "/_plugins/_ism/explain":
+			_, _ = w.Write([]byte(`{
+				"audit-000009": {
+					"policy_id": "audit-ism",
+					"state": {"name": "hot"},
+					"action": {"name": "rollover", "failed": true},
+					"retry_info": {"failed": true},
+					"info": {"failed": true, "message": "Rollover alias [audit-write] is missing"}
+				},
+				"total_managed_indices": 1
+			}`))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"unauthorized"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	osRep, err := Diagnose(ctx, c)
+	if err != nil {
+		t.Fatalf("OpenSearch Diagnose failed: %v", err)
+	}
+	if len(osRep.Warnings) != 0 {
+		t.Fatalf("expected 403 on optional breaker endpoint to emit 0 warnings, got %v", osRep.Warnings)
+	}
+	if len(osRep.Findings) != 1 || osRep.Findings[0].Code != "ISM_POLICY_ERROR" {
+		t.Fatalf("expected ISM_POLICY_ERROR, got %+v", osRep.Findings)
+	}
+	if !strings.Contains(osRep.Findings[0].Fix, "es9s aliases audit-write") || !strings.Contains(osRep.Findings[0].Fix, "/_plugins/_ism/retry/audit-000009") {
+		t.Fatalf("unexpected ISM fix: %q", osRep.Findings[0].Fix)
+	}
+}
+
+func TestDiagnoseCircuitBreakersAndOptionalStatusNoops(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Parent breaker >= 92% and tripped > 0 -> SeverityCritical; fielddata tripped -> SeverityWarning;
+	// in_flight_requests tripped at < 75% -> ignored.
+	rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+		Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+		Health: &client.ClusterHealth{ClusterName: "es-cb", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
+		Breakers: []client.CircuitBreakerStat{
+			{NodeName: "es-data-01", Name: "parent", LimitBytes: 1000, EstimatedBytes: 800, Tripped: 2},
+			{NodeName: "es-data-02", Name: "parent", LimitBytes: 1000, EstimatedBytes: 940, Tripped: 5},
+			{NodeName: "es-data-01", Name: "fielddata", LimitBytes: 1000, EstimatedBytes: 300, Tripped: 7},
+			{NodeName: "es-data-01", Name: "in_flight_requests", LimitBytes: 1000, EstimatedBytes: 100, Tripped: 12},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiagnoseSnapshot failed: %v", err)
+	}
+	if rep.ExitCode != exitcode.Critical || len(rep.Findings) != 2 {
+		t.Fatalf("expected 2 breaker findings (parent critical + fielddata warning), got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+	}
+	parentF := rep.Findings[0]
+	if parentF.Code != "CIRCUIT_BREAKER_TRIPPED" || parentF.Severity != SeverityCritical || parentF.Nodes[0] != "es-data-02" {
+		t.Fatalf("expected parent critical with hottest node es-data-02 first, got %+v", parentF)
+	}
+	if parentF.Fix != "es9s nodes --node es-data-02 --thread-pools --hot-threads" {
+		t.Fatalf("unexpected parent breaker Fix: %q", parentF.Fix)
+	}
+	fieldF := rep.Findings[1]
+	if fieldF.Code != "CIRCUIT_BREAKER_TRIPPED" || fieldF.Severity != SeverityWarning || !strings.Contains(fieldF.Explanation, `"fielddata"`) {
+		t.Fatalf("unexpected fielddata finding: %+v", fieldF)
+	}
+
+	// 2. Verify 400, 401, 403, 404, 405, 501 on lifecycle/breaker endpoints produce 0 findings and 0 warnings.
+	for _, status := range []int{400, 401, 403, 404, 405, 501} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/":
+				_, _ = w.Write([]byte(`{"name":"n1","cluster_name":"compat-es","version":{"number":"8.17.0"}}`))
+			case "/_cluster/health":
+				_, _ = w.Write([]byte(`{"cluster_name":"compat-es","status":"green","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":1,"active_shards":1,"unassigned_shards":0}`))
+			case "/_cat/nodes":
+				_, _ = w.Write([]byte(`[{"name":"n1","ip":"127.0.0.1","node.role":"d","master":"*","cpu":"5","load_1m":"0.1","heap.percent":"35","ram.percent":"50","disk.used_percent":"25.0","disk.avail":"1000000000","disk.total":"2000000000"}]`))
+			default:
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":"unsupported or unauthorized"}`))
+			}
+		}))
+		c, cerr := client.New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+		if cerr != nil {
+			srv.Close()
+			t.Fatal(cerr)
+		}
+		compatRep, derr := Diagnose(ctx, c)
+		c.Close()
+		srv.Close()
+		if derr != nil {
+			t.Fatalf("status %d caused Diagnose error: %v", status, derr)
+		}
+		if compatRep.ExitCode != exitcode.OK || len(compatRep.Findings) != 0 || len(compatRep.Warnings) != 0 {
+			t.Fatalf("status %d expected OK with 0 findings/warnings, got %+v", status, compatRep)
+		}
+	}
+}
+
+func itoaTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits [12]byte
+	pos := len(digits)
+	for n > 0 {
+		pos--
+		digits[pos] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(digits[pos:])
+}

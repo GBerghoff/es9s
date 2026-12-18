@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
 	"github.com/GBerghoff/es9s/internal/client"
@@ -178,10 +179,15 @@ func (m Model) buildDoctorTriageItems(flt string) []TriageItem {
 		}
 		subject, pivot, tNode, tIndex := classifyDoctorFindingPivot(f)
 		impact := s(f.Code)
-		if f.ShardCount > 0 {
+		switch {
+		case f.ShardCount > 0:
 			impact = fmt.Sprintf("%d shards", f.ShardCount)
-		} else if len(f.Nodes) > 0 {
+		case len(f.Nodes) > 0:
 			impact = fmt.Sprintf("%d node(s)", len(f.Nodes))
+		case len(f.Indices) == 1:
+			impact = "1 index"
+		case len(f.Indices) > 1:
+			impact = fmt.Sprintf("%d indices", len(f.Indices))
 		}
 		summary := s(f.Explanation)
 		if summary == "" {
@@ -218,6 +224,12 @@ func classifyDoctorFindingPivot(f doctor.Finding) (string, TriagePivotKind, stri
 	if len(f.Nodes) > 0 && isNodeResourceFinding(f.Code) {
 		return fmt.Sprintf("%s (%s)", s(f.Code), s(f.Nodes[0])), PivotNode, f.Nodes[0], ""
 	}
+	if isLifecycleFinding(f.Code) && len(f.Indices) > 0 {
+		if len(f.Indices) == 1 {
+			return fmt.Sprintf("%s (%s)", s(f.Code), s(f.Indices[0])), PivotIndices, "", f.Indices[0]
+		}
+		return fmt.Sprintf("%s (%s +%d)", s(f.Code), s(f.Indices[0]), len(f.Indices)-1), PivotIndices, "", f.Indices[0]
+	}
 	if len(f.Indices) == 1 {
 		return fmt.Sprintf("%s (%s)", s(f.Code), s(f.Indices[0])), PivotShards, "", f.Indices[0]
 	}
@@ -229,6 +241,23 @@ func classifyDoctorFindingPivot(f doctor.Finding) (string, TriagePivotKind, stri
 		return fmt.Sprintf("%s (%d shards)", s(f.Code), f.ShardCount), PivotShards, "", ""
 	}
 	return s(f.Title), PivotNone, "", ""
+}
+
+// PivotTriageToIndices navigates from a 1 Triage index-lifecycle finding directly to 3 Indices
+// filtered and locked onto the offending index.
+func (m Model) PivotTriageToIndices(it TriageItem) (tea.Model, tea.Cmd) {
+	m.pushPivotTo(ViewIndices, it.Code, it.TargetIndex)
+	m.closeInspector()
+	m.activeView = ViewIndices
+	if isSystemIndex(it.TargetIndex) {
+		m.showSystem = true
+	}
+	m.filters[ViewIndices] = it.TargetIndex
+	ts := m.tableStates[ViewIndices]
+	ts.SelectedKey = it.TargetIndex
+	m.tableStates[ViewIndices] = ts
+	m.syncAllTableSelections()
+	return m, nil
 }
 
 func (m Model) buildTaskTriageItems(flt string) []TriageItem {
