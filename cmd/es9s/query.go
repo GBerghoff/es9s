@@ -305,11 +305,15 @@ func maybeAppendESQLVersionHint(status int, body []byte, err error) error {
 	if status != http.StatusBadRequest && status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
 		return err
 	}
+	if status == http.StatusMethodNotAllowed {
+		return exitcode.New(exitcode.CodeOf(err), err.Error()+" "+esqlVersionHint, nil)
+	}
 	combined := strings.ToLower(string(body) + " " + err.Error())
 	for _, marker := range []string{
 		"invalid_index_name_exception",
 		"must not start with '_'",
 		"no handler found",
+		"incorrect http method",
 	} {
 		if strings.Contains(combined, marker) {
 			return exitcode.New(exitcode.CodeOf(err), err.Error()+" "+esqlVersionHint, nil)
