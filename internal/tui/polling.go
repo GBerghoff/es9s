@@ -94,129 +94,134 @@ func (m Model) fetchClusterCmd(seq int) tea.Cmd {
 func (m Model) fetchClusterWithOptsCmd(opts fetchOptions) tea.Cmd {
 	c := m.client
 	return func() tea.Msg {
-		start := time.Now()
-		if c == nil {
-			return clusterSnapshotMsg{seq: opts.seq, fetchedAt: start, err: errors.New("no cluster client configured")}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
-		defer cancel()
+		return executeClusterFetch(c, opts)
+	}
+}
 
-		info := opts.cachedInfo
-		if info == nil || info.Flavor == "" {
-			fetchedInfo, err := c.Info(ctx)
-			if err != nil {
-				if client.IsHTTPForbidden(err) {
-					info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
-				} else {
-					return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), err: err}
-				}
-			} else {
-				info = fetchedInfo
-			}
-		}
+func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg {
+	start := time.Now()
+	if c == nil {
+		return clusterSnapshotMsg{seq: opts.seq, fetchedAt: start, err: errors.New("no cluster client configured")}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+	defer cancel()
 
-		health, err := c.Health(ctx)
+	info := opts.cachedInfo
+	if info == nil || info.Flavor == "" {
+		fetchedInfo, err := c.Info(ctx)
 		if err != nil {
-			return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), info: info, err: err}
-		}
-
-		// Always fetch shards if unassigned count changed from what prevShards reflected.
-		skipShards := opts.skipShards
-		if skipShards && countUnassignedInSlice(opts.prevShards) != health.UnassignedShards {
-			skipShards = false
-		}
-
-		var (
-			indices        []client.IndexInfo
-			indicesErr     error
-			shards         []client.ShardInfo
-			shardsErr      error
-			nodes          []client.NodeInfo
-			nodesErr       error
-			tasks          []client.TaskInfo
-			tasksErr       error
-			aliases        []client.AliasInfo
-			aliasesErr     error
-			threadPools    []client.ThreadPoolInfo
-			threadPoolsErr error
-			wg             sync.WaitGroup
-		)
-
-		wg.Add(5)
-		go func() { defer wg.Done(); indices, indicesErr = c.CatIndices(ctx, "") }()
-		go func() { defer wg.Done(); nodes, nodesErr = c.CatNodes(ctx) }()
-		go func() { defer wg.Done(); tasks, tasksErr = c.CatTasks(ctx) }()
-		go func() { defer wg.Done(); aliases, aliasesErr = c.CatAliases(ctx, "") }()
-		go func() { defer wg.Done(); threadPools, threadPoolsErr = c.CatThreadPool(ctx, "") }()
-
-		if skipShards {
-			shards = opts.prevShards
-		} else {
-			wg.Add(1)
-			go func() { defer wg.Done(); shards, shardsErr = c.CatShards(ctx, "") }()
-		}
-		wg.Wait()
-
-		if nodesErr == nil && shardsErr == nil {
-			shardCounts := client.CountShardsByNode(shards)
-			for i := range nodes {
-				nodes[i].ShardCount = shardCounts[nodes[i].Name]
-			}
-		}
-
-		fp := unassignedFingerprint(health, shards)
-		var rep *doctor.Report
-		var derr error
-		if !opts.forceFull && opts.prevDoctor != nil && fp == opts.prevExplainFP && shardsErr == nil {
-			// Unassigned topology unchanged: refresh node/cluster diagnostics without firing 5 POST /_cluster/allocation/explain calls.
-			rep, derr = doctor.DiagnoseSnapshot(ctx, nil, doctor.Snapshot{
-				Info:      info,
-				Health:    health,
-				Nodes:     nodes,
-				NodesErr:  nodesErr,
-				Shards:    shards,
-				ShardsErr: shardsErr,
-			})
-			if rep != nil {
-				rep.Findings = mergeCachedExplainFindings(rep.Findings, opts.prevDoctor.Findings)
+			if client.IsHTTPForbidden(err) {
+				info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
+			} else {
+				return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), err: err}
 			}
 		} else {
-			rep, derr = doctor.DiagnoseSnapshot(ctx, c, doctor.Snapshot{
-				Info:      info,
-				Health:    health,
-				Nodes:     nodes,
-				NodesErr:  nodesErr,
-				Shards:    shards,
-				ShardsErr: shardsErr,
-			})
+			info = fetchedInfo
 		}
+	}
 
-		partials := collectPartialWarnings(indicesErr, shardsErr, nodesErr, tasksErr, aliasesErr, threadPoolsErr)
-		now := time.Now()
-		return clusterSnapshotMsg{
-			seq:             opts.seq,
-			fetchedAt:       now,
-			pollMs:          now.Sub(start).Milliseconds(),
-			info:            info,
-			health:          health,
-			doctor:          rep,
-			explainFP:       fp,
-			indices:         indices,
-			indicesErr:      indicesErr,
-			shards:          shards,
-			shardsErr:       shardsErr,
-			shardsSkipped:   skipShards,
-			nodes:           nodes,
-			nodesErr:        nodesErr,
-			tasks:           tasks,
-			tasksErr:        tasksErr,
-			aliases:         aliases,
-			aliasesErr:      aliasesErr,
-			threadPools:     threadPools,
-			threadPoolsErr:  threadPoolsErr,
-			partialWarnings: partials,
-			err:             derr,
+	health, healthLocal, err := c.HealthResilient(ctx)
+	if err != nil {
+		return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), info: info, err: err}
+	}
+
+	// Always fetch shards if unassigned count changed from what prevShards reflected.
+	skipShards := opts.skipShards
+	if skipShards && countUnassignedInSlice(opts.prevShards) != health.UnassignedShards {
+		skipShards = false
+	}
+
+	var (
+		indices        []client.IndexInfo
+		indicesLocal   bool
+		indicesErr     error
+		shards         []client.ShardInfo
+		shardsLocal    bool
+		shardsErr      error
+		nodes          []client.NodeInfo
+		nodesErr       error
+		tasks          []client.TaskInfo
+		tasksErr       error
+		aliases        []client.AliasInfo
+		aliasesErr     error
+		threadPools    []client.ThreadPoolInfo
+		threadPoolsErr error
+		wg             sync.WaitGroup
+	)
+
+	wg.Add(5)
+	go func() { defer wg.Done(); indices, indicesLocal, indicesErr = c.CatIndicesResilient(ctx, "") }()
+	go func() { defer wg.Done(); nodes, nodesErr = c.CatNodes(ctx) }()
+	go func() { defer wg.Done(); tasks, tasksErr = c.CatTasks(ctx) }()
+	go func() { defer wg.Done(); aliases, aliasesErr = c.CatAliases(ctx, "") }()
+	go func() { defer wg.Done(); threadPools, threadPoolsErr = c.CatThreadPool(ctx, "") }()
+
+	if skipShards {
+		shards = opts.prevShards
+	} else {
+		wg.Add(1)
+		go func() { defer wg.Done(); shards, shardsLocal, shardsErr = c.CatShardsResilient(ctx, "") }()
+	}
+	wg.Wait()
+
+	if nodesErr == nil && shardsErr == nil {
+		shardCounts := client.CountShardsByNode(shards)
+		for i := range nodes {
+			nodes[i].ShardCount = shardCounts[nodes[i].Name]
 		}
+	}
+
+	usedLocalCache := healthLocal || indicesLocal || shardsLocal
+	fp := unassignedFingerprint(health, shards)
+	snap := doctor.Snapshot{
+		Info:      info,
+		Health:    health,
+		Nodes:     nodes,
+		NodesErr:  nodesErr,
+		Shards:    shards,
+		ShardsErr: shardsErr,
+	}
+
+	var rep *doctor.Report
+	var derr error
+	if usedLocalCache || (!opts.forceFull && opts.prevDoctor != nil && fp == opts.prevExplainFP && shardsErr == nil) {
+		// Master unreachable or unassigned topology unchanged: refresh diagnostics without firing 5 POST /_cluster/allocation/explain calls.
+		rep, derr = doctor.DiagnoseSnapshot(ctx, nil, snap)
+		if rep != nil && opts.prevDoctor != nil && fp == opts.prevExplainFP {
+			rep.Findings = mergeCachedExplainFindings(rep.Findings, opts.prevDoctor.Findings)
+		}
+	} else {
+		rep, derr = doctor.DiagnoseSnapshot(ctx, c, snap)
+	}
+
+	partials := collectPartialWarnings(indicesErr, shardsErr, nodesErr, tasksErr, aliasesErr, threadPoolsErr)
+	if usedLocalCache {
+		partials = append(partials, "local node state (master unreachable)")
+	}
+	now := time.Now()
+	return clusterSnapshotMsg{
+		seq:             opts.seq,
+		fetchedAt:       now,
+		pollMs:          now.Sub(start).Milliseconds(),
+		info:            info,
+		health:          health,
+		doctor:          rep,
+		explainFP:       fp,
+		indices:         indices,
+		indicesErr:      indicesErr,
+		shards:          shards,
+		shardsErr:       shardsErr,
+		shardsSkipped:   skipShards,
+		nodes:           nodes,
+		nodesErr:        nodesErr,
+		tasks:           tasks,
+		tasksErr:        tasksErr,
+		aliases:         aliases,
+		aliasesErr:      aliasesErr,
+		threadPools:     threadPools,
+		threadPoolsErr:  threadPoolsErr,
+		partialWarnings: partials,
+		err:             derr,
 	}
 }
 

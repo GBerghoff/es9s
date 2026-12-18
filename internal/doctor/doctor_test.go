@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -440,5 +442,63 @@ func TestTranslateExplainVariants(t *testing.T) {
 	}, 1, 1, nil)
 	if strings.Contains(malicious.Fix, "$(") || strings.Contains(malicious.Fix, "`") || !strings.Contains(malicious.Fix, "'/") {
 		t.Fatalf("shell metacharacters were not neutralized in Fix: %q", malicious.Fix)
+	}
+}
+
+func TestDiagnoseParallelExecutionAndSkipsCatShardsOnGreen(t *testing.T) {
+	var (
+		arrived     atomic.Int32
+		shardsCalls atomic.Int32
+		allArrived  = make(chan struct{})
+		closeOnce   sync.Once
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/", "/_cluster/health", "/_cat/nodes":
+			if arrived.Add(1) == 3 {
+				closeOnce.Do(func() { close(allArrived) })
+			}
+			select {
+			case <-allArrived:
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"n1","cluster_name":"fast-green","version":{"number":"8.17.0"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"fast-green","status":"green","number_of_nodes":10,"number_of_data_nodes":8,"active_primary_shards":15000,"active_shards":30000,"unassigned_shards":0}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"n1","ip":"10.0.0.1","node.role":"d","master":"*","cpu":"25","load_1m":"1.1","heap.percent":"52","ram.percent":"70","disk.used_percent":"48.0","disk.avail":"500000000000","disk.total":"1000000000000"}]`))
+		case "/_cat/shards":
+			shardsCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"should never be called on green 0-unassigned cluster"}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	rep, err := Diagnose(ctx, c)
+	if err != nil {
+		t.Fatalf("Diagnose failed (Info, Health, CatNodes must run concurrently): %v", err)
+	}
+	if shardsCalls.Load() != 0 {
+		t.Fatalf("expected /_cat/shards to be skipped on green 0-unassigned cluster, got %d calls", shardsCalls.Load())
+	}
+	if rep.ExitCode != exitcode.OK || rep.Summary.ActiveShards != 30000 {
+		t.Fatalf("unexpected report: %+v", rep)
 	}
 }

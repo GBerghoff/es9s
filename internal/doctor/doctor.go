@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/exitcode"
@@ -61,32 +62,68 @@ type unassignedGroup struct {
 	Count       int
 }
 
+func shouldFetchDoctorShards(health *client.ClusterHealth) bool {
+	if health == nil {
+		return false
+	}
+	return health.UnassignedShards > 0 ||
+		strings.EqualFold(health.Status, "red") ||
+		strings.EqualFold(health.Status, "yellow")
+}
+
 // Diagnose inspects cluster health, node resources, and unassigned shards to produce a Report.
 func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	if c == nil {
 		return nil, errors.New("cluster client is nil")
 	}
-	info, err := c.Info(ctx)
-	if err != nil {
-		if client.IsHTTPForbidden(err) {
+
+	var (
+		info      *client.ClusterInfo
+		infoErr   error
+		health    *client.ClusterHealth
+		healthErr error
+		nodes     []client.NodeInfo
+		nodesErr  error
+		wg        sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		info, infoErr = c.Info(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		health, healthErr = c.Health(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		nodes, nodesErr = c.CatNodes(ctx)
+	}()
+	wg.Wait()
+
+	if infoErr != nil {
+		if client.IsHTTPForbidden(infoErr) {
 			info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
 		} else {
-			return nil, err
+			return nil, infoErr
 		}
 	}
-	health, err := c.Health(ctx)
-	if err != nil {
-		return nil, err
+	if healthErr != nil {
+		return nil, healthErr
 	}
-
-	nodes, nodesErr := c.CatNodes(ctx)
 	if nodesErr != nil && exitcode.CodeOf(nodesErr) == exitcode.Connection {
 		return nil, nodesErr
 	}
 
-	shards, shardsErr := c.CatShards(ctx, "")
-	if shardsErr != nil && exitcode.CodeOf(shardsErr) == exitcode.Connection {
-		return nil, shardsErr
+	var (
+		shards    []client.ShardInfo
+		shardsErr error
+	)
+	if shouldFetchDoctorShards(health) {
+		shards, shardsErr = c.CatShards(ctx, "")
+		if shardsErr != nil && exitcode.CodeOf(shardsErr) == exitcode.Connection {
+			return nil, shardsErr
+		}
 	}
 
 	return DiagnoseSnapshot(ctx, c, Snapshot{
