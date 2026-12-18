@@ -15,7 +15,7 @@ license: MIT
    - Linux / macOS (rootless shell): `curl -fsSL https://raw.githubusercontent.com/GBerghoff/es9s/main/install.sh | INSTALL_DIR="$HOME/.local/bin" sh`
    - Windows PowerShell: `irm https://raw.githubusercontent.com/GBerghoff/es9s/main/install.ps1 | iex`
    - Go (`1.26+`): `CGO_ENABLED=0 go install github.com/GBerghoff/es9s/cmd/es9s@latest`
-2. Inspect saved clusters with `es9s profile list --json`, then switch targets with `-P <profile>` (`--profile`). Connection flags (`--url`, `-u`/`--user`, `-p`/`--password`, `--api-key`, `--bearer`, `--cacert`, `-k`/`--insecure`, `--timeout`, `--config`) and env vars (`ES9S_URL`, `ES_URL`, `ELASTICSEARCH_URL`, `OPENSEARCH_URL`, `ES_API_KEY`, `OPENSEARCH_API_KEY`, `ES_BEARER_TOKEN`, `ES_CACERT`, `ES_INSECURE`) override profiles. Overriding `--url` to a different host without `-P` does not inherit `active_profile` credentials.
+2. Inspect saved clusters with `es9s profile list --json`, then switch targets with `-P <profile>` (`--profile`). Connection flags (`--url`, `--cloud-id`, `-u`/`--user`, `-p`/`--password`, `--password-stdin`, `--api-key`, `--api-key-stdin`, `--bearer`, `--bearer-stdin`, `--aws-sigv4`, `--aws-region`, `--aws-service`, `--aws-profile`, `--cacert`, `--cert`, `--key`, `-H`/`--header`, `-k`/`--insecure`, `--timeout`, `--config`) and env vars (`ES9S_URL`, `ES_URL`, `ELASTICSEARCH_URL`, `OPENSEARCH_URL`, `ELASTIC_CLOUD_ID`, `ES_API_KEY`, `OPENSEARCH_API_KEY`, `ES_BEARER_TOKEN`, `ES9S_AWS_SIGV4`, `ES_CACERT`, `ES9S_CERT`, `ES9S_KEY`, `ES_INSECURE`) override profiles. Overriding `--url` to a different host without `-P` does not inherit `active_profile` credentials.
 3. Always pass `--json` explicitly when parsing JSON (protects against PTY-backed agent runners; `--short` emits plain text, so never pipe `--short` to `jq`). Keep JSON stdout separate from stderr (never `2>&1`). Never run bare `es9s` without a subcommand in a non-interactive shell.
 4. `es9s doctor` exits `1` on yellow/warning clusters and `2` on red/critical clusters while still writing valid JSON to stdout; handle non-zero exit codes in `&&` or `set -e` pipelines.
 5. On Windows PowerShell or complex JSON payloads, pipe stdin with `-d -` (`'{"query":...}' | es9s ... -d -`) or pass `-d @file.json` (UTF-8 BOM is stripped automatically).
@@ -36,8 +36,9 @@ license: MIT
 | Inspect flattened mappings (includes vector dims `dense_vector[64]`) | `es9s inspect <idx> --mappings --json` |
 | Inspect summary, mappings, settings, and N samples (`0` skips search; `--raw`) | `es9s inspect <idx> --sample 3 --json` |
 | Run a bounded Lucene or Query DSL search (`--size 0` for pure `aggs`) | `es9s query [idx] -q 'status:500' --size 10 --sort '@timestamp:desc' --json` |
-| Run Elasticsearch ES\|QL query (read-safe POST) | `es9s req POST /_query -d @esql.json --json` |
-| Run OpenSearch PPL or SQL query (read-safe POST) | `es9s req POST /_plugins/_ppl -d @ppl.json --json` |
+| Run Elasticsearch ES\|QL query (tabular or JSON, no quote-escaping) | `es9s query --esql 'FROM idx \| STATS c=COUNT(*) BY status' --json` |
+| Run OpenSearch PPL query (tabular or JSON) | `es9s query --ppl 'source=idx \| stats count() by status' --json` |
+| Send arbitrary read-safe REST call with vector compaction | `es9s req GET /_nodes/stats --compact --json` |
 
 ## --json Shapes by Command
 
@@ -51,8 +52,8 @@ license: MIT
 - **`nodes`:** `[{name, ip, role, master, cpu_percent, load_1m, heap_percent, ram_percent, disk_used_percent, disk_avail_bytes, disk_total_bytes, shard_count}]`. With `--thread-pools`: `[{node_name, name, active, queue, rejected, completed, size}]` (`--active` keeps pools where `active > 0 || queue > 0 || rejected > 0`). With `--hot-threads`: `{sections: [{node?, header, body}]}`. Combining `--thread-pools --hot-threads`: `{nodes, thread_pools, hot_threads}`.
 - **`explain`:** `{flavor, raw, diagnosis}` (`diagnosis` uses `findings[]` schema; `SHARD_ASSIGNED` if shard is already started).
 - **`inspect`:** `{index, summary?, mappings?: [{path, type, subfields?}], settings?, sample_docs?, total_hits?, warnings?, sample_warning?}`.
-- **`query`:** `{took, timed_out, total_hits, total_relation, hits: [{_index, _id, _score?, _source?, fields?}], aggregations?, shards?: {total, successful, skipped?, failed, failures}}` (`shards` included when `failed > 0`).
-- **`req`:** Valid JSON response bodies (2xx or 4xx/5xx) pass through verbatim with 64-bit integer precision preserved; non-JSON text bodies emit `{status_code, body}`; empty 2xx bodies (`HEAD`) emit `{method, path, status_code, duration_ms, headers}`.
+- **`query`:** `{took, timed_out, total_hits, total_relation, hits: [{_index, _id, _score?, _source?, fields?}], aggregations?, shards?: {total, successful, skipped?, failed, failures}}` (`shards` included when `failed > 0`). With `--esql` or `--ppl`: `{dialect, took?, columns: [{name, type}], rows: [[...]], row_count, total_rows?, truncated?}`.
+- **`req`:** Valid JSON response bodies (2xx or 4xx/5xx) pass through verbatim with 64-bit integer precision preserved (`--compact` / `-c` collapses `>32`-element numeric vectors to `"[<numeric_array len=N>]"` while preserving valid JSON); non-JSON text bodies emit `{status_code, body}`; empty 2xx bodies (`HEAD`) emit `{method, path, status_code, duration_ms, headers}`.
 
 ## Exit Codes
 
@@ -67,6 +68,6 @@ license: MIT
 
 1. Start with `es9s doctor --short --no-color` or `es9s doctor --json` instead of pulling `/_cluster/state`.
 2. Check schemas with `es9s inspect <index> --mappings --json` first so field names, `.keyword` subfields, and vector dimensions (`dense_vector[N]` / `knn_vector[N]`) are exact before running `query`. Cross-index schema conflicts show as `type1|type2` with a warning.
-3. Keep `--size` small (`5` to `20`, or `--size 0` for aggregation-only queries) and use `--fields` to project needed fields; numeric vector arrays (`>32` elements) collapse to `[<numeric_array len=N>]` unless `--raw` is passed.
+3. Keep `--size` small (`5` to `20`, or `--size 0` for aggregation-only queries) and use `--fields` to project needed fields; numeric vector arrays (`>32` elements) collapse to `[<numeric_array len=N>]` unless `--raw` is passed. Always pass `--compact` on `es9s req` when querying endpoints that may return embeddings or large numeric arrays.
 4. Scope `es9s nodes --hot-threads` with `--node <name>` on multi-node clusters to avoid dumping stack traces from every node.
 5. Never pass `--allow-write` to `es9s req` without explicit confirmation from the user. Credentials in URLs, headers, and errors redact as `[REDACTED]`.
