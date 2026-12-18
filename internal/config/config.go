@@ -33,7 +33,8 @@ const (
 	// MaxStdinSecretBytes bounds secret payloads read via --password-stdin, --api-key-stdin, or --bearer-stdin.
 	MaxStdinSecretBytes = 64 << 10
 
-	maxSymlinkHops = 40
+	maxConfigFileBytes = 4 << 20
+	maxSymlinkHops     = 40
 )
 
 // File represents the YAML configuration stored at ~/.config/es9s/config.yaml.
@@ -174,26 +175,85 @@ func DefaultPathFromEnv(env func(string) string) (string, error) {
 	return filepath.Join(home, ".config", "es9s", "config.yaml"), nil
 }
 
+func readBoundedFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfigFileBytes {
+		return nil, fmt.Errorf("file exceeds %d MiB limit", maxConfigFileBytes>>20)
+	}
+	return data, nil
+}
+
 // Load reads the YAML config file at path. If path does not exist, an empty File is returned.
 func Load(path string) (*File, error) {
-	data, err := os.ReadFile(path)
+	data, err := readBoundedFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &File{Profiles: map[string]Profile{}}, nil
 		}
-		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("read config %s", path), err)
+		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("read config %s", redact.SanitizeInline(path)), err)
 	}
 
 	var f File
-	if len(strings.TrimSpace(string(data))) > 0 {
+	if len(bytes.TrimSpace(data)) > 0 {
 		if err := yaml.Unmarshal(data, &f); err != nil {
-			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("parse config %s", path), err)
+			safeErr := scrubYAMLUnmarshalError(err, &f)
+			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("parse config %s", redact.SanitizeInline(path)), safeErr)
 		}
 	}
 	if f.Profiles == nil {
 		f.Profiles = map[string]Profile{}
 	}
 	return &f, nil
+}
+
+func scrubYAMLUnmarshalError(err error, partial *File) error {
+	var secrets []string
+	if partial != nil {
+		for _, p := range partial.Profiles {
+			secrets = append(secrets, p.Password, p.APIKey, p.Bearer)
+			for _, hv := range p.Headers {
+				secrets = append(secrets, hv, strings.TrimSpace(hv))
+			}
+		}
+	}
+	msg := redactBacktickScalars(err.Error())
+	msg = redact.SanitizeInline(redact.ScrubSecrets(msg, secrets...))
+	return errors.New(msg)
+}
+
+func redactBacktickScalars(s string) string {
+	if !strings.Contains(s, "`") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for {
+		openIdx := strings.IndexByte(s, '`')
+		if openIdx < 0 {
+			b.WriteString(s)
+			break
+		}
+		closeIdx := strings.IndexByte(s[openIdx+1:], '`')
+		if closeIdx < 0 {
+			b.WriteString(s[:openIdx+1])
+			b.WriteString(redact.RedactedValue)
+			break
+		}
+		b.WriteString(s[:openIdx+1])
+		b.WriteString(redact.RedactedValue)
+		b.WriteByte('`')
+		s = s[openIdx+1+closeIdx+1:]
+	}
+	return b.String()
 }
 
 // resolveWriteTarget preserves symlinks (including multi-hop chains whose final target
@@ -307,42 +367,106 @@ func ParseCloudID(raw string) (string, error) {
 		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed base64 payload", nil)
 	}
 
+	if hasControlBytes(string(decoded)) {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: payload contains control characters", nil)
+	}
 	parts := strings.Split(string(decoded), "$")
 	if len(parts) < 2 {
 		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: missing Elasticsearch endpoint segment", nil)
 	}
 	domain := strings.TrimSpace(parts[0])
 	esUUID := strings.TrimSpace(parts[1])
-	if domain == "" || esUUID == "" || hasInvalidCloudHostChars(domain) || hasInvalidCloudHostChars(esUUID) || strings.Contains(esUUID, ":") {
-		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed domain or Elasticsearch UUID", nil)
+	if !isValidCloudESUUID(esUUID) {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed Elasticsearch UUID", nil)
 	}
 
-	hostPort := esUUID + "." + domain + ":443"
+	domainHost := domain
+	port := "443"
 	if strings.Contains(domain, ":") {
+		if strings.ContainsAny(domain, "[]") || strings.Count(domain, ":") != 1 {
+			return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed domain host:port", nil)
+		}
 		h, p, serr := net.SplitHostPort(domain)
-		if serr != nil || h == "" || p == "" {
+		if serr != nil || h == "" || p == "" || !isAllASCIIDigits(p) {
 			return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed domain host:port", nil)
 		}
 		portNum, perr := strconv.Atoi(p)
 		if perr != nil || portNum < 1 || portNum > 65535 {
 			return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: invalid port in domain", nil)
 		}
-		hostPort = esUUID + "." + h + ":" + p
+		domainHost = h
+		port = p
+	}
+	if !isValidCloudDomainHost(domainHost) || len(esUUID)+1+len(domainHost) > 253 {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed domain", nil)
 	}
 
-	constructed := "https://" + hostPort
+	constructed := "https://" + esUUID + "." + domainHost + ":" + port
 	u, uerr := url.Parse(constructed)
-	if uerr != nil || u.Hostname() == "" {
+	if uerr != nil || !strings.EqualFold(u.Hostname(), esUUID+"."+domainHost) {
 		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: constructed URL is invalid", nil)
 	}
 	return constructed, nil
 }
 
-func hasInvalidCloudHostChars(s string) bool {
-	if hasControlBytes(s) {
-		return true
+func isValidCloudESUUID(s string) bool {
+	return isValidASCIIDNSLabel(s) && !isAllASCIIDigits(s)
+}
+
+func isValidCloudDomainHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
 	}
-	return strings.ContainsAny(s, " \t/?#@\\")
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, lbl := range labels {
+		if !isValidASCIIDNSLabel(lbl) {
+			return false
+		}
+	}
+	tld := labels[len(labels)-1]
+	return len(tld) >= 2 && isAllASCIIAlpha(tld)
+}
+
+func isValidASCIIDNSLabel(s string) bool {
+	if s == "" || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllASCIIAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 func hasControlBytes(s string) bool {
@@ -1053,7 +1177,7 @@ func ResolveAWSTarget(res *Resolved, env func(string) string) error {
 
 // LookupAWSConfigRegion reads the region setting for profileName from an ~/.aws/config INI file.
 func LookupAWSConfigRegion(configPath, profileName string) string {
-	data, err := os.ReadFile(configPath)
+	data, err := readBoundedFile(configPath)
 	if err != nil {
 		return ""
 	}
@@ -1150,6 +1274,27 @@ var forbiddenBasePathSuffixes = []string{
 	"/_delete_by_query",
 	"/_update_by_query",
 	"/_reindex",
+	"/_flush",
+	"/_refresh",
+	"/_synced_flush",
+	"/_flush/synced",
+	"/_forcemerge",
+	"/_cache/clear",
+	"/_search/scroll",
+}
+
+func normalizeBaseURLPath(rawPath string) string {
+	parts := strings.Split(strings.ToLower(rawPath), "/")
+	segs := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			segs = append(segs, p)
+		}
+	}
+	if len(segs) == 0 {
+		return ""
+	}
+	return "/" + strings.Join(segs, "/")
 }
 
 func validateResolvedURL(res *Resolved) error {
@@ -1173,11 +1318,14 @@ func validateResolvedURL(res *Resolved) error {
 	if u.User != nil {
 		u.User = nil
 	}
-	cleanPath := strings.ToLower(strings.TrimRight(u.Path, "/"))
+	cleanPath := normalizeBaseURLPath(u.Path)
 	for _, suf := range forbiddenBasePathSuffixes {
 		if strings.HasSuffix(cleanPath, suf) {
 			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q cannot end with endpoint suffix %q", redact.SanitizeInline(u.Path), suf), nil)
 		}
+	}
+	if strings.Contains(cleanPath+"/", "/_search/scroll/") {
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q cannot target scroll endpoint", redact.SanitizeInline(u.Path)), nil)
 	}
 	for _, seg := range strings.Split(u.Path, "/") {
 		unesc, uerr := url.PathUnescape(seg)

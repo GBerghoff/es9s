@@ -2,7 +2,10 @@
 package client
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 
@@ -53,6 +56,8 @@ var safePostThreeClusterEndpoints = map[string]bool{
 	"_plugins/_ppl/_explain":      true,
 	"_opendistro/_sql/_explain":   true,
 	"_opendistro/_ppl/_explain":   true,
+	"_plugins/_ism/explain":       true,
+	"_opendistro/_ism/explain":    true,
 }
 
 var safePostThreeTargetOps = map[string]bool{
@@ -71,6 +76,7 @@ var blockedGetEndpoints = map[string]bool{
 var blockedGetTwoSegs = map[string]bool{
 	"_cache/clear":   true,
 	"_search/scroll": true,
+	"_flush/synced":  true,
 }
 
 // IsReadOnlyRequest reports whether an HTTP method and path are safe in read-only mode.
@@ -228,6 +234,10 @@ func isSafePostSegments(segs []string) bool {
 		}
 		return segs[1] == "_explain" && segs[2] != ""
 	case 4:
+		prefix3 := segs[0] + "/" + segs[1] + "/" + segs[2]
+		if (prefix3 == "_plugins/_ism/explain" || prefix3 == "_opendistro/_ism/explain") && validTarget(segs[3]) {
+			return true
+		}
 		return validTarget(segs[0]) && segs[1] != "" && segs[2] != "" && segs[3] == "_explain"
 	default:
 		return false
@@ -247,4 +257,218 @@ func CheckWriteGuard(method, rawPath string, allowWrite bool) error {
 		fmt.Sprintf("read-only mode blocked %s %s (pass --allow-write to allow mutations)", m, safePath),
 		nil,
 	)
+}
+
+// CheckWriteGuardWithBody enforces CheckWriteGuard and additionally inspects
+// SQL execution POST payloads (`/_sql`, `/_plugins/_sql`, `/_opendistro/_sql`)
+// to block mutating SQL statements (such as OpenSearch `DELETE FROM ...`) when allowWrite is false.
+func CheckWriteGuardWithBody(method, rawPath string, body []byte, allowWrite bool) error {
+	if err := CheckWriteGuard(method, rawPath, allowWrite); err != nil {
+		return err
+	}
+	if allowWrite || !strings.EqualFold(strings.TrimSpace(method), "POST") {
+		return nil
+	}
+	if !isSQLExecEndpoint(rawPath) {
+		return nil
+	}
+	if isSafeReadOnlySQLBody(body) {
+		return nil
+	}
+	m := redact.SanitizeInline(strings.ToUpper(strings.TrimSpace(method)))
+	safePath := redact.SanitizeInline(redact.URL(rawPath))
+	return exitcode.New(
+		exitcode.BadRequest,
+		fmt.Sprintf("read-only mode blocked mutating SQL query on %s %s (pass --allow-write to allow mutations)", m, safePath),
+		nil,
+	)
+}
+
+func isSQLExecEndpoint(rawPath string) bool {
+	p := strings.TrimSpace(rawPath)
+	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
+		p = p[:qIdx]
+	}
+	segs, ok := parseAndValidateSegments(p)
+	if !ok {
+		return false
+	}
+	switch len(segs) {
+	case 1:
+		return segs[0] == "_sql"
+	case 2:
+		two := segs[0] + "/" + segs[1]
+		return two == "_plugins/_sql" || two == "_opendistro/_sql"
+	default:
+		return false
+	}
+}
+
+func isSafeReadOnlySQLBody(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return false
+	}
+
+	queryKeys := 0
+	hasCursor := false
+	for dec.More() {
+		kTok, kerr := dec.Token()
+		if kerr != nil {
+			return false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return false
+		}
+		var rawVal json.RawMessage
+		if verr := dec.Decode(&rawVal); verr != nil {
+			return false
+		}
+		switch {
+		case strings.EqualFold(key, "query"):
+			queryKeys++
+			if queryKeys > 1 {
+				return false
+			}
+			var q string
+			if uerr := json.Unmarshal(rawVal, &q); uerr != nil || !isReadOnlySQLQuery(q) {
+				return false
+			}
+		case strings.EqualFold(key, "cursor"):
+			var cur string
+			if uerr := json.Unmarshal(rawVal, &cur); uerr == nil && strings.TrimSpace(cur) != "" {
+				hasCursor = true
+			}
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return queryKeys == 1 || (queryKeys == 0 && hasCursor)
+}
+
+func isReadOnlySQLQuery(sql string) bool {
+	pos, ok := skipSQLTrivia(sql, 0, true)
+	if !ok || pos >= len(sql) || !isASCIIAlpha(sql[pos]) {
+		return false
+	}
+	end := pos + 1
+	for end < len(sql) && isSQLIdentByte(sql[end]) {
+		end++
+	}
+	switch strings.ToUpper(sql[pos:end]) {
+	case "SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "WITH":
+	default:
+		return false
+	}
+	return isSingleSQLStatement(sql, end)
+}
+
+func skipSQLTrivia(s string, i int, allowOpenParen bool) (int, bool) {
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (allowOpenParen && c == '(') {
+			i++
+			continue
+		}
+		if strings.HasPrefix(s[i:], "--") {
+			nl := strings.IndexByte(s[i+2:], '\n')
+			if nl < 0 {
+				return len(s), true
+			}
+			i += 2 + nl + 1
+			continue
+		}
+		if strings.HasPrefix(s[i:], "/*") {
+			if i+2 < len(s) && s[i+2] == '!' {
+				return 0, false
+			}
+			closeIdx := strings.Index(s[i+2:], "*/")
+			if closeIdx < 0 {
+				return 0, false
+			}
+			i += 2 + closeIdx + 2
+			continue
+		}
+		break
+	}
+	return i, true
+}
+
+func isSingleSQLStatement(s string, i int) bool {
+	for i < len(s) {
+		next, ok := skipSQLTrivia(s, i, false)
+		if !ok {
+			return false
+		}
+		i = next
+		if i >= len(s) {
+			return true
+		}
+		switch s[i] {
+		case '\'', '"', '`':
+			endQuote, qok := skipSQLQuoted(s, i)
+			if !qok {
+				return false
+			}
+			i = endQuote
+		case ';':
+			for i < len(s) && s[i] == ';' {
+				rest, rok := skipSQLTrivia(s, i+1, false)
+				if !rok {
+					return false
+				}
+				i = rest
+			}
+			return i >= len(s)
+		default:
+			i++
+		}
+	}
+	return true
+}
+
+func skipSQLQuoted(s string, start int) (int, bool) {
+	quote := s[start]
+	i := start + 1
+	for i < len(s) {
+		if s[i] == '\\' && quote != '`' {
+			i += 2
+			continue
+		}
+		if s[i] == quote {
+			if i+1 < len(s) && s[i+1] == quote {
+				i += 2
+				continue
+			}
+			return i + 1, true
+		}
+		i++
+	}
+	return 0, false
+}
+
+func isASCIIAlpha(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isSQLIdentByte(c byte) bool {
+	return isASCIIAlpha(c) || (c >= '0' && c <= '9') || c == '_' || c == '$'
 }

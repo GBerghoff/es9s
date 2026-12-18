@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,15 +11,23 @@ import (
 	"time"
 
 	"github.com/GBerghoff/es9s/internal/config"
+	"github.com/GBerghoff/es9s/internal/exitcode"
 )
 
 func TestLifecycleErrorsElasticsearchILM(t *testing.T) {
-	var gotQuery string
+	var gotPath, gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/_ilm/explain" {
+		if r.URL.Path == "/_ilm/explain" {
+			// Real Elasticsearch 8.17 returns 405 Method Not Allowed when <target> is omitted!
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = w.Write([]byte(`{"error":"Incorrect HTTP method for uri [/_ilm/explain?only_errors=true] and method [GET], allowed: [POST]"}`))
+			return
+		}
+		if r.URL.Path != "/_all/_ilm/explain" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -79,8 +88,8 @@ func TestLifecycleErrorsElasticsearchILM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LifecycleErrors failed: %v", err)
 	}
-	if gotQuery != "only_errors=true" {
-		t.Fatalf("expected query only_errors=true, got %q", gotQuery)
+	if gotPath != "/_all/_ilm/explain" || gotQuery != "only_errors=true" {
+		t.Fatalf("expected GET /_all/_ilm/explain?only_errors=true, got path=%q query=%q", gotPath, gotQuery)
 	}
 	if len(errs) != 2 {
 		t.Fatalf("expected 2 lifecycle errors, got %+v", errs)
@@ -315,5 +324,199 @@ func TestSnapshotsReposAndSLM(t *testing.T) {
 	slm, err := c.SLMStatus(context.Background())
 	if err != nil || slm == nil || slm.OperationMode != "RUNNING" {
 		t.Fatalf("expected SLM RUNNING, got err=%v slm=%+v", err, slm)
+	}
+
+	// _all, *, glob patterns, and comma-lists populate Repository even when _cat/snapshots omits "repository"!
+	for _, target := range []string{"_all", "*", "s3-*", "s3-prod,remote-url"} {
+		snaps, serr := c.Snapshots(context.Background(), target)
+		if serr != nil {
+			t.Fatalf("Snapshots(%q) failed: %v", target, serr)
+		}
+		if target == "s3-*" && len(snaps) != 2 {
+			t.Fatalf("Snapshots(%q) expected 2 s3-prod snapshots, got %+v", target, snaps)
+		}
+		if target != "s3-*" && len(snaps) != 3 {
+			t.Fatalf("Snapshots(%q) expected 3 snapshots, got %+v", target, snaps)
+		}
+		for _, s := range snaps {
+			if s.Repository == "" {
+				t.Fatalf("Snapshots(%q) returned empty Repository on %+v", target, s)
+			}
+		}
+	}
+}
+
+func TestLifecycleILMLegacy404FallbackAndOpenSearch212Variants(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Legacy mock server returning 404 on /_all/_ilm/explain falls back cleanly to /_ilm/explain?only_errors=true.
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_ilm/explain" && r.URL.RawQuery == "only_errors=true" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"indices":{"idx-1":{"managed":true,"policy":"p1","phase":"hot","action":"rollover","step":"ERROR","step_info":{"type":"illegal_state_exception","reason":"boom"}}}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer legacySrv.Close()
+
+	cLegacy, err := New(config.Resolved{URL: legacySrv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cLegacy.Close()
+	legacyErrs, err := cLegacy.LifecycleErrors(ctx)
+	if err != nil || len(legacyErrs) != 1 || legacyErrs[0].Index != "idx-1" {
+		t.Fatalf("expected legacy /_ilm/explain 404 fallback to succeed, got errs=%+v err=%v", legacyErrs, err)
+	}
+
+	// 2. OpenSearch Security 403 on /_all/_ilm/explain + OpenSearch 2.12+ POST /_plugins/_ism/explain {"filter":{"failed":true}}
+	// + ISM JSON schema variants (step.status="failed" and enabled=false with cause/fail/missing).
+	var postISMCalls, getISMCalls atomic.Int32
+	var gotPostBody string
+	os212Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/_all/_ilm/explain":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"no permissions for [indices:data/read/ilm/explain]"}}`))
+		case r.URL.Path == "/_plugins/_ism/explain" && r.Method == http.MethodPost:
+			postISMCalls.Add(1)
+			b, _ := io.ReadAll(r.Body)
+			gotPostBody = string(b)
+			_, _ = w.Write([]byte(`{
+				"logs-step-status": {
+					"policy_id": "ism-logs",
+					"state": {"name": "warm"},
+					"action": {"name": "replica_count"},
+					"step": {"name": "attempt_set_replicas", "status": "failed"},
+					"info": {"message": "Failed to set number_of_replicas"}
+				},
+				"logs-disabled-cause": {
+					"index.plugins.index_state_management.policy_id": "ism-logs",
+					"enabled": false,
+					"state": {"name": "delete"},
+					"info": {"message": "Job disabled", "cause": "Snapshot in progress"}
+				},
+				"logs-disabled-missing": {
+					"policy_id": "ism-missing",
+					"enabled": false,
+					"info": {"message": "Policy [ism-missing] is missing"}
+				},
+				"logs-disabled-completed": {
+					"policy_id": "ism-done",
+					"enabled": false,
+					"info": {"message": "Successfully completed policy execution"}
+				},
+				"total_managed_indices": 4
+			}`))
+		case r.URL.Path == "/_plugins/_ism/explain" && r.Method == http.MethodGet:
+			getISMCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer os212Srv.Close()
+
+	cOS212, err := New(config.Resolved{URL: os212Srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cOS212.Close()
+
+	osErrs, err := cOS212.LifecycleErrors(ctx)
+	if err != nil {
+		t.Fatalf("expected OpenSearch Security 403 on ILM to fall through to POST ISM explain, got err=%v", err)
+	}
+	if postISMCalls.Load() != 1 || getISMCalls.Load() != 0 || gotPostBody != `{"filter":{"failed":true}}` {
+		t.Fatalf("expected 1 POST /_plugins/_ism/explain with filter body and 0 GETs, post=%d get=%d body=%q",
+			postISMCalls.Load(), getISMCalls.Load(), gotPostBody)
+	}
+	if len(osErrs) != 3 {
+		t.Fatalf("expected 3 failed ISM entries (excluding completed disabled index), got %d: %+v", len(osErrs), osErrs)
+	}
+	if osErrs[0].Index != "logs-disabled-cause" || !strings.Contains(osErrs[0].Reason, "Snapshot in progress") {
+		t.Fatalf("unexpected disabled-cause entry: %+v", osErrs[0])
+	}
+	if osErrs[1].Index != "logs-disabled-missing" || !strings.Contains(osErrs[1].Reason, "missing") {
+		t.Fatalf("unexpected disabled-missing entry: %+v", osErrs[1])
+	}
+	if osErrs[2].Index != "logs-step-status" || osErrs[2].Action != "replica_count" {
+		t.Fatalf("unexpected step.status=failed entry: %+v", osErrs[2])
+	}
+
+	// 3. OpenSearch < 2.12 rejecting POST /_plugins/_ism/explain with 405 falls back to GET /_plugins/_ism/explain.
+	osLegacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/_plugins/_ism/explain" {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			_, _ = w.Write([]byte(`{"idx-get":{"policy_id":"p-get","info":{"failed":true,"message":"failed via GET"}}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer osLegacySrv.Close()
+
+	cOSLegacy, err := New(config.Resolved{URL: osLegacySrv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cOSLegacy.Close()
+	getFallbackErrs, err := cOSLegacy.LifecycleErrorsForFlavor(ctx, FlavorOpenSearch)
+	if err != nil || len(getFallbackErrs) != 1 || getFallbackErrs[0].Index != "idx-get" {
+		t.Fatalf("expected 405 on POST ISM to fall back to GET ISM, got errs=%+v err=%v", getFallbackErrs, err)
+	}
+
+	// 4. OpenSearch Serverless HTTP 410 Gone treated as unsupported; real ES 403 preserved when ISM absent; 0-repo Snapshots("_all") skips _cat/snapshots/_all.
+	var catSnapAllCalls atomic.Int32
+	aossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_snapshot":
+			_, _ = w.Write([]byte(`{}`))
+		case "/_cat/snapshots/_all":
+			catSnapAllCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusGone)
+		}
+	}))
+	defer aossSrv.Close()
+
+	cAOSS, err := New(config.Resolved{URL: aossSrv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cAOSS.Close()
+
+	if goneErrs, gerr := cAOSS.LifecycleErrors(ctx); gerr != nil || len(goneErrs) != 0 {
+		t.Fatalf("expected HTTP 410 Gone to return empty errors, got errs=%+v err=%v", goneErrs, gerr)
+	}
+	if slmGone, serr := cAOSS.SLMStatus(ctx); serr != nil || slmGone != nil {
+		t.Fatalf("expected HTTP 410 Gone on SLMStatus to return (nil, nil), got slm=%+v err=%v", slmGone, serr)
+	}
+	if emptySnaps, serr := cAOSS.Snapshots(ctx, "_all"); serr != nil || emptySnaps == nil || len(emptySnaps) != 0 || catSnapAllCalls.Load() != 0 {
+		t.Fatalf("expected 0-repo Snapshots(_all) to return [] without calling /_cat/snapshots/_all, calls=%d snaps=%v err=%v",
+			catSnapAllCalls.Load(), emptySnaps, serr)
+	}
+
+	// Real ES returning 403 on /_all/_ilm/explain and 404 on ISM preserves exitcode.Auth (403).
+	es403Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_all/_ilm/explain" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"forbidden"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer es403Srv.Close()
+	cES403, _ := New(config.Resolved{URL: es403Srv.URL, Timeout: 5 * time.Second})
+	defer cES403.Close()
+	if _, ferr := cES403.LifecycleErrors(ctx); exitcode.CodeOf(ferr) != exitcode.Auth || !IsHTTPForbidden(ferr) {
+		t.Fatalf("expected ES 403 to be preserved when ISM endpoints do not exist, got %v", ferr)
 	}
 }

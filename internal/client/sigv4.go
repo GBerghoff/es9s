@@ -5,7 +5,9 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +24,10 @@ import (
 const sigv4Algorithm = "AWS4-HMAC-SHA256"
 
 const upperHexDigits = "0123456789ABCDEF"
+
+const maxCredentialsFileBytes = 4 << 20
+
+var errCredentialsFileTooLarge = errors.New("AWS credentials file exceeds 4 MiB limit")
 
 // AWSCredentials holds resolved static or temporary AWS IAM credentials for SigV4 signing.
 type AWSCredentials struct {
@@ -79,7 +85,11 @@ func resolveAWSCredentials(cfg config.Resolved, env func(string) string) (AWSCre
 	}
 
 	if credsPath != "" {
-		if creds, ok, err := loadAWSSharedCredentials(credsPath, profName); err == nil && ok {
+		creds, ok, err := loadAWSSharedCredentials(credsPath, profName)
+		if errors.Is(err, errCredentialsFileTooLarge) {
+			return AWSCredentials{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("read AWS credentials file %s", credsPath), err)
+		}
+		if err == nil && ok {
 			return creds, nil
 		}
 	}
@@ -92,9 +102,18 @@ func resolveAWSCredentials(cfg config.Resolved, env func(string) string) (AWSCre
 }
 
 func loadAWSSharedCredentials(path, profileName string) (AWSCredentials, bool, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return AWSCredentials{}, false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxCredentialsFileBytes+1))
+	if err != nil {
+		return AWSCredentials{}, false, err
+	}
+	if len(data) > maxCredentialsFileBytes {
+		return AWSCredentials{}, false, errCredentialsFileTooLarge
 	}
 	if profileName == "" {
 		profileName = "default"

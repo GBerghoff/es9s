@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"path"
 	"sort"
 	"strings"
 
@@ -71,7 +72,7 @@ type SLMInfo struct {
 
 func isUnsupportedStatus(status int) bool {
 	switch status {
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusGone, http.StatusNotImplemented:
 		return true
 	default:
 		return false
@@ -83,7 +84,7 @@ func isEmptyJSONPayload(body []byte) bool {
 	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("null"))
 }
 
-// LifecycleErrors queries Elasticsearch ILM (`/_ilm/explain?only_errors=true`) or OpenSearch ISM
+// LifecycleErrors queries Elasticsearch ILM (`/_all/_ilm/explain?only_errors=true`) or OpenSearch ISM
 // (`/_plugins/_ism/explain`, fallback `/_opendistro/_ism/explain`) for indices stuck in lifecycle errors.
 func (c *Client) LifecycleErrors(ctx context.Context) ([]LifecycleError, error) {
 	return c.LifecycleErrorsForFlavor(ctx, FlavorUnknown)
@@ -97,6 +98,15 @@ func (c *Client) LifecycleErrorsForFlavor(ctx context.Context, flavor Flavor) ([
 
 	errs, matchedILM, err := c.fetchILMErrors(ctx)
 	if err != nil {
+		if flavor == FlavorUnknown && IsHTTPForbidden(err) {
+			ismErrs, matchedISM, ismErr := c.fetchISMErrorsWithMatch(ctx)
+			if ismErr == nil && matchedISM {
+				return ismErrs, nil
+			}
+			if ismErr != nil && !IsHTTPForbidden(ismErr) {
+				return nil, ismErr
+			}
+		}
 		return nil, err
 	}
 	if matchedILM || flavor == FlavorElasticsearch {
@@ -106,10 +116,18 @@ func (c *Client) LifecycleErrorsForFlavor(ctx context.Context, flavor Flavor) ([
 }
 
 func (c *Client) fetchILMErrors(ctx context.Context) ([]LifecycleError, bool, error) {
-	const reqPath = "/_ilm/explain?only_errors=true"
+	reqPath := "/_all/_ilm/explain?only_errors=true"
 	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
 	if err != nil {
 		return nil, false, err
+	}
+	if status == http.StatusNotFound {
+		const legacyPath = "/_ilm/explain?only_errors=true"
+		lStatus, _, lBytes, _, lErr := c.doHTTP(ctx, "GET", legacyPath, nil)
+		if lErr != nil {
+			return nil, false, lErr
+		}
+		reqPath, status, respBytes = legacyPath, lStatus, lBytes
 	}
 	if isUnsupportedStatus(status) {
 		return []LifecycleError{}, false, nil
@@ -198,28 +216,44 @@ func (c *Client) convertILMEntry(keyName string, entry ilmIndexEntry) (Lifecycle
 	}, true
 }
 
+type ismExplainAttempt struct {
+	method string
+	path   string
+	body   []byte
+}
+
 func (c *Client) fetchISMErrors(ctx context.Context) ([]LifecycleError, error) {
-	paths := []string{"/_plugins/_ism/explain", "/_opendistro/_ism/explain"}
-	for _, reqPath := range paths {
-		status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	errs, _, err := c.fetchISMErrorsWithMatch(ctx)
+	return errs, err
+}
+
+func (c *Client) fetchISMErrorsWithMatch(ctx context.Context) ([]LifecycleError, bool, error) {
+	attempts := []ismExplainAttempt{
+		{method: "POST", path: "/_plugins/_ism/explain", body: []byte(`{"filter":{"failed":true}}`)},
+		{method: "GET", path: "/_plugins/_ism/explain"},
+		{method: "GET", path: "/_opendistro/_ism/explain"},
+	}
+	for _, att := range attempts {
+		status, _, respBytes, _, err := c.doHTTP(ctx, att.method, att.path, att.body)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if isUnsupportedStatus(status) {
 			continue
 		}
-		if err := c.mapHTTPError(status, respBytes, reqPath); err != nil {
-			return nil, err
+		if err := c.mapHTTPError(status, respBytes, att.path); err != nil {
+			return nil, false, err
 		}
 		if len(bytes.TrimSpace(respBytes)) == 0 {
 			continue
 		}
 		if isEmptyJSONPayload(respBytes) {
-			return []LifecycleError{}, nil
+			return []LifecycleError{}, true, nil
 		}
-		return c.parseISMExplain(respBytes)
+		errs, perr := c.parseISMExplain(respBytes)
+		return errs, true, perr
 	}
-	return []LifecycleError{}, nil
+	return []LifecycleError{}, false, nil
 }
 
 type ismIndexEntry struct {
@@ -232,6 +266,7 @@ type ismIndexEntry struct {
 	Step           json.RawMessage `json:"step"`
 	RetryInfo      ismRetryInfo    `json:"retry_info"`
 	Info           ismInfoBlock    `json:"info"`
+	Enabled        *bool           `json:"enabled"`
 }
 
 type ismRetryInfo struct {
@@ -272,10 +307,21 @@ func (c *Client) parseISMExplain(respBytes []byte) ([]LifecycleError, error) {
 	return out, nil
 }
 
+func isISMDisabledFailure(entry ismIndexEntry) bool {
+	if entry.Enabled == nil || *entry.Enabled {
+		return false
+	}
+	if strings.TrimSpace(entry.Info.Cause) != "" {
+		return true
+	}
+	lowerMsg := strings.ToLower(entry.Info.Message)
+	return strings.Contains(lowerMsg, "fail") || strings.Contains(lowerMsg, "missing")
+}
+
 func (c *Client) convertISMEntry(keyName string, entry ismIndexEntry) (LifecycleError, bool) {
 	actionName, actionFailed := parseISMNameAndFailed(entry.Action)
 	stepName, stepFailed := parseISMStep(entry.Step)
-	if !entry.Info.Failed && !entry.RetryInfo.Failed && !actionFailed && !stepFailed {
+	if !entry.Info.Failed && !entry.RetryInfo.Failed && !actionFailed && !stepFailed && !isISMDisabledFailure(entry) {
 		return LifecycleError{}, false
 	}
 
@@ -357,9 +403,12 @@ func parseISMStep(raw json.RawMessage) (string, bool) {
 		var obj struct {
 			Name       string `json:"name"`
 			StepStatus string `json:"step_status"`
+			Status     string `json:"status"`
 		}
 		if err := json.Unmarshal(trimmed, &obj); err == nil {
-			return strings.TrimSpace(obj.Name), strings.EqualFold(strings.TrimSpace(obj.StepStatus), "failed")
+			failed := strings.EqualFold(strings.TrimSpace(obj.StepStatus), "failed") ||
+				strings.EqualFold(strings.TrimSpace(obj.Status), "failed")
+			return strings.TrimSpace(obj.Name), failed
 		}
 	}
 	return "", false
@@ -563,15 +612,20 @@ func isSensitiveRepoSettingKey(lower string) bool {
 }
 
 // Snapshots queries `GET /_cat/snapshots/<repo>?format=json`.
-// When repo is empty, configured repositories from `SnapshotRepos` are queried and merged newest-first.
+// When repo is empty, `_all`, `*`, or a multi-repo/wildcard pattern, configured repositories
+// from `SnapshotRepos` are filtered, queried per repository, and merged newest-first.
 func (c *Client) Snapshots(ctx context.Context, repo string) ([]SnapshotInfo, error) {
 	trimmed := strings.TrimSpace(repo)
-	if trimmed == "" {
+	if trimmed == "" || trimmed == "_all" || trimmed == "*" || strings.ContainsAny(trimmed, "*?[,") {
 		repos, err := c.SnapshotRepos(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return c.SnapshotsForRepos(ctx, repos)
+		matched := filterClientSnapshotRepos(repos, trimmed)
+		if len(matched) == 0 {
+			return []SnapshotInfo{}, nil
+		}
+		return c.SnapshotsForRepos(ctx, matched)
 	}
 
 	out, err := c.fetchCatSnapshots(ctx, trimmed)
@@ -580,6 +634,43 @@ func (c *Client) Snapshots(ctx context.Context, repo string) ([]SnapshotInfo, er
 	}
 	SortSnapshotsNewestFirst(out)
 	return out, nil
+}
+
+func filterClientSnapshotRepos(repos []SnapshotRepo, target string) []SnapshotRepo {
+	if len(repos) == 0 {
+		return nil
+	}
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" || trimmed == "_all" || trimmed == "*" {
+		return repos
+	}
+	patterns := strings.Split(trimmed, ",")
+	out := make([]SnapshotRepo, 0, len(repos))
+	for _, r := range repos {
+		if matchClientRepoPatterns(r.Name, patterns) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func matchClientRepoPatterns(repoName string, patterns []string) bool {
+	cand := strings.ToLower(strings.TrimSpace(repoName))
+	for _, p := range patterns {
+		pat := strings.ToLower(strings.TrimSpace(p))
+		if pat == "" {
+			continue
+		}
+		if pat == "_all" || pat == "*" || cand == pat {
+			return true
+		}
+		if strings.ContainsAny(pat, "*?[") {
+			if ok, err := path.Match(pat, cand); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SnapshotsForRepos fetches and merges snapshots across the provided repositories, sorted newest-first.
