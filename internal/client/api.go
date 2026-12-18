@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
@@ -105,12 +106,61 @@ func (c *Client) Info(ctx context.Context) (*ClusterInfo, error) {
 	}, nil
 }
 
-// Health queries `GET /_cluster/health`.
-func (c *Client) Health(ctx context.Context) (*ClusterHealth, error) {
-	_, body, err := c.Do(ctx, "GET", "/_cluster/health", nil)
-	if err != nil {
-		return nil, err
+func isMasterTimeoutError(status int, body []byte, err error) bool {
+	if err == nil {
+		return false
 	}
+	if status == http.StatusGatewayTimeout {
+		return true
+	}
+	if status == http.StatusServiceUnavailable {
+		lowerBody := strings.ToLower(string(body))
+		lowerErr := strings.ToLower(err.Error())
+		for _, kw := range []string{
+			"master_not_discovered",
+			"cluster_manager_not_discovered",
+			"master_timeout",
+			"cluster_manager_timeout",
+			"cluster_block_exception",
+			"no_master",
+			"gateway_timeout",
+		} {
+			if strings.Contains(lowerBody, kw) || strings.Contains(lowerErr, kw) {
+				return true
+			}
+		}
+		return false
+	}
+	if status == 0 {
+		if errors.Is(err, context.Canceled) {
+			return false
+		}
+		lowerErr := strings.ToLower(err.Error())
+		if strings.Contains(lowerErr, "context canceled") {
+			return false
+		}
+		return errors.Is(err, context.DeadlineExceeded) ||
+			strings.Contains(lowerErr, "context deadline exceeded") ||
+			strings.Contains(lowerErr, "client.timeout") ||
+			strings.Contains(lowerErr, "timeout awaiting response headers")
+	}
+	return false
+}
+
+func withLocalFallbackReserve(ctx context.Context) (context.Context, context.CancelFunc) {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return ctx, func() {}
+	}
+	rem := time.Until(dl)
+	if rem <= 120*time.Millisecond {
+		return ctx, func() {}
+	}
+	reserve := min(2*time.Second, rem/3)
+	return context.WithTimeout(ctx, rem-reserve)
+}
+
+func decodeClusterHealth(body []byte) (*ClusterHealth, error) {
 	var h ClusterHealth
 	if err := json.Unmarshal(body, &h); err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, "decode cluster health response", err)
@@ -119,8 +169,40 @@ func (c *Client) Health(ctx context.Context) (*ClusterHealth, error) {
 	return &h, nil
 }
 
-// CatIndices queries `/_cat/indices` with numeric byte/doc parsing.
-func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, error) {
+// Health queries `GET /_cluster/health`.
+func (c *Client) Health(ctx context.Context) (*ClusterHealth, error) {
+	_, body, err := c.Do(ctx, "GET", "/_cluster/health", nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeClusterHealth(body)
+}
+
+// HealthResilient queries `GET /_cluster/health` and retries with `?local=true`
+// when the elected master / cluster-manager is unreachable or timed out.
+func (c *Client) HealthResilient(ctx context.Context) (*ClusterHealth, bool, error) {
+	primaryCtx, cancel := withLocalFallbackReserve(ctx)
+	defer cancel()
+
+	status, body, err := c.Do(primaryCtx, "GET", "/_cluster/health", nil)
+	if err == nil {
+		h, derr := decodeClusterHealth(body)
+		return h, false, derr
+	}
+	if ctx.Err() == nil && isMasterTimeoutError(status, body, err) {
+		_, localBody, localErr := c.Do(ctx, "GET", "/_cluster/health?local=true", nil)
+		if localErr == nil {
+			h, derr := decodeClusterHealth(localBody)
+			if derr != nil {
+				return nil, false, derr
+			}
+			return h, true, nil
+		}
+	}
+	return nil, false, err
+}
+
+func catIndicesPath(pattern string, local bool) string {
 	reqPath := "/_cat/indices"
 	escaped := escapeIndexPattern(pattern)
 	if escaped != "" {
@@ -130,12 +212,13 @@ func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, e
 	if escaped != "" {
 		reqPath += "&expand_wildcards=all"
 	}
-
-	_, body, err := c.Do(ctx, "GET", reqPath, nil)
-	if err != nil {
-		return nil, err
+	if local {
+		reqPath += "&local=true"
 	}
+	return reqPath
+}
 
+func decodeCatIndices(body []byte) ([]IndexInfo, error) {
 	var rows []struct {
 		Health       FlexString `json:"health"`
 		Status       FlexString `json:"status"`
@@ -168,20 +251,53 @@ func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, e
 	return out, nil
 }
 
-// CatShards queries `/_cat/shards` optionally scoped to an index pattern.
-func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, error) {
+// CatIndices queries `/_cat/indices` with numeric byte/doc parsing.
+func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, error) {
+	_, body, err := c.Do(ctx, "GET", catIndicesPath(pattern, false), nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeCatIndices(body)
+}
+
+// CatIndicesResilient queries `/_cat/indices` and retries with `&local=true`
+// when the elected master / cluster-manager is unreachable or timed out.
+func (c *Client) CatIndicesResilient(ctx context.Context, pattern string) ([]IndexInfo, bool, error) {
+	primaryCtx, cancel := withLocalFallbackReserve(ctx)
+	defer cancel()
+
+	status, body, err := c.Do(primaryCtx, "GET", catIndicesPath(pattern, false), nil)
+	if err == nil {
+		out, derr := decodeCatIndices(body)
+		return out, false, derr
+	}
+	if ctx.Err() == nil && isMasterTimeoutError(status, body, err) {
+		_, localBody, localErr := c.Do(ctx, "GET", catIndicesPath(pattern, true), nil)
+		if localErr == nil {
+			out, derr := decodeCatIndices(localBody)
+			if derr != nil {
+				return nil, false, derr
+			}
+			return out, true, nil
+		}
+	}
+	return nil, false, err
+}
+
+func catShardsPath(index string, local bool) string {
 	reqPath := "/_cat/shards"
 	escaped := escapeIndexPattern(index)
 	if escaped != "" {
 		reqPath += "/" + escaped
 	}
 	reqPath += "?format=json&bytes=b&h=index,shard,prirep,state,docs,store,node,unassigned.reason"
-
-	_, body, err := c.Do(ctx, "GET", reqPath, nil)
-	if err != nil {
-		return nil, err
+	if local {
+		reqPath += "&local=true"
 	}
+	return reqPath
+}
 
+func decodeCatShards(body []byte) ([]ShardInfo, error) {
 	var rows []struct {
 		Index            FlexString `json:"index"`
 		Shard            FlexString `json:"shard"`
@@ -212,6 +328,39 @@ func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, erro
 		})
 	}
 	return out, nil
+}
+
+// CatShards queries `/_cat/shards` optionally scoped to an index pattern.
+func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, error) {
+	_, body, err := c.Do(ctx, "GET", catShardsPath(index, false), nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeCatShards(body)
+}
+
+// CatShardsResilient queries `/_cat/shards` and retries with `&local=true`
+// when the elected master / cluster-manager is unreachable or timed out.
+func (c *Client) CatShardsResilient(ctx context.Context, index string) ([]ShardInfo, bool, error) {
+	primaryCtx, cancel := withLocalFallbackReserve(ctx)
+	defer cancel()
+
+	status, body, err := c.Do(primaryCtx, "GET", catShardsPath(index, false), nil)
+	if err == nil {
+		out, derr := decodeCatShards(body)
+		return out, false, derr
+	}
+	if ctx.Err() == nil && isMasterTimeoutError(status, body, err) {
+		_, localBody, localErr := c.Do(ctx, "GET", catShardsPath(index, true), nil)
+		if localErr == nil {
+			out, derr := decodeCatShards(localBody)
+			if derr != nil {
+				return nil, false, derr
+			}
+			return out, true, nil
+		}
+	}
+	return nil, false, err
 }
 
 // CatNodeShardCounts queries `/_cat/allocation` for lightweight O(nodes) shard counts,
