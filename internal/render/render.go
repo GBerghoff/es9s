@@ -46,6 +46,23 @@ type ExplainResult struct {
 	Diagnosis *doctor.Finding           `json:"diagnosis"`
 }
 
+// TabularColumn describes one column in an ES|QL or PPL tabular response.
+type TabularColumn struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// TabularResult normalizes Elasticsearch ES|QL and OpenSearch PPL/SQL responses.
+type TabularResult struct {
+	Dialect   string          `json:"dialect"`
+	Took      *int64          `json:"took,omitempty"`
+	Columns   []TabularColumn `json:"columns"`
+	Rows      [][]any         `json:"rows"`
+	RowCount  int             `json:"row_count"`
+	TotalRows int             `json:"total_rows,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
+}
+
 // WriteJSON encodes v as 2-space indented JSON without HTML escaping, while
 // escaping DEL, C1 control characters, and Unicode BiDi overrides as \uXXXX.
 func WriteJSON(w io.Writer, v any) error {
@@ -509,6 +526,9 @@ func CompactJSONBytes(raw []byte) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil
+	}
+	if !json.Valid(trimmed) {
+		return raw
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
@@ -1008,6 +1028,293 @@ func SearchText(res *client.SearchResponse, st ui.Styles) string {
 		}
 	}
 	return b.String()
+}
+
+const maxTabularColWidth = 56
+
+// ParseTabularResult decodes an Elasticsearch ES|QL or OpenSearch PPL/SQL JSON payload
+// while preserving 64-bit integer precision, optionally compacting vector cells (len > 32)
+// and capping emitted rows when maxRows > 0.
+func ParseTabularResult(dialect string, raw []byte, compactVectors bool, maxRows int) (*TabularResult, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty tabular response")
+	}
+
+	var payload struct {
+		Took     *int64          `json:"took"`
+		Columns  []TabularColumn `json:"columns"`
+		Values   [][]any         `json:"values"`
+		Schema   []TabularColumn `json:"schema"`
+		Datarows [][]any         `json:"datarows"`
+		Total    *int            `json:"total"`
+		Error    any             `json:"error"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil {
+		return nil, err
+	}
+
+	if payload.Columns == nil && payload.Schema == nil {
+		if msg := extractTabularError(payload.Error); msg != "" {
+			return nil, fmt.Errorf("%s", msg)
+		}
+		return nil, fmt.Errorf("unrecognized tabular response: missing columns or schema")
+	}
+
+	cols := payload.Columns
+	allRows := payload.Values
+	if cols == nil {
+		cols = payload.Schema
+		allRows = payload.Datarows
+	}
+	if cols == nil {
+		cols = []TabularColumn{}
+	}
+
+	rows := allRows
+	truncated := false
+	totalRows := 0
+	if maxRows > 0 && len(allRows) > maxRows {
+		rows = allRows[:maxRows]
+		truncated = true
+		totalRows = len(allRows)
+		if payload.Total != nil && *payload.Total > totalRows {
+			totalRows = *payload.Total
+		}
+	} else if payload.Total != nil && *payload.Total > len(allRows) {
+		truncated = true
+		totalRows = *payload.Total
+	}
+
+	outRows := make([][]any, len(rows))
+	for i, row := range rows {
+		if row == nil {
+			outRows[i] = []any{}
+			continue
+		}
+		if compactVectors {
+			outRows[i] = compactTabularRow(row)
+		} else {
+			outRows[i] = row
+		}
+	}
+
+	return &TabularResult{
+		Dialect:   dialect,
+		Took:      payload.Took,
+		Columns:   cols,
+		Rows:      outRows,
+		RowCount:  len(outRows),
+		TotalRows: totalRows,
+		Truncated: truncated,
+	}, nil
+}
+
+func extractTabularError(errVal any) string {
+	switch v := errVal.(type) {
+	case string:
+		return sanitizeLine(strings.TrimSpace(v))
+	case map[string]any:
+		reason, _ := v["reason"].(string)
+		details, _ := v["details"].(string)
+		reason = strings.TrimSpace(reason)
+		details = strings.TrimSpace(details)
+		if reason != "" && details != "" && !strings.Contains(reason, details) {
+			return sanitizeLine(reason + " (" + details + ")")
+		}
+		if reason != "" {
+			return sanitizeLine(reason)
+		}
+		if details != "" {
+			return sanitizeLine(details)
+		}
+		if typ, ok := v["type"].(string); ok && strings.TrimSpace(typ) != "" {
+			return sanitizeLine(strings.TrimSpace(typ))
+		}
+	}
+	return ""
+}
+
+func compactTabularRow(row []any) []any {
+	var cloned []any
+	for i, cell := range row {
+		nv, changed := compactValue(cell)
+		if !changed {
+			continue
+		}
+		if cloned == nil {
+			cloned = make([]any, len(row))
+			copy(cloned, row)
+		}
+		cloned[i] = nv
+	}
+	if cloned == nil {
+		return row
+	}
+	return cloned
+}
+
+// TabularText renders normalized ES|QL or PPL tabular results as an aligned columnar table.
+func TabularText(res *TabularResult, st ui.Styles) string {
+	if res == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(formatTabularHeader(res, st) + "\n")
+
+	if len(res.Columns) == 0 {
+		b.WriteString(st.Dim.Render("No columns returned.") + "\n")
+		return b.String()
+	}
+
+	numCols := len(res.Columns)
+	colNames := make([]string, numCols)
+	colTypes := make([]string, numCols)
+	rightAlign := make([]bool, numCols)
+	colWidths := make([]int, numCols)
+	hasTypes := false
+
+	for c, col := range res.Columns {
+		name := strings.ToUpper(strings.TrimSpace(sanitizeLine(col.Name)))
+		if name == "" {
+			name = fmt.Sprintf("COL_%d", c+1)
+		}
+		typ := strings.TrimSpace(sanitizeLine(col.Type))
+		if typ != "" {
+			hasTypes = true
+		}
+		colNames[c] = name
+		colTypes[c] = typ
+		rightAlign[c] = isNumericTabularType(typ)
+		colWidths[c] = max(1, max(lipgloss.Width(name), lipgloss.Width(typ)))
+	}
+
+	grid := buildTabularCellGrid(res.Rows, numCols, colWidths)
+	for c := range colWidths {
+		if colWidths[c] > maxTabularColWidth {
+			colWidths[c] = maxTabularColWidth
+		}
+	}
+
+	b.WriteByte('\n')
+	writeTabularRow(&b, colNames, colWidths, rightAlign, nil)
+	if hasTypes {
+		writeTabularRow(&b, colTypes, colWidths, rightAlign, &st.Dim)
+	}
+
+	totalWidth := (numCols - 1) * 2
+	for _, w := range colWidths {
+		totalWidth += w
+	}
+	b.WriteString(st.Divider.Render(strings.Repeat("-", totalWidth)) + "\n")
+
+	if len(grid) == 0 {
+		b.WriteString(st.Dim.Render("No rows matched.") + "\n")
+		return b.String()
+	}
+	for _, row := range grid {
+		writeTabularRow(&b, row, colWidths, rightAlign, nil)
+	}
+	return b.String()
+}
+
+func formatTabularHeader(res *TabularResult, st ui.Styles) string {
+	dialect := strings.TrimSpace(sanitizeLine(res.Dialect))
+	if dialect == "" {
+		dialect = "query"
+	}
+	rowWord := "rows"
+	if res.RowCount == 1 {
+		rowWord = "row"
+	}
+	var meta []string
+	if res.Truncated && res.TotalRows > res.RowCount {
+		meta = append(meta, fmt.Sprintf("of %d", res.TotalRows))
+	}
+	if res.Took != nil {
+		meta = append(meta, fmt.Sprintf("took %dms", *res.Took))
+	}
+	if len(meta) > 0 {
+		return fmt.Sprintf("%s · %d %s (%s)", st.Title.Render(dialect), res.RowCount, rowWord, strings.Join(meta, ", "))
+	}
+	return fmt.Sprintf("%s · %d %s", st.Title.Render(dialect), res.RowCount, rowWord)
+}
+
+func buildTabularCellGrid(rows [][]any, numCols int, colWidths []int) [][]string {
+	grid := make([][]string, len(rows))
+	for r, row := range rows {
+		cells := make([]string, numCols)
+		for c := 0; c < numCols; c++ {
+			var cellVal any
+			if c < len(row) {
+				cellVal = row[c]
+			}
+			s := formatTabularCell(cellVal)
+			cells[c] = s
+			if w := lipgloss.Width(s); w > colWidths[c] {
+				colWidths[c] = w
+			}
+		}
+		grid[r] = cells
+	}
+	return grid
+}
+
+func writeTabularRow(b *strings.Builder, cells []string, widths []int, rightAlign []bool, style *lipgloss.Style) {
+	for c, cell := range cells {
+		if c > 0 {
+			b.WriteString("  ")
+		}
+		var padded string
+		if rightAlign[c] {
+			padded = PadLeft(cell, widths[c])
+		} else {
+			padded = PadRight(cell, widths[c])
+		}
+		if style != nil {
+			padded = style.Render(padded)
+		}
+		b.WriteString(padded)
+	}
+	b.WriteByte('\n')
+}
+
+func isNumericTabularType(typ string) bool {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "integer", "int", "long", "bigint", "short", "smallint", "byte", "tinyint",
+		"double", "float", "half_float", "scaled_float", "unsigned_long",
+		"decimal", "number", "counter_long", "counter_integer", "counter_double":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatTabularCell(v any) string {
+	if v == nil {
+		return "null"
+	}
+	switch val := v.(type) {
+	case string:
+		return sanitizeLine(val)
+	case json.Number:
+		return sanitizeLine(val.String())
+	case bool:
+		if val {
+			return "true"
+		}
+		return "false"
+	case float64, int, int64:
+		return sanitizeLine(fmt.Sprintf("%v", val))
+	default:
+		encoded, err := encodeJSONCompact(val)
+		if err != nil {
+			return sanitizeLine(fmt.Sprintf("%v", val))
+		}
+		return sanitizeLine(string(encoded))
+	}
 }
 
 // RawText renders a raw REST response with optional syntax-highlighted JSON body.

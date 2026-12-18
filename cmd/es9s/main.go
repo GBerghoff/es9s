@@ -93,7 +93,7 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 		},
 	}
 
-	cmd.CompletionOptions.HiddenDefaultCmd = true
+	cmd.CompletionOptions.DisableDefaultCmd = true
 
 	cmd.SetOut(rt.output())
 	cmd.SetErr(rt.stderr)
@@ -115,6 +115,8 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 	cmd.AddCommand(newQueryCmd(rt))
 	cmd.AddCommand(newReqCmd(rt))
 	cmd.AddCommand(newProfileCmd(rt))
+	cmd.AddCommand(newCompletionCmd(rt))
+	registerCompletions(cmd, rt)
 
 	cmd.InitDefaultHelpCmd()
 	for _, sub := range cmd.Commands() {

@@ -190,6 +190,78 @@ func SearchShort(res *client.SearchResponse, st ui.Styles) string {
 	return b.String()
 }
 
+const shortTabularRowLimit = 10
+
+// TabularShort formats an ultra-compact 4-12 line summary of an ES|QL or PPL tabular response.
+func TabularShort(res *TabularResult, st ui.Styles) string {
+	if res == nil {
+		return ""
+	}
+	dialect := strings.TrimSpace(sanitizeLine(res.Dialect))
+	if dialect == "" {
+		dialect = "query"
+	}
+	rowWord := "rows"
+	if res.RowCount == 1 {
+		rowWord = "row"
+	}
+
+	colNames := make([]string, 0, min(len(res.Columns), 8)+1)
+	for i, c := range res.Columns {
+		if i == 8 {
+			colNames = append(colNames, fmt.Sprintf("+%d", len(res.Columns)-8))
+			break
+		}
+		colNames = append(colNames, sanitizeLine(c.Name))
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: %d %s cols=[%s]", dialect, res.RowCount, rowWord, strings.Join(colNames, ", "))
+	if res.Took != nil {
+		fmt.Fprintf(&b, " took=%dms", *res.Took)
+	}
+	if res.Truncated && res.TotalRows > res.RowCount {
+		fmt.Fprintf(&b, " total=%d", res.TotalRows)
+	}
+	b.WriteByte('\n')
+
+	if len(res.Rows) == 0 {
+		fmt.Fprintf(&b, "  %s\n", st.Dim.Render("none"))
+		return b.String()
+	}
+
+	limit := min(len(res.Rows), shortTabularRowLimit)
+	for i := 0; i < limit; i++ {
+		fmt.Fprintf(&b, "  %s\n", formatTabularShortRow(res.Columns, res.Rows[i]))
+	}
+	total := len(res.Rows)
+	if res.Truncated && res.TotalRows > total {
+		total = res.TotalRows
+	}
+	if total > limit {
+		fmt.Fprintf(&b, "more:    +%d more row(s)\n", total-limit)
+	}
+	return b.String()
+}
+
+func formatTabularShortRow(cols []TabularColumn, row []any) string {
+	parts := make([]string, 0, len(row))
+	for i, cell := range row {
+		name := fmt.Sprintf("col%d", i+1)
+		if i < len(cols) && strings.TrimSpace(cols[i].Name) != "" {
+			name = sanitizeLine(strings.TrimSpace(cols[i].Name))
+		}
+		val := formatTabularCell(cell)
+		if _, isStr := cell.(string); isStr && !strings.HasPrefix(val, "[<numeric_array ") {
+			if val == "" || strings.ContainsAny(val, " \t=\"") {
+				val = `"` + strings.ReplaceAll(val, `"`, `\"`) + `"`
+			}
+		}
+		parts = append(parts, name+"="+val)
+	}
+	return Truncate(strings.Join(parts, " "), 140)
+}
+
 // IndicesShort formats a compact summary of cluster indices.
 func IndicesShort(indices []client.IndexInfo, st ui.Styles) string {
 	if len(indices) == 0 {
