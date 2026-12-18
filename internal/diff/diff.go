@@ -273,20 +273,15 @@ func isolateSideOverrides(
 
 	ov := globalOv
 	sideEnv := env
-	globOrig, hasGlobOrig := globalTargetOrigin(env, globalOv)
 
 	if sideProf != "" && sideURL == "" {
 		ov.Profile = sideProf
 		ov.URL = ""
 		ov.CloudID = ""
 		profOrig, hasProfOrig := lookupProfileOrigin(file, sideProf)
-		var keepEnvKeys map[string]bool
-		if file != nil {
-			if p, ok := file.Profiles[sideProf]; ok {
-				keepEnvKeys = profileSecretEnvKeys(p)
-			}
-		}
-		if hasGlobOrig && (!hasProfOrig || !strings.EqualFold(globOrig, profOrig)) {
+		keepEnvKeys := lookupProfileSecretEnvKeys(file, sideProf)
+		explicitOrig, hasExplicitOrig := explicitGlobalOrigin(env, globalOv)
+		if !hasExplicitOrig || !hasProfOrig || !strings.EqualFold(explicitOrig, profOrig) {
 			clearOverridesAuth(&ov)
 			sideEnv = maskCrossOriginEnv(env, true, keepEnvKeys)
 		} else {
@@ -299,6 +294,7 @@ func isolateSideOverrides(
 		ov.URL = sideURL
 		ov.CloudID = ""
 		sideOrig, hasSideOrig := parseOriginURL(sideURL)
+		globOrig, hasGlobOrig := globalTargetOrigin(file, env, globalOv)
 
 		inheritedProf := firstNonEmptyStr(globalOv.Profile, env("ES9S_PROFILE"))
 		if inheritedProf != "" {
@@ -319,20 +315,27 @@ func isolateSideOverrides(
 	ov.Profile = sideProf
 	ov.URL = sideURL
 	ov.CloudID = ""
-	var keepEnvKeys map[string]bool
-	if file != nil {
-		if p, ok := file.Profiles[sideProf]; ok {
-			keepEnvKeys = profileSecretEnvKeys(p)
-		}
-	}
+	keepEnvKeys := lookupProfileSecretEnvKeys(file, sideProf)
 	sideOrig, hasSideOrig := parseOriginURL(sideURL)
-	if hasGlobOrig && (!hasSideOrig || !strings.EqualFold(sideOrig, globOrig)) {
+	explicitOrig, hasExplicitOrig := explicitGlobalOrigin(env, globalOv)
+	if !hasExplicitOrig || !hasSideOrig || !strings.EqualFold(sideOrig, explicitOrig) {
 		clearOverridesAuth(&ov)
 		sideEnv = maskCrossOriginEnv(env, true, keepEnvKeys)
 	} else {
 		sideEnv = maskCrossOriginEnv(env, false, keepEnvKeys)
 	}
 	return ov, sideEnv
+}
+
+func lookupProfileSecretEnvKeys(file *config.File, profName string) map[string]bool {
+	if file == nil || profName == "" {
+		return nil
+	}
+	p, ok := file.Profiles[profName]
+	if !ok {
+		return nil
+	}
+	return profileSecretEnvKeys(p)
 }
 
 func profileSecretEnvKeys(p config.Profile) map[string]bool {
@@ -371,7 +374,9 @@ func maskCrossOriginEnv(env func(string) string, scrubAuth bool, keep map[string
 				"ES9S_PASSWORD", "ES_PASSWORD", "ELASTICSEARCH_PASSWORD", "OPENSEARCH_PASSWORD",
 				"ES9S_API_KEY", "ES_API_KEY", "ELASTICSEARCH_API_KEY", "OPENSEARCH_API_KEY",
 				"ES9S_BEARER_TOKEN", "ES_BEARER_TOKEN", "ELASTICSEARCH_BEARER_TOKEN", "OPENSEARCH_BEARER_TOKEN",
-				"ES9S_AWS_SIGV4":
+				"ES9S_AWS_SIGV4",
+				"ES9S_AWS_PROFILE", "AWS_PROFILE",
+				"ES9S_CERT", "ES9S_KEY":
 				return ""
 			}
 		}
@@ -390,29 +395,61 @@ func clearOverridesAuth(ov *config.Overrides) {
 	ov.BearerSet = false
 	ov.AWSSigV4 = false
 	ov.AWSSigV4Set = false
+	ov.AWSProfile = ""
+	ov.Cert = ""
+	ov.Key = ""
+	ov.Insecure = false
+	ov.InsecureSet = false
 	ov.Headers = nil
 }
 
-func globalTargetOrigin(env func(string) string, ov config.Overrides) (string, bool) {
+func explicitGlobalOrigin(env func(string) string, ov config.Overrides) (string, bool) {
 	if strings.TrimSpace(ov.URL) != "" {
-		return parseOriginURL(ov.URL)
+		if orig, ok := parseOriginURL(ov.URL); ok {
+			return orig, true
+		}
+		return "", true
 	}
 	if strings.TrimSpace(ov.CloudID) != "" {
 		if parsed, err := config.ParseCloudID(ov.CloudID); err == nil {
-			return parseOriginURL(parsed)
+			if orig, ok := parseOriginURL(parsed); ok {
+				return orig, true
+			}
 		}
 		return "", true
 	}
 	if envURL := firstNonEmptyStr(env("ES9S_URL"), env("ES_URL"), env("ELASTICSEARCH_URL"), env("OPENSEARCH_URL")); envURL != "" {
-		return parseOriginURL(envURL)
+		if orig, ok := parseOriginURL(envURL); ok {
+			return orig, true
+		}
+		return "", true
 	}
 	if envCID := firstNonEmptyStr(env("ES9S_CLOUD_ID"), env("ELASTIC_CLOUD_ID")); envCID != "" {
 		if parsed, err := config.ParseCloudID(envCID); err == nil {
-			return parseOriginURL(parsed)
+			if orig, ok := parseOriginURL(parsed); ok {
+				return orig, true
+			}
 		}
 		return "", true
 	}
 	return "", false
+}
+
+func globalTargetOrigin(file *config.File, env func(string) string, ov config.Overrides) (string, bool) {
+	if orig, hasExplicit := explicitGlobalOrigin(env, ov); hasExplicit {
+		return orig, true
+	}
+	profName := firstNonEmptyStr(ov.Profile, env("ES9S_PROFILE"))
+	if profName == "" && file != nil {
+		profName = strings.TrimSpace(file.ActiveProfile)
+	}
+	if profName != "" {
+		if orig, ok := lookupProfileOrigin(file, profName); ok {
+			return orig, true
+		}
+		return "", true
+	}
+	return parseOriginURL(config.DefaultURL)
 }
 
 func lookupProfileOrigin(file *config.File, profName string) (string, bool) {
@@ -723,6 +760,9 @@ func collectIndexMappings(idxVal any, out *[]FieldMapping) {
 		if !ok {
 			continue
 		}
+		if runtimeProps, ok := typeMap["runtime"].(map[string]any); ok {
+			walkMappingProperties("", "", runtimeProps, out)
+		}
 		if props, ok := typeMap["properties"].(map[string]any); ok {
 			walkMappingProperties("", "", props, out)
 		}
@@ -731,16 +771,19 @@ func collectIndexMappings(idxVal any, out *[]FieldMapping) {
 
 func walkMappingProperties(prefix, nestedParent string, props map[string]any, out *[]FieldMapping) {
 	keys := sortedStringKeys(props)
+	cleanNested := redact.SanitizeInline(nestedParent)
 	for _, name := range keys {
-		fullPath := name
+		cleanName := redact.SanitizeInline(name)
+		fullPath := cleanName
 		if prefix != "" {
-			fullPath = prefix + "." + name
+			fullPath = prefix + "." + cleanName
 		}
 		def, ok := props[name].(map[string]any)
 		if !ok {
 			continue
 		}
-		rawTyp, _ := def["type"].(string)
+		rawTypStr, _ := def["type"].(string)
+		rawTyp := redact.SanitizeInline(strings.TrimSpace(rawTypStr))
 		subProps, hasNested := def["properties"].(map[string]any)
 		typ := rawTyp
 		if typ == "" {
@@ -753,7 +796,7 @@ func walkMappingProperties(prefix, nestedParent string, props map[string]any, ou
 			Path:           fullPath,
 			Type:           typ,
 			Subfields:      extractMappingSubfields(def),
-			NestedParent:   nestedParent,
+			NestedParent:   cleanNested,
 			Meta:           meta,
 			Analyzer:       an,
 			SearchAnalyzer: searchAn,
@@ -761,7 +804,7 @@ func walkMappingProperties(prefix, nestedParent string, props map[string]any, ou
 			Similarity:     sim,
 		})
 		if hasNested {
-			childNested := nestedParent
+			childNested := cleanNested
 			if rawTyp == "nested" {
 				childNested = fullPath
 			}
@@ -773,49 +816,171 @@ func walkMappingProperties(prefix, nestedParent string, props map[string]any, ou
 func decorateMappingType(typ string, def map[string]any) string {
 	switch typ {
 	case "dense_vector":
-		if dims := formatMappingInt(def["dims"]); dims != "" {
+		if dims := redact.SanitizeInline(formatMappingInt(def["dims"])); dims != "" {
 			return fmt.Sprintf("dense_vector[%s]", dims)
 		}
 	case "knn_vector":
-		if dims := formatMappingInt(def["dimension"]); dims != "" {
-			return fmt.Sprintf("knn_vector[%s]", dims)
+		dims := formatMappingInt(def["dimension"])
+		if dims == "" {
+			dims = formatMappingInt(def["dims"])
+		}
+		if cleanDims := redact.SanitizeInline(dims); cleanDims != "" {
+			return fmt.Sprintf("knn_vector[%s]", cleanDims)
 		}
 	case "alias":
-		if target, ok := def["path"].(string); ok && strings.TrimSpace(target) != "" {
-			return "alias->" + strings.TrimSpace(target)
+		if target := cleanMappingStr(def["path"]); target != "" {
+			return "alias->" + target
 		}
 	}
-	return typ
+	return redact.SanitizeInline(typ)
 }
 
 func extractMappingMeta(rawTyp string, def map[string]any) (meta, analyzer, searchAnalyzer, normalizer, similarity string) {
 	var parts []string
-	if sim, ok := def["similarity"].(string); ok && strings.TrimSpace(sim) != "" {
-		similarity = redact.SanitizeInline(strings.TrimSpace(sim))
+	if sim := cleanMappingStr(def["similarity"]); sim != "" {
+		similarity = sim
 		parts = append(parts, similarity)
 	}
-	if an, ok := def["analyzer"].(string); ok && strings.TrimSpace(an) != "" {
-		analyzer = redact.SanitizeInline(strings.TrimSpace(an))
+	if an := cleanMappingStr(def["analyzer"]); an != "" {
+		analyzer = an
 		parts = append(parts, "analyzer:"+analyzer)
 	}
-	if san, ok := def["search_analyzer"].(string); ok && strings.TrimSpace(san) != "" {
-		searchAnalyzer = redact.SanitizeInline(strings.TrimSpace(san))
+	if san := cleanMappingStr(def["search_analyzer"]); san != "" {
+		searchAnalyzer = san
 		parts = append(parts, "search_analyzer:"+searchAnalyzer)
 	}
-	if norm, ok := def["normalizer"].(string); ok && strings.TrimSpace(norm) != "" {
-		normalizer = redact.SanitizeInline(strings.TrimSpace(norm))
+	if norm := cleanMappingStr(def["normalizer"]); norm != "" {
+		normalizer = norm
 		parts = append(parts, "norm:"+normalizer)
 	}
-	if ig := formatMappingInt(def["ignore_above"]); ig != "" {
+	if ig := redact.SanitizeInline(formatMappingInt(def["ignore_above"])); ig != "" {
 		parts = append(parts, "ignore_above:"+ig)
 	}
-	if rawTyp == "date" {
-		if fmtStr, ok := def["format"].(string); ok && strings.TrimSpace(fmtStr) != "" {
-			parts = append(parts, redact.SanitizeInline(strings.TrimSpace(fmtStr)))
+	parts = appendTypeSpecificMeta(parts, rawTyp, def)
+	meta = redact.SanitizeInline(strings.Join(parts, " · "))
+	return meta, analyzer, searchAnalyzer, normalizer, similarity
+}
+
+func appendTypeSpecificMeta(parts []string, rawTyp string, def map[string]any) []string {
+	switch rawTyp {
+	case "date":
+		if fmtStr := cleanMappingStr(def["format"]); fmtStr != "" {
+			parts = append(parts, fmtStr)
+		}
+	case "semantic_text":
+		if infID := cleanMappingStr(def["inference_id"]); infID != "" {
+			parts = append(parts, "inference_id:"+infID)
+		}
+	case "constant_keyword":
+		if val, ok := formatConstantKeywordValue(def); ok {
+			parts = append(parts, "value:"+val)
+		}
+	case "dense_vector":
+		parts = appendDenseVectorMeta(parts, def)
+	case "knn_vector":
+		parts = appendKNNVectorMeta(parts, def)
+	}
+	return parts
+}
+
+func formatConstantKeywordValue(def map[string]any) (string, bool) {
+	raw, exists := def["value"]
+	if !exists || raw == nil {
+		return "", false
+	}
+	if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
+		return `""`, true
+	}
+	val := cleanMappingScalar(raw)
+	if val == "" {
+		return "", false
+	}
+	return val, true
+}
+
+func appendDenseVectorMeta(parts []string, def map[string]any) []string {
+	if elemType := cleanMappingStr(def["element_type"]); elemType != "" && !strings.EqualFold(elemType, "float") {
+		parts = append(parts, "element_type:"+elemType)
+	}
+	if isMappingExplicitFalse(def["index"]) {
+		parts = append(parts, "index=false")
+	}
+	if idxOpts, ok := def["index_options"].(map[string]any); ok {
+		if optType := cleanMappingStr(idxOpts["type"]); optType != "" {
+			parts = append(parts, "index_options.type:"+optType)
 		}
 	}
-	meta = strings.Join(parts, " · ")
-	return meta, analyzer, searchAnalyzer, normalizer, similarity
+	return parts
+}
+
+func appendKNNVectorMeta(parts []string, def map[string]any) []string {
+	methodMap, _ := def["method"].(map[string]any)
+	if methodMap != nil {
+		if eng := cleanMappingStr(methodMap["engine"]); eng != "" {
+			parts = append(parts, "method.engine:"+eng)
+		}
+		if mn := cleanMappingStr(methodMap["name"]); mn != "" {
+			parts = append(parts, "method.name:"+mn)
+		}
+	}
+	spaceType := cleanMappingStr(def["space_type"])
+	if spaceType == "" && methodMap != nil {
+		spaceType = cleanMappingStr(methodMap["space_type"])
+	}
+	if spaceType != "" {
+		parts = append(parts, "space_type:"+spaceType)
+	}
+	if dt := cleanMappingStr(def["data_type"]); dt != "" {
+		parts = append(parts, "data_type:"+dt)
+	}
+	if cl := cleanMappingScalar(def["compression_level"]); cl != "" {
+		parts = append(parts, "compression_level:"+cl)
+	}
+	if mode := cleanMappingStr(def["mode"]); mode != "" {
+		parts = append(parts, "mode:"+mode)
+	}
+	return parts
+}
+
+func cleanMappingStr(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return redact.SanitizeInline(strings.TrimSpace(s))
+}
+
+func cleanMappingScalar(v any) string {
+	switch val := v.(type) {
+	case string:
+		return redact.SanitizeInline(strings.TrimSpace(val))
+	case json.Number:
+		return redact.SanitizeInline(val.String())
+	case bool:
+		return strconv.FormatBool(val)
+	case int:
+		return strconv.Itoa(val)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case float64:
+		if val == float64(int64(val)) {
+			return strconv.FormatInt(int64(val), 10)
+		}
+		return strconv.FormatFloat(val, 'f', -1, 64)
+	default:
+		return ""
+	}
+}
+
+func isMappingExplicitFalse(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return !val
+	case string:
+		return strings.EqualFold(strings.TrimSpace(val), "false")
+	default:
+		return false
+	}
 }
 
 func extractMappingSubfields(def map[string]any) []string {
@@ -826,25 +991,27 @@ func extractMappingSubfields(def map[string]any) []string {
 	sfKeys := sortedStringKeys(fieldsObj)
 	subfields := make([]string, 0, len(sfKeys))
 	for _, sf := range sfKeys {
+		cleanSF := redact.SanitizeInline(sf)
 		sfDef, ok := fieldsObj[sf].(map[string]any)
 		if !ok {
-			subfields = append(subfields, sf)
+			subfields = append(subfields, cleanSF)
 			continue
 		}
-		sfType, _ := sfDef["type"].(string)
+		sfTypeRaw, _ := sfDef["type"].(string)
+		sfType := redact.SanitizeInline(strings.TrimSpace(sfTypeRaw))
 		if sfType == "" {
-			subfields = append(subfields, sf)
+			subfields = append(subfields, cleanSF)
 			continue
 		}
-		entry := sf + ":" + sfType
-		if sfAn, ok := sfDef["analyzer"].(string); ok && strings.TrimSpace(sfAn) != "" {
-			entry += "(" + redact.SanitizeInline(strings.TrimSpace(sfAn)) + ")"
-		} else if sfNorm, ok := sfDef["normalizer"].(string); ok && strings.TrimSpace(sfNorm) != "" {
-			entry += "(" + redact.SanitizeInline(strings.TrimSpace(sfNorm)) + ")"
+		entry := cleanSF + ":" + sfType
+		if sfAn := cleanMappingStr(sfDef["analyzer"]); sfAn != "" {
+			entry += "(" + sfAn + ")"
+		} else if sfNorm := cleanMappingStr(sfDef["normalizer"]); sfNorm != "" {
+			entry += "(" + sfNorm + ")"
 		}
 		subfields = append(subfields, entry)
 	}
-	return subfields
+	return sortDedupStrings(subfields)
 }
 
 func formatMappingInt(v any) string {
@@ -862,147 +1029,203 @@ func formatMappingInt(v any) string {
 	}
 }
 
-type fieldAccumulator struct {
-	types         map[string]bool
-	subfields     map[string]bool
-	nestedParents map[string]bool
-	metas         map[string]bool
-	analyzers     map[string]bool
-	searchAnalyz  map[string]bool
-	normalizers   map[string]bool
-	similarities  map[string]bool
-}
-
-func newFieldAccumulator() *fieldAccumulator {
-	return &fieldAccumulator{
-		types:         make(map[string]bool),
-		subfields:     make(map[string]bool),
-		nestedParents: make(map[string]bool),
-		metas:         make(map[string]bool),
-		analyzers:     make(map[string]bool),
-		searchAnalyz:  make(map[string]bool),
-		normalizers:   make(map[string]bool),
-		similarities:  make(map[string]bool),
-	}
-}
-
 func mergeFieldMappings(entries []FieldMapping) []FieldMapping {
 	if len(entries) == 0 {
 		return nil
 	}
-	byPath := make(map[string]*fieldAccumulator, len(entries))
-	for _, m := range entries {
-		acc, ok := byPath[m.Path]
-		if !ok {
-			acc = newFieldAccumulator()
-			byPath[m.Path] = acc
-		}
-		for _, part := range strings.Split(m.Type, "|") {
-			if part != "" {
-				acc.types[part] = true
-			}
-		}
-		for _, sf := range m.Subfields {
-			if sf != "" {
-				acc.subfields[sf] = true
-			}
-		}
-		addNonEmptySet(acc.nestedParents, m.NestedParent)
-		addNonEmptySet(acc.metas, m.Meta)
-		addNonEmptySet(acc.analyzers, m.Analyzer)
-		addNonEmptySet(acc.searchAnalyz, m.SearchAnalyzer)
-		addNonEmptySet(acc.normalizers, m.Normalizer)
-		addNonEmptySet(acc.similarities, m.Similarity)
-	}
-
-	out := make([]FieldMapping, 0, len(byPath))
-	for path, acc := range byPath {
-		out = append(out, FieldMapping{
-			Path:           path,
-			Type:           strings.Join(sortedBoolMapKeys(acc.types), "|"),
-			Subfields:      sortedBoolMapKeys(acc.subfields),
-			NestedParent:   strings.Join(sortedBoolMapKeys(acc.nestedParents), "|"),
-			Meta:           strings.Join(sortedBoolMapKeys(acc.metas), "|"),
-			Analyzer:       strings.Join(sortedBoolMapKeys(acc.analyzers), "|"),
-			SearchAnalyzer: strings.Join(sortedBoolMapKeys(acc.searchAnalyz), "|"),
-			Normalizer:     strings.Join(sortedBoolMapKeys(acc.normalizers), "|"),
-			Similarity:     strings.Join(sortedBoolMapKeys(acc.similarities), "|"),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Path < out[j].Path
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
 	})
+
+	out := make([]FieldMapping, 0, len(entries))
+	for i := 0; i < len(entries); {
+		j := i + 1
+		for j < len(entries) && entries[j].Path == entries[i].Path {
+			j++
+		}
+		if j == i+1 && !strings.Contains(entries[i].Type, "|") {
+			out = append(out, entries[i])
+		} else {
+			out = append(out, mergeFieldMappingRun(entries[i:j]))
+		}
+		i = j
+	}
 	return out
 }
 
-func addNonEmptySet(set map[string]bool, val string) {
-	if val != "" {
-		set[val] = true
+func mergeFieldMappingRun(run []FieldMapping) FieldMapping {
+	return FieldMapping{
+		Path:           run[0].Path,
+		Type:           mergeRunPipeField(run, func(m FieldMapping) string { return m.Type }),
+		Subfields:      mergeRunSubfields(run),
+		NestedParent:   mergeRunPipeField(run, func(m FieldMapping) string { return m.NestedParent }),
+		Meta:           mergeRunPipeField(run, func(m FieldMapping) string { return m.Meta }),
+		Analyzer:       mergeRunPipeField(run, func(m FieldMapping) string { return m.Analyzer }),
+		SearchAnalyzer: mergeRunPipeField(run, func(m FieldMapping) string { return m.SearchAnalyzer }),
+		Normalizer:     mergeRunPipeField(run, func(m FieldMapping) string { return m.Normalizer }),
+		Similarity:     mergeRunPipeField(run, func(m FieldMapping) string { return m.Similarity }),
 	}
 }
 
-func diffFieldMappings(left, right []FieldMapping) []FieldDiff {
-	leftMap := make(map[string]FieldMapping, len(left))
-	for _, f := range left {
-		leftMap[f.Path] = f
+func mergeRunPipeField(run []FieldMapping, get func(FieldMapping) string) string {
+	first := ""
+	var extra []string
+	for _, m := range run {
+		v := get(m)
+		if v == "" || v == first {
+			continue
+		}
+		if first == "" && !strings.Contains(v, "|") {
+			first = v
+			continue
+		}
+		if extra == nil && first != "" {
+			extra = append(extra, first)
+		}
+		for _, part := range strings.Split(v, "|") {
+			if part != "" {
+				extra = append(extra, part)
+			}
+		}
 	}
-	rightMap := make(map[string]FieldMapping, len(right))
-	for _, f := range right {
-		rightMap[f.Path] = f
+	if extra == nil {
+		return first
 	}
+	return strings.Join(sortDedupStrings(extra), "|")
+}
 
-	pathSet := make(map[string]bool, len(left)+len(right))
-	for _, f := range left {
-		pathSet[f.Path] = true
+func mergeRunSubfields(run []FieldMapping) []string {
+	var base []string
+	var combined []string
+	for _, m := range run {
+		if len(m.Subfields) == 0 {
+			continue
+		}
+		if base == nil && combined == nil {
+			base = m.Subfields
+			continue
+		}
+		if combined == nil {
+			if equalStringSlices(base, m.Subfields) {
+				continue
+			}
+			combined = make([]string, 0, len(base)+len(m.Subfields))
+			combined = append(combined, base...)
+		}
+		combined = append(combined, m.Subfields...)
 	}
-	for _, f := range right {
-		pathSet[f.Path] = true
+	if combined != nil {
+		return sortDedupStrings(combined)
 	}
-	paths := sortedBoolMapKeys(pathSet)
+	return sortDedupStrings(base)
+}
+
+func sortDedupStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	if len(in) == 1 {
+		if in[0] == "" {
+			return nil
+		}
+		return in
+	}
+	sort.Strings(in)
+	w := 0
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if w == 0 || in[w-1] != s {
+			in[w] = s
+			w++
+		}
+	}
+	if w == 0 {
+		return nil
+	}
+	return in[:w]
+}
+
+func ensureSortedFieldMappings(fields []FieldMapping) []FieldMapping {
+	sorted := sort.SliceIsSorted(fields, func(i, j int) bool {
+		return fields[i].Path < fields[j].Path
+	})
+	if sorted {
+		return fields
+	}
+	cp := make([]FieldMapping, len(fields))
+	copy(cp, fields)
+	sort.Slice(cp, func(i, j int) bool {
+		return cp[i].Path < cp[j].Path
+	})
+	return cp
+}
+
+func diffFieldMappings(left, right []FieldMapping) []FieldDiff {
+	left = ensureSortedFieldMappings(left)
+	right = ensureSortedFieldMappings(right)
 
 	diffs := make([]FieldDiff, 0)
-	for _, p := range paths {
-		lf, inL := leftMap[p]
-		rf, inR := rightMap[p]
-		if inL && !inR {
-			diffs = append(diffs, FieldDiff{
-				Path:          p,
-				Kind:          MappingRemoved,
-				Severity:      SeverityWarning,
-				LeftType:      lf.Type,
-				LeftSubfields: lf.Subfields,
-				LeftMeta:      lf.Meta,
-				LeftNested:    lf.NestedParent,
-			})
-			continue
-		}
-		if !inL && inR {
-			diffs = append(diffs, FieldDiff{
-				Path:           p,
-				Kind:           MappingAdded,
-				Severity:       SeverityInfo,
-				RightType:      rf.Type,
-				RightSubfields: rf.Subfields,
-				RightMeta:      rf.Meta,
-				RightNested:    rf.NestedParent,
-			})
-			continue
-		}
-		if fd, changed := compareSingleField(lf, rf); changed {
-			diffs = append(diffs, fd)
+	i, j := 0, 0
+	for i < len(left) && j < len(right) {
+		lf, rf := left[i], right[j]
+		switch {
+		case lf.Path < rf.Path:
+			diffs = append(diffs, newRemovedFieldDiff(lf))
+			i++
+		case lf.Path > rf.Path:
+			diffs = append(diffs, newAddedFieldDiff(rf))
+			j++
+		default:
+			if fd, changed := compareSingleField(lf, rf); changed {
+				diffs = append(diffs, fd)
+			}
+			i++
+			j++
 		}
 	}
+	for ; i < len(left); i++ {
+		diffs = append(diffs, newRemovedFieldDiff(left[i]))
+	}
+	for ; j < len(right); j++ {
+		diffs = append(diffs, newAddedFieldDiff(right[j]))
+	}
 
-	sort.Slice(diffs, func(i, j int) bool {
-		if sr1, sr2 := severityRank(diffs[i].Severity), severityRank(diffs[j].Severity); sr1 != sr2 {
+	sort.Slice(diffs, func(a, b int) bool {
+		if sr1, sr2 := severityRank(diffs[a].Severity), severityRank(diffs[b].Severity); sr1 != sr2 {
 			return sr1 < sr2
 		}
-		if kr1, kr2 := mappingKindRank(diffs[i].Kind), mappingKindRank(diffs[j].Kind); kr1 != kr2 {
+		if kr1, kr2 := mappingKindRank(diffs[a].Kind), mappingKindRank(diffs[b].Kind); kr1 != kr2 {
 			return kr1 < kr2
 		}
-		return diffs[i].Path < diffs[j].Path
+		return diffs[a].Path < diffs[b].Path
 	})
 	return diffs
+}
+
+func newRemovedFieldDiff(lf FieldMapping) FieldDiff {
+	return FieldDiff{
+		Path:          lf.Path,
+		Kind:          MappingRemoved,
+		Severity:      SeverityWarning,
+		LeftType:      lf.Type,
+		LeftSubfields: lf.Subfields,
+		LeftMeta:      lf.Meta,
+		LeftNested:    lf.NestedParent,
+	}
+}
+
+func newAddedFieldDiff(rf FieldMapping) FieldDiff {
+	return FieldDiff{
+		Path:           rf.Path,
+		Kind:           MappingAdded,
+		Severity:       SeverityInfo,
+		RightType:      rf.Type,
+		RightSubfields: rf.Subfields,
+		RightMeta:      rf.Meta,
+		RightNested:    rf.NestedParent,
+	}
 }
 
 func compareSingleField(lf, rf FieldMapping) (FieldDiff, bool) {
@@ -1056,10 +1279,57 @@ func classifyMetaChangeSeverity(lf, rf FieldMapping) Severity {
 	if lAn != rAn || lSan != rSan || lNorm != rNorm || lSim != rSim {
 		return SeverityBreaking
 	}
+	if extractBreakingMetaSignature(lf.Meta) != extractBreakingMetaSignature(rf.Meta) {
+		return SeverityBreaking
+	}
 	if subfieldAnalyzerOrTypeChanged(lf.Subfields, rf.Subfields) {
 		return SeverityBreaking
 	}
 	return SeverityWarning
+}
+
+var breakingMetaTokenPrefixes = []string{
+	"inference_id:",
+	"value:",
+	"element_type:",
+	"index=",
+	"index_options.type:",
+	"method.engine:",
+	"method.name:",
+	"space_type:",
+	"data_type:",
+	"compression_level:",
+	"mode:",
+}
+
+func extractBreakingMetaSignature(meta string) string {
+	if meta == "" {
+		return ""
+	}
+	branches := strings.Split(meta, "|")
+	keptBranches := make([]string, 0, len(branches))
+	for _, br := range branches {
+		var kept []string
+		for _, tok := range strings.Split(br, " · ") {
+			tok = strings.TrimSpace(tok)
+			if isBreakingMetaToken(tok) {
+				kept = append(kept, tok)
+			}
+		}
+		if len(kept) > 0 {
+			keptBranches = append(keptBranches, strings.Join(kept, " · "))
+		}
+	}
+	return strings.Join(keptBranches, "|")
+}
+
+func isBreakingMetaToken(tok string) bool {
+	for _, pref := range breakingMetaTokenPrefixes {
+		if strings.HasPrefix(tok, pref) {
+			return true
+		}
+	}
+	return false
 }
 
 func effectiveAnalysisMeta(f FieldMapping) (analyzer, searchAnalyzer, normalizer, similarity string) {
@@ -1078,7 +1348,7 @@ func effectiveAnalysisMeta(f FieldMapping) (analyzer, searchAnalyzer, normalizer
 			normalizer = strings.TrimPrefix(tok, "norm:")
 		case strings.HasPrefix(tok, "similarity:"):
 			similarity = strings.TrimPrefix(tok, "similarity:")
-		case !strings.Contains(tok, ":") && f.Type != "date":
+		case !strings.ContainsAny(tok, ":=") && f.Type != "date":
 			similarity = tok
 		}
 	}
@@ -1241,8 +1511,13 @@ func isVolatileSetting(shortKey string) bool {
 		"history.uuid":
 		return true
 	}
+	if strings.HasPrefix(shortKey, "store.snapshot.") {
+		sub := strings.TrimPrefix(shortKey, "store.snapshot.")
+		return sub != "type" && sub != "cache" && !strings.HasPrefix(sub, "cache.")
+	}
 	return strings.HasPrefix(shortKey, "history.uuid.") ||
 		shortKey == "resize" || strings.HasPrefix(shortKey, "resize.") ||
+		shortKey == "shrink.source" || strings.HasPrefix(shortKey, "shrink.source.") ||
 		shortKey == "routing.allocation.initial_recovery" || strings.HasPrefix(shortKey, "routing.allocation.initial_recovery.")
 }
 
@@ -1283,28 +1558,30 @@ func mergeMultiIndexSettings(sideName string, idxNames []string, perIndex []map[
 	}
 	allKeys := sortedBoolMapKeys(allKeySet)
 
-	merged := make(map[string]string, len(allKeys))
+	newestIdx := idxNames[len(idxNames)-1]
+	newest := perIndex[len(perIndex)-1]
+	merged := make(map[string]string, len(newest))
 	var warnings []string
 
 	for _, k := range allKeys {
 		distinct := make(map[string]bool)
-		repVal := ""
-		repIdx := ""
-		for i, m := range perIndex {
+		for _, m := range perIndex {
 			if v, ok := m[k]; ok {
 				distinct[v] = true
-				repVal = v
-				repIdx = idxNames[i]
 			} else {
 				distinct["<unset>"] = true
 			}
 		}
-		merged[k] = repVal
+		repVal := "<unset>"
+		if v, ok := newest[k]; ok {
+			merged[k] = v
+			repVal = v
+		}
 		if len(distinct) > 1 {
 			vals := sortedBoolMapKeys(distinct)
 			warnings = append(warnings, fmt.Sprintf(
 				"%s settings conflict on %q across %d backing indices (%s; using %s=%s)",
-				sideName, k, len(idxNames), strings.Join(vals, " vs "), repIdx, repVal,
+				sideName, k, len(idxNames), strings.Join(vals, " vs "), newestIdx, repVal,
 			))
 		}
 	}

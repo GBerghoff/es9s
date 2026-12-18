@@ -46,14 +46,15 @@ type ClusterSummary struct {
 
 // Report is the structured diagnostic output returned by Diagnose.
 type Report struct {
-	ClusterName string         `json:"cluster_name"`
-	Flavor      client.Flavor  `json:"flavor"`
-	Version     string         `json:"version"`
-	Status      string         `json:"status"`
-	ExitCode    int            `json:"exit_code"`
-	Summary     ClusterSummary `json:"summary"`
-	Findings    []Finding      `json:"findings"`
-	Warnings    []string       `json:"warnings,omitempty"`
+	ClusterName    string         `json:"cluster_name"`
+	Flavor         client.Flavor  `json:"flavor"`
+	Version        string         `json:"version"`
+	Status         string         `json:"status"`
+	ExitCode       int            `json:"exit_code"`
+	Summary        ClusterSummary `json:"summary"`
+	Findings       []Finding      `json:"findings"`
+	Warnings       []string       `json:"warnings,omitempty"`
+	benignWarnings int
 }
 
 type unassignedGroup struct {
@@ -69,8 +70,20 @@ func shouldFetchDoctorShards(health *client.ClusterHealth) bool {
 		return false
 	}
 	return health.UnassignedShards > 0 ||
-		strings.EqualFold(health.Status, "red") ||
-		strings.EqualFold(health.Status, "yellow")
+		strings.EqualFold(strings.TrimSpace(health.Status), "red")
+}
+
+func isServerlessUnsupportedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, marker := range []string{"(HTTP 404)", "(HTTP 405)", "(HTTP 410)", "(HTTP 501)"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // Diagnose inspects cluster health, node resources, and unassigned shards to produce a Report.
@@ -116,7 +129,7 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	wg.Wait()
 
 	if infoErr != nil {
-		if client.IsHTTPForbidden(infoErr) {
+		if client.IsHTTPForbidden(infoErr) || isServerlessUnsupportedErr(infoErr) {
 			info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
 		} else {
 			return nil, infoErr
@@ -127,6 +140,9 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	}
 	if nodesErr != nil && exitcode.CodeOf(nodesErr) == exitcode.Connection {
 		return nil, nodesErr
+	}
+	if info != nil && info.Flavor == client.FlavorOpenSearch && lcErr != nil && exitcode.CodeOf(lcErr) != exitcode.Connection {
+		lifecycleErrs, lcErr = c.LifecycleErrorsForFlavor(ctx, client.FlavorOpenSearch)
 	}
 	if lcErr != nil && exitcode.CodeOf(lcErr) == exitcode.Connection {
 		return nil, lcErr
@@ -212,7 +228,12 @@ func DiagnoseSnapshot(ctx context.Context, c *client.Client, snap Snapshot) (*Re
 		if exitcode.CodeOf(snap.NodesErr) == exitcode.Connection {
 			return nil, snap.NodesErr
 		}
-		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query _cat/nodes: %v", snap.NodesErr))
+		if isServerlessUnsupportedErr(snap.NodesErr) {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("node telemetry unavailable (_cat/nodes unsupported): %v", snap.NodesErr))
+			rep.benignWarnings++
+		} else {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query _cat/nodes: %v", snap.NodesErr))
+		}
 	} else {
 		rep.Findings = append(rep.Findings, checkNodeResources(snap.Nodes, status, &rep.Summary)...)
 	}
@@ -255,32 +276,51 @@ func DiagnoseSnapshot(ctx context.Context, c *client.Client, snap Snapshot) (*Re
 	return rep, nil
 }
 
+type explainSlot struct {
+	exp *client.AllocationExplain
+	err error
+}
+
 func explainUnassignedShards(ctx context.Context, c *client.Client, health *client.ClusterHealth, shards []client.ShardInfo, rep *Report) error {
 	if c == nil {
 		return nil
 	}
 	groups := groupUnassignedShards(shards)
 	if len(groups) > 0 {
-		explainFindings := make([]Finding, 0, len(groups))
 		limit := min(len(groups), maxExplainGroups)
+		results := make([]explainSlot, limit)
+		var wg sync.WaitGroup
+		wg.Add(limit)
+		for i := 0; i < limit; i++ {
+			go func(idx int, g unassignedGroup) {
+				defer wg.Done()
+				exp, eerr := c.AllocationExplain(ctx, &client.ExplainRequest{
+					Index:   g.Index,
+					Shard:   g.SampleShard,
+					Primary: g.Primary,
+				})
+				results[idx] = explainSlot{exp: exp, err: eerr}
+			}(i, groups[i])
+		}
+		wg.Wait()
+
+		explainFindings := make([]Finding, 0, limit)
 		for i := 0; i < limit; i++ {
 			g := groups[i]
-			exp, eerr := c.AllocationExplain(ctx, &client.ExplainRequest{
-				Index:   g.Index,
-				Shard:   g.SampleShard,
-				Primary: g.Primary,
-			})
-			if eerr != nil {
-				if errors.Is(eerr, client.ErrNoUnassignedShards) {
+			res := results[i]
+			if res.err != nil {
+				if errors.Is(res.err, client.ErrNoUnassignedShards) {
 					continue
 				}
-				if exitcode.CodeOf(eerr) == exitcode.Connection {
-					return eerr
+				if exitcode.CodeOf(res.err) == exitcode.Connection {
+					return res.err
 				}
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf("allocation explain failed for %s[%d]: %v", g.Index, g.SampleShard, eerr))
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("allocation explain failed for %s[%d]: %v", g.Index, g.SampleShard, res.err))
 				continue
 			}
-			explainFindings = append(explainFindings, TranslateExplain(exp, health.NumberOfDataNodes, g.Count, []string{g.Index}))
+			if res.exp != nil {
+				explainFindings = append(explainFindings, TranslateExplain(res.exp, health.NumberOfDataNodes, g.Count, []string{g.Index}))
+			}
 		}
 		if len(groups) > maxExplainGroups {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("inspected first %d of %d unassigned shard groups; run 'es9s explain --index <name>' for others", maxExplainGroups, len(groups)))
@@ -303,22 +343,59 @@ func explainUnassignedShards(ctx context.Context, c *client.Client, health *clie
 	return nil
 }
 
-func isDataCapableRole(role string) bool {
+// IsDataCapableRole reports whether a `/_cat/nodes` role string represents a node that can hold shard data.
+// An empty role string defaults to true (missing metadata), while "-" denotes a coordinating-only node.
+func IsDataCapableRole(role string) bool {
 	r := strings.ToLower(strings.TrimSpace(role))
-	if r == "" || r == "-" {
+	if r == "" {
 		return true
 	}
-	if strings.Contains(r, ",") || strings.Contains(r, "_") || len(r) > 12 {
-		for _, tok := range []string{"data", "hot", "warm", "cold", "frozen", "content"} {
-			if strings.Contains(r, tok) {
+	if r == "-" {
+		return false
+	}
+	tokens := strings.FieldsFunc(r, func(c rune) bool {
+		return c == ',' || c == ' ' || c == '\t' || c == '/'
+	})
+	for _, tok := range tokens {
+		if ok, isWord := classifyWordNodeRole(tok); isWord {
+			if ok {
 				return true
 			}
+			continue
 		}
-		if strings.Contains(r, "master") || strings.Contains(r, "cluster_manager") || strings.Contains(r, "ingest") || strings.Contains(r, "coordinating") {
-			return false
+		if strings.ContainsAny(tok, "dhwcfs") {
+			return true
 		}
 	}
-	return strings.ContainsAny(r, "dhwcfs")
+	return false
+}
+
+func isDataCapableRole(role string) bool {
+	return IsDataCapableRole(role)
+}
+
+func classifyWordNodeRole(tok string) (dataCapable bool, isWord bool) {
+	if strings.HasPrefix(tok, "data_") {
+		return true, true
+	}
+	switch tok {
+	case "data", "hot", "warm", "cold", "frozen", "content", "search":
+		return true, true
+	case "-", "master", "cluster_manager", "ingest", "transform",
+		"coordinating", "coordinating_only", "only_coordinating",
+		"ml", "machine_learning", "voting_only", "remote_cluster_client",
+		"dedicated_master", "client":
+		return false, true
+	}
+	if strings.Contains(tok, "_") {
+		for _, sub := range []string{"data", "hot", "warm", "cold", "frozen", "content"} {
+			if strings.Contains(tok, sub) {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	return false, false
 }
 
 func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *ClusterSummary) []Finding {
@@ -534,7 +611,7 @@ func computeExitCode(rep *Report) int {
 	if rep.Status == "red" || hasSeverity(rep.Findings, SeverityCritical) {
 		return exitcode.Critical
 	}
-	if rep.Status == "yellow" || hasSeverity(rep.Findings, SeverityWarning) || len(rep.Warnings) > 0 {
+	if rep.Status == "yellow" || hasSeverity(rep.Findings, SeverityWarning) || len(rep.Warnings) > rep.benignWarnings {
 		return exitcode.Warning
 	}
 	return exitcode.OK

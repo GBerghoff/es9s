@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -14,6 +16,7 @@ import (
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
+	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/ui"
 )
@@ -61,6 +64,7 @@ type TabularResult struct {
 	RowCount  int             `json:"row_count"`
 	TotalRows int             `json:"total_rows,omitempty"`
 	Truncated bool            `json:"truncated,omitempty"`
+	IsPartial bool            `json:"is_partial,omitempty"`
 }
 
 // WriteJSON encodes v as 2-space indented JSON without HTML escaping, while
@@ -258,6 +262,9 @@ func collectIndexMappings(idxVal any, out *[]FieldMapping) {
 		if !ok {
 			continue
 		}
+		if runtimeProps, ok := typeMap["runtime"].(map[string]any); ok {
+			walkProperties("", "", runtimeProps, out)
+		}
 		if props, ok := typeMap["properties"].(map[string]any); ok {
 			walkProperties("", "", props, out)
 		}
@@ -268,67 +275,126 @@ func mergeFieldMappings(entries []FieldMapping) []FieldMapping {
 	if len(entries) == 0 {
 		return nil
 	}
-	type fieldAcc struct {
-		types        map[string]bool
-		subfields    map[string]bool
-		nestedParent string
-		meta         string
-	}
-	byPath := make(map[string]*fieldAcc, len(entries))
-	for _, m := range entries {
-		acc, ok := byPath[m.Path]
-		if !ok {
-			acc = &fieldAcc{
-				types:     make(map[string]bool),
-				subfields: make(map[string]bool),
-			}
-			byPath[m.Path] = acc
-		}
-		for _, part := range strings.Split(m.Type, "|") {
-			if part != "" {
-				acc.types[part] = true
-			}
-		}
-		for _, sf := range m.Subfields {
-			if sf != "" {
-				acc.subfields[sf] = true
-			}
-		}
-		if acc.nestedParent == "" && m.NestedParent != "" {
-			acc.nestedParent = m.NestedParent
-		}
-		if acc.meta == "" && m.Meta != "" {
-			acc.meta = m.Meta
-		}
-	}
-
-	out := make([]FieldMapping, 0, len(byPath))
-	for path, acc := range byPath {
-		types := sortedMapKeys(acc.types)
-		out = append(out, FieldMapping{
-			Path:         path,
-			Type:         strings.Join(types, "|"),
-			Subfields:    sortedMapKeys(acc.subfields),
-			NestedParent: acc.nestedParent,
-			Meta:         acc.meta,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Path < out[j].Path
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
 	})
+
+	out := make([]FieldMapping, 0, len(entries))
+	for i := 0; i < len(entries); {
+		j := i + 1
+		for j < len(entries) && entries[j].Path == entries[i].Path {
+			j++
+		}
+		if j == i+1 && !strings.Contains(entries[i].Type, "|") {
+			out = append(out, entries[i])
+		} else {
+			out = append(out, mergeFieldMappingRun(entries[i:j]))
+		}
+		i = j
+	}
 	return out
 }
 
-func sortedMapKeys(m map[string]bool) []string {
-	if len(m) == 0 {
+func mergeFieldMappingRun(run []FieldMapping) FieldMapping {
+	return FieldMapping{
+		Path:         run[0].Path,
+		Type:         mergeRenderPipeField(run, func(m FieldMapping) string { return m.Type }),
+		Subfields:    mergeRenderSubfields(run),
+		NestedParent: mergeRenderPipeField(run, func(m FieldMapping) string { return m.NestedParent }),
+		Meta:         mergeRenderPipeField(run, func(m FieldMapping) string { return m.Meta }),
+	}
+}
+
+func mergeRenderPipeField(run []FieldMapping, get func(FieldMapping) string) string {
+	first := ""
+	var extra []string
+	for _, m := range run {
+		v := get(m)
+		if v == "" || v == first {
+			continue
+		}
+		if first == "" && !strings.Contains(v, "|") {
+			first = v
+			continue
+		}
+		if extra == nil && first != "" {
+			extra = append(extra, first)
+		}
+		for _, part := range strings.Split(v, "|") {
+			if part != "" {
+				extra = append(extra, part)
+			}
+		}
+	}
+	if extra == nil {
+		return first
+	}
+	return strings.Join(sortDedupRenderStrings(extra), "|")
+}
+
+func mergeRenderSubfields(run []FieldMapping) []string {
+	var base []string
+	var combined []string
+	for _, m := range run {
+		if len(m.Subfields) == 0 {
+			continue
+		}
+		if base == nil && combined == nil {
+			base = m.Subfields
+			continue
+		}
+		if combined == nil {
+			if equalRenderSlices(base, m.Subfields) {
+				continue
+			}
+			combined = make([]string, 0, len(base)+len(m.Subfields))
+			combined = append(combined, base...)
+		}
+		combined = append(combined, m.Subfields...)
+	}
+	if combined != nil {
+		return sortDedupRenderStrings(combined)
+	}
+	return sortDedupRenderStrings(base)
+}
+
+func equalRenderSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortDedupRenderStrings(in []string) []string {
+	if len(in) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
+	if len(in) == 1 {
+		if in[0] == "" {
+			return nil
+		}
+		return in
 	}
-	sort.Strings(out)
-	return out
+	sort.Strings(in)
+	w := 0
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if w == 0 || in[w-1] != s {
+			in[w] = s
+			w++
+		}
+	}
+	if w == 0 {
+		return nil
+	}
+	return in[:w]
 }
 
 func walkProperties(prefix, nestedParent string, props map[string]any, out *[]FieldMapping) {
@@ -338,17 +404,20 @@ func walkProperties(prefix, nestedParent string, props map[string]any, out *[]Fi
 	}
 	sort.Strings(keys)
 
+	cleanNested := redact.SanitizeInline(nestedParent)
 	for _, name := range keys {
-		fullPath := name
+		cleanName := redact.SanitizeInline(name)
+		fullPath := cleanName
 		if prefix != "" {
-			fullPath = prefix + "." + name
+			fullPath = prefix + "." + cleanName
 		}
 		def, ok := props[name].(map[string]any)
 		if !ok {
 			continue
 		}
 
-		rawTyp, _ := def["type"].(string)
+		rawTypStr, _ := def["type"].(string)
+		rawTyp := redact.SanitizeInline(strings.TrimSpace(rawTypStr))
 		subProps, hasNested := def["properties"].(map[string]any)
 		typ := rawTyp
 		if typ == "" {
@@ -360,11 +429,11 @@ func walkProperties(prefix, nestedParent string, props map[string]any, out *[]Fi
 			Path:         fullPath,
 			Type:         typ,
 			Subfields:    subfields,
-			NestedParent: nestedParent,
+			NestedParent: cleanNested,
 			Meta:         extractMappingMeta(rawTyp, def),
 		})
 		if hasNested {
-			childNested := nestedParent
+			childNested := cleanNested
 			if rawTyp == "nested" {
 				childNested = fullPath
 			}
@@ -375,45 +444,167 @@ func walkProperties(prefix, nestedParent string, props map[string]any, out *[]Fi
 
 func extractMappingMeta(rawTyp string, def map[string]any) string {
 	var parts []string
-	if sim, ok := def["similarity"].(string); ok && strings.TrimSpace(sim) != "" {
-		parts = append(parts, redact.SanitizeInline(strings.TrimSpace(sim)))
+	if sim := cleanRenderMappingStr(def["similarity"]); sim != "" {
+		parts = append(parts, sim)
 	}
-	if an, ok := def["analyzer"].(string); ok && strings.TrimSpace(an) != "" {
-		parts = append(parts, "analyzer:"+redact.SanitizeInline(strings.TrimSpace(an)))
+	if an := cleanRenderMappingStr(def["analyzer"]); an != "" {
+		parts = append(parts, "analyzer:"+an)
 	}
-	if san, ok := def["search_analyzer"].(string); ok && strings.TrimSpace(san) != "" {
-		parts = append(parts, "search_analyzer:"+redact.SanitizeInline(strings.TrimSpace(san)))
+	if san := cleanRenderMappingStr(def["search_analyzer"]); san != "" {
+		parts = append(parts, "search_analyzer:"+san)
 	}
-	if norm, ok := def["normalizer"].(string); ok && strings.TrimSpace(norm) != "" {
-		parts = append(parts, "norm:"+redact.SanitizeInline(strings.TrimSpace(norm)))
+	if norm := cleanRenderMappingStr(def["normalizer"]); norm != "" {
+		parts = append(parts, "norm:"+norm)
 	}
-	if ig := formatMappingInt(def["ignore_above"]); ig != "" {
+	if ig := redact.SanitizeInline(formatMappingInt(def["ignore_above"])); ig != "" {
 		parts = append(parts, "ignore_above:"+ig)
 	}
-	if rawTyp == "date" {
-		if fmtStr, ok := def["format"].(string); ok && strings.TrimSpace(fmtStr) != "" {
-			parts = append(parts, redact.SanitizeInline(strings.TrimSpace(fmtStr)))
+	parts = appendRenderTypeSpecificMeta(parts, rawTyp, def)
+	return redact.SanitizeInline(strings.Join(parts, " · "))
+}
+
+func appendRenderTypeSpecificMeta(parts []string, rawTyp string, def map[string]any) []string {
+	switch rawTyp {
+	case "date":
+		if fmtStr := cleanRenderMappingStr(def["format"]); fmtStr != "" {
+			parts = append(parts, fmtStr)
+		}
+	case "semantic_text":
+		if infID := cleanRenderMappingStr(def["inference_id"]); infID != "" {
+			parts = append(parts, "inference_id:"+infID)
+		}
+	case "constant_keyword":
+		if val, ok := formatRenderConstantKeywordValue(def); ok {
+			parts = append(parts, "value:"+val)
+		}
+	case "dense_vector":
+		parts = appendRenderDenseVectorMeta(parts, def)
+	case "knn_vector":
+		parts = appendRenderKNNVectorMeta(parts, def)
+	}
+	return parts
+}
+
+func formatRenderConstantKeywordValue(def map[string]any) (string, bool) {
+	raw, exists := def["value"]
+	if !exists || raw == nil {
+		return "", false
+	}
+	if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
+		return `""`, true
+	}
+	val := cleanRenderMappingScalar(raw)
+	if val == "" {
+		return "", false
+	}
+	return val, true
+}
+
+func appendRenderDenseVectorMeta(parts []string, def map[string]any) []string {
+	if elemType := cleanRenderMappingStr(def["element_type"]); elemType != "" && !strings.EqualFold(elemType, "float") {
+		parts = append(parts, "element_type:"+elemType)
+	}
+	if isRenderExplicitFalse(def["index"]) {
+		parts = append(parts, "index=false")
+	}
+	if idxOpts, ok := def["index_options"].(map[string]any); ok {
+		if optType := cleanRenderMappingStr(idxOpts["type"]); optType != "" {
+			parts = append(parts, "index_options.type:"+optType)
 		}
 	}
-	return strings.Join(parts, " · ")
+	return parts
+}
+
+func appendRenderKNNVectorMeta(parts []string, def map[string]any) []string {
+	methodMap, _ := def["method"].(map[string]any)
+	if methodMap != nil {
+		if eng := cleanRenderMappingStr(methodMap["engine"]); eng != "" {
+			parts = append(parts, "method.engine:"+eng)
+		}
+		if mn := cleanRenderMappingStr(methodMap["name"]); mn != "" {
+			parts = append(parts, "method.name:"+mn)
+		}
+	}
+	spaceType := cleanRenderMappingStr(def["space_type"])
+	if spaceType == "" && methodMap != nil {
+		spaceType = cleanRenderMappingStr(methodMap["space_type"])
+	}
+	if spaceType != "" {
+		parts = append(parts, "space_type:"+spaceType)
+	}
+	if dt := cleanRenderMappingStr(def["data_type"]); dt != "" {
+		parts = append(parts, "data_type:"+dt)
+	}
+	if cl := cleanRenderMappingScalar(def["compression_level"]); cl != "" {
+		parts = append(parts, "compression_level:"+cl)
+	}
+	if mode := cleanRenderMappingStr(def["mode"]); mode != "" {
+		parts = append(parts, "mode:"+mode)
+	}
+	return parts
+}
+
+func cleanRenderMappingStr(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return redact.SanitizeInline(strings.TrimSpace(s))
+}
+
+func cleanRenderMappingScalar(v any) string {
+	switch val := v.(type) {
+	case string:
+		return redact.SanitizeInline(strings.TrimSpace(val))
+	case json.Number:
+		return redact.SanitizeInline(val.String())
+	case bool:
+		return strconv.FormatBool(val)
+	case int:
+		return strconv.Itoa(val)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case float64:
+		if val == float64(int64(val)) {
+			return strconv.FormatInt(int64(val), 10)
+		}
+		return strconv.FormatFloat(val, 'f', -1, 64)
+	default:
+		return ""
+	}
+}
+
+func isRenderExplicitFalse(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return !val
+	case string:
+		return strings.EqualFold(strings.TrimSpace(val), "false")
+	default:
+		return false
+	}
 }
 
 func decorateMappingType(typ string, def map[string]any) string {
 	switch typ {
 	case "dense_vector":
-		if dims := formatMappingInt(def["dims"]); dims != "" {
+		if dims := redact.SanitizeInline(formatMappingInt(def["dims"])); dims != "" {
 			return fmt.Sprintf("dense_vector[%s]", dims)
 		}
 	case "knn_vector":
-		if dims := formatMappingInt(def["dimension"]); dims != "" {
-			return fmt.Sprintf("knn_vector[%s]", dims)
+		dims := formatMappingInt(def["dimension"])
+		if dims == "" {
+			dims = formatMappingInt(def["dims"])
+		}
+		if cleanDims := redact.SanitizeInline(dims); cleanDims != "" {
+			return fmt.Sprintf("knn_vector[%s]", cleanDims)
 		}
 	case "alias":
-		if target, ok := def["path"].(string); ok && strings.TrimSpace(target) != "" {
-			return "alias->" + strings.TrimSpace(target)
+		if target := cleanRenderMappingStr(def["path"]); target != "" {
+			return "alias->" + target
 		}
 	}
-	return typ
+	return redact.SanitizeInline(typ)
 }
 
 func formatMappingInt(v any) string {
@@ -443,24 +634,27 @@ func extractMappingSubfields(def map[string]any) []string {
 	sort.Strings(sfKeys)
 	subfields := make([]string, 0, len(sfKeys))
 	for _, sf := range sfKeys {
+		cleanSF := redact.SanitizeInline(sf)
 		sfDef, ok := fieldsObj[sf].(map[string]any)
 		if !ok {
-			subfields = append(subfields, sf)
+			subfields = append(subfields, cleanSF)
 			continue
 		}
-		if sfType, ok := sfDef["type"].(string); ok && sfType != "" {
-			entry := sf + ":" + sfType
-			if sfAn, ok := sfDef["analyzer"].(string); ok && strings.TrimSpace(sfAn) != "" {
-				entry += "(" + redact.SanitizeInline(strings.TrimSpace(sfAn)) + ")"
-			} else if sfNorm, ok := sfDef["normalizer"].(string); ok && strings.TrimSpace(sfNorm) != "" {
-				entry += "(" + redact.SanitizeInline(strings.TrimSpace(sfNorm)) + ")"
+		sfTypeRaw, _ := sfDef["type"].(string)
+		sfType := redact.SanitizeInline(strings.TrimSpace(sfTypeRaw))
+		if sfType != "" {
+			entry := cleanSF + ":" + sfType
+			if sfAn := cleanRenderMappingStr(sfDef["analyzer"]); sfAn != "" {
+				entry += "(" + sfAn + ")"
+			} else if sfNorm := cleanRenderMappingStr(sfDef["normalizer"]); sfNorm != "" {
+				entry += "(" + sfNorm + ")"
 			}
 			subfields = append(subfields, entry)
 		} else {
-			subfields = append(subfields, sf)
+			subfields = append(subfields, cleanSF)
 		}
 	}
-	return subfields
+	return sortDedupRenderStrings(subfields)
 }
 
 // PruneExplain returns a shallow copy of exp containing only non-YES deciders per node,
@@ -1042,13 +1236,19 @@ func ParseTabularResult(dialect string, raw []byte, compactVectors bool, maxRows
 	}
 
 	var payload struct {
-		Took     *int64          `json:"took"`
-		Columns  []TabularColumn `json:"columns"`
-		Values   [][]any         `json:"values"`
-		Schema   []TabularColumn `json:"schema"`
-		Datarows [][]any         `json:"datarows"`
-		Total    *int            `json:"total"`
-		Error    any             `json:"error"`
+		Took      *int64          `json:"took"`
+		IsPartial bool            `json:"is_partial"`
+		Columns   []TabularColumn `json:"columns"`
+		Values    [][]any         `json:"values"`
+		Schema    []TabularColumn `json:"schema"`
+		Datarows  [][]any         `json:"datarows"`
+		Total     *int            `json:"total"`
+		Status    any             `json:"status"`
+		Error     any             `json:"error"`
+		Shards    *struct {
+			Total  int `json:"total"`
+			Failed int `json:"failed"`
+		} `json:"_shards"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
@@ -1056,10 +1256,12 @@ func ParseTabularResult(dialect string, raw []byte, compactVectors bool, maxRows
 		return nil, err
 	}
 
+	statusCode := parseTabularStatus(payload.Status)
+	if statusCode >= 400 || isTabularErrorPresent(payload.Error) {
+		return nil, buildTabularPayloadError(dialect, statusCode, payload.Error)
+	}
+
 	if payload.Columns == nil && payload.Schema == nil {
-		if msg := extractTabularError(payload.Error); msg != "" {
-			return nil, fmt.Errorf("%s", msg)
-		}
 		return nil, fmt.Errorf("unrecognized tabular response: missing columns or schema")
 	}
 
@@ -1101,6 +1303,8 @@ func ParseTabularResult(dialect string, raw []byte, compactVectors bool, maxRows
 		}
 	}
 
+	isPartial := payload.IsPartial || (payload.Shards != nil && payload.Shards.Failed > 0)
+
 	return &TabularResult{
 		Dialect:   dialect,
 		Took:      payload.Took,
@@ -1109,7 +1313,71 @@ func ParseTabularResult(dialect string, raw []byte, compactVectors bool, maxRows
 		RowCount:  len(outRows),
 		TotalRows: totalRows,
 		Truncated: truncated,
+		IsPartial: isPartial,
 	}, nil
+}
+
+func parseTabularStatus(v any) int {
+	switch val := v.(type) {
+	case json.Number:
+		n, err := val.Int64()
+		if err == nil {
+			return int(n)
+		}
+	case float64:
+		return int(val)
+	case int:
+		return val
+	case int64:
+		return int(val)
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func isTabularErrorPresent(errVal any) bool {
+	if errVal == nil {
+		return false
+	}
+	switch v := errVal.(type) {
+	case bool:
+		return v
+	case string:
+		return strings.TrimSpace(v) != ""
+	case map[string]any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
+func buildTabularPayloadError(dialect string, statusCode int, errVal any) error {
+	msg := extractTabularError(errVal)
+	safeDialect := strings.TrimSpace(sanitizeLine(dialect))
+	if safeDialect == "" {
+		safeDialect = "tabular"
+	}
+	code := exitcode.BadRequest
+	switch {
+	case statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden:
+		code = exitcode.Auth
+	case statusCode >= 500:
+		code = exitcode.Critical
+	}
+	if statusCode >= 400 {
+		if msg != "" {
+			return exitcode.New(code, fmt.Sprintf("%s query failed (HTTP %d): %s", safeDialect, statusCode, msg), nil)
+		}
+		return exitcode.New(code, fmt.Sprintf("%s query failed (HTTP %d)", safeDialect, statusCode), nil)
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("%s query returned error response", safeDialect)
+	}
+	return exitcode.New(code, msg, nil)
 }
 
 func extractTabularError(errVal any) string {
@@ -1130,8 +1398,14 @@ func extractTabularError(errVal any) string {
 		if details != "" {
 			return sanitizeLine(details)
 		}
+		if message, ok := v["message"].(string); ok && strings.TrimSpace(message) != "" {
+			return sanitizeLine(strings.TrimSpace(message))
+		}
 		if typ, ok := v["type"].(string); ok && strings.TrimSpace(typ) != "" {
 			return sanitizeLine(strings.TrimSpace(typ))
+		}
+		if encoded, err := encodeJSONCompact(v); err == nil && len(encoded) > 0 {
+			return Truncate(sanitizeLine(string(encoded)), 160)
 		}
 	}
 	return ""
@@ -1236,10 +1510,14 @@ func formatTabularHeader(res *TabularResult, st ui.Styles) string {
 	if res.Took != nil {
 		meta = append(meta, fmt.Sprintf("took %dms", *res.Took))
 	}
+	header := fmt.Sprintf("%s · %d %s", st.Title.Render(dialect), res.RowCount, rowWord)
 	if len(meta) > 0 {
-		return fmt.Sprintf("%s · %d %s (%s)", st.Title.Render(dialect), res.RowCount, rowWord, strings.Join(meta, ", "))
+		header = fmt.Sprintf("%s · %d %s (%s)", st.Title.Render(dialect), res.RowCount, rowWord, strings.Join(meta, ", "))
 	}
-	return fmt.Sprintf("%s · %d %s", st.Title.Render(dialect), res.RowCount, rowWord)
+	if res.IsPartial {
+		header += "  " + st.Warn.Render("[PARTIAL]")
+	}
+	return header
 }
 
 func buildTabularCellGrid(rows [][]any, numCols int, colWidths []int) [][]string {
@@ -1393,11 +1671,13 @@ func NodesText(nodes []client.NodeInfo, st ui.Styles) string {
 			heapCell = st.Warn.Render(heapCell)
 		}
 		diskCell := fmt.Sprintf("%5.1f%%", n.DiskUsedPercent)
-		switch {
-		case n.DiskUsedPercent >= 90:
-			diskCell = st.Fail.Render(diskCell)
-		case n.DiskUsedPercent >= 85:
-			diskCell = st.Warn.Render(diskCell)
+		if doctor.IsDataCapableRole(n.Role) {
+			switch {
+			case n.DiskUsedPercent >= 90:
+				diskCell = st.Fail.Render(diskCell)
+			case n.DiskUsedPercent >= 85:
+				diskCell = st.Warn.Render(diskCell)
+			}
 		}
 
 		fmt.Fprintf(&b, "%s %s %s %-2s %4.0f%% %6.2f %s %4.0f%% %s %6d\n",
