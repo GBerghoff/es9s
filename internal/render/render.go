@@ -20,9 +20,11 @@ import (
 
 // FieldMapping represents one flattened field extracted from an index mapping.
 type FieldMapping struct {
-	Path      string   `json:"path"`
-	Type      string   `json:"type"`
-	Subfields []string `json:"subfields,omitempty"`
+	Path         string   `json:"path"`
+	Type         string   `json:"type"`
+	Subfields    []string `json:"subfields,omitempty"`
+	NestedParent string   `json:"-"`
+	Meta         string   `json:"-"`
 }
 
 // InspectResult bundles index metadata, flattened mappings, settings, and sample docs.
@@ -74,6 +76,67 @@ func FormatBytes(b int64) string {
 		return fmt.Sprintf("%d B", b)
 	}
 	return fmt.Sprintf("%.1f %s", val, units[idx])
+}
+
+// FormatCount formats a document or event count using compact SI suffixes for large values.
+func FormatCount(n int64) string {
+	if n < 0 {
+		return "0"
+	}
+	switch {
+	case n >= 1_000_000_000:
+		return fmt.Sprintf("%.1fB", float64(n)/1_000_000_000)
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 10_000:
+		return fmt.Sprintf("%.1fK", float64(n)/1_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%d,%03d", n/1000, n%1000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+// TruncateMiddle shortens plain text s to maxWidth display columns while preserving
+// both prefix and differentiating suffix (e.g. "es-prod-checkout-data-04" -> "es-prod…data-04").
+func TruncateMiddle(s string, maxWidth int) string {
+	if maxWidth <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\ufffd")
+	}
+	if lipgloss.Width(s) <= maxWidth {
+		return s
+	}
+	if maxWidth <= 4 {
+		return Truncate(s, maxWidth)
+	}
+	// Keep slightly more suffix so numeric indices/node ordinals/task IDs stay legible.
+	avail := maxWidth - 1 // 1 col for "…"
+	tailTarget := max(2, (avail+1)/2)
+	headTarget := max(1, avail-tailTarget)
+
+	head := ansi.Truncate(s, headTarget, "")
+	runes := []rune(s)
+	var tailRunes []rune
+	tailW := 0
+	for i := len(runes) - 1; i >= 0; i-- {
+		rw := lipgloss.Width(string(runes[i]))
+		if tailW+rw > tailTarget {
+			break
+		}
+		tailRunes = append(tailRunes, runes[i])
+		tailW += rw
+	}
+	for l, r := 0, len(tailRunes)-1; l < r; l, r = l+1, r-1 {
+		tailRunes[l], tailRunes[r] = tailRunes[r], tailRunes[l]
+	}
+	out := head + "…" + string(tailRunes)
+	if lipgloss.Width(out) > maxWidth {
+		return Truncate(s, maxWidth)
+	}
+	return out
 }
 
 func sanitizeLine(s string) string {
@@ -154,11 +217,11 @@ func collectIndexMappings(idxVal any, out *[]FieldMapping) {
 	}
 	foundDirect := false
 	if runtimeProps, ok := mappingsObj["runtime"].(map[string]any); ok {
-		walkProperties("", runtimeProps, out)
+		walkProperties("", "", runtimeProps, out)
 		foundDirect = true
 	}
 	if props, ok := mappingsObj["properties"].(map[string]any); ok {
-		walkProperties("", props, out)
+		walkProperties("", "", props, out)
 		foundDirect = true
 	}
 	if foundDirect {
@@ -179,7 +242,7 @@ func collectIndexMappings(idxVal any, out *[]FieldMapping) {
 			continue
 		}
 		if props, ok := typeMap["properties"].(map[string]any); ok {
-			walkProperties("", props, out)
+			walkProperties("", "", props, out)
 		}
 	}
 }
@@ -189,8 +252,10 @@ func mergeFieldMappings(entries []FieldMapping) []FieldMapping {
 		return nil
 	}
 	type fieldAcc struct {
-		types     map[string]bool
-		subfields map[string]bool
+		types        map[string]bool
+		subfields    map[string]bool
+		nestedParent string
+		meta         string
 	}
 	byPath := make(map[string]*fieldAcc, len(entries))
 	for _, m := range entries {
@@ -212,15 +277,23 @@ func mergeFieldMappings(entries []FieldMapping) []FieldMapping {
 				acc.subfields[sf] = true
 			}
 		}
+		if acc.nestedParent == "" && m.NestedParent != "" {
+			acc.nestedParent = m.NestedParent
+		}
+		if acc.meta == "" && m.Meta != "" {
+			acc.meta = m.Meta
+		}
 	}
 
 	out := make([]FieldMapping, 0, len(byPath))
 	for path, acc := range byPath {
 		types := sortedMapKeys(acc.types)
 		out = append(out, FieldMapping{
-			Path:      path,
-			Type:      strings.Join(types, "|"),
-			Subfields: sortedMapKeys(acc.subfields),
+			Path:         path,
+			Type:         strings.Join(types, "|"),
+			Subfields:    sortedMapKeys(acc.subfields),
+			NestedParent: acc.nestedParent,
+			Meta:         acc.meta,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -241,7 +314,7 @@ func sortedMapKeys(m map[string]bool) []string {
 	return out
 }
 
-func walkProperties(prefix string, props map[string]any, out *[]FieldMapping) {
+func walkProperties(prefix, nestedParent string, props map[string]any, out *[]FieldMapping) {
 	keys := make([]string, 0, len(props))
 	for k := range props {
 		keys = append(keys, k)
@@ -258,22 +331,54 @@ func walkProperties(prefix string, props map[string]any, out *[]FieldMapping) {
 			continue
 		}
 
-		typ, _ := def["type"].(string)
+		rawTyp, _ := def["type"].(string)
 		subProps, hasNested := def["properties"].(map[string]any)
+		typ := rawTyp
 		if typ == "" {
 			typ = "object"
 		}
 		typ = decorateMappingType(typ, def)
 		subfields := extractMappingSubfields(def)
 		*out = append(*out, FieldMapping{
-			Path:      fullPath,
-			Type:      typ,
-			Subfields: subfields,
+			Path:         fullPath,
+			Type:         typ,
+			Subfields:    subfields,
+			NestedParent: nestedParent,
+			Meta:         extractMappingMeta(rawTyp, def),
 		})
 		if hasNested {
-			walkProperties(fullPath, subProps, out)
+			childNested := nestedParent
+			if rawTyp == "nested" {
+				childNested = fullPath
+			}
+			walkProperties(fullPath, childNested, subProps, out)
 		}
 	}
+}
+
+func extractMappingMeta(rawTyp string, def map[string]any) string {
+	var parts []string
+	if sim, ok := def["similarity"].(string); ok && strings.TrimSpace(sim) != "" {
+		parts = append(parts, redact.SanitizeInline(strings.TrimSpace(sim)))
+	}
+	if an, ok := def["analyzer"].(string); ok && strings.TrimSpace(an) != "" {
+		parts = append(parts, "analyzer:"+redact.SanitizeInline(strings.TrimSpace(an)))
+	}
+	if san, ok := def["search_analyzer"].(string); ok && strings.TrimSpace(san) != "" {
+		parts = append(parts, "search_analyzer:"+redact.SanitizeInline(strings.TrimSpace(san)))
+	}
+	if norm, ok := def["normalizer"].(string); ok && strings.TrimSpace(norm) != "" {
+		parts = append(parts, "norm:"+redact.SanitizeInline(strings.TrimSpace(norm)))
+	}
+	if ig := formatMappingInt(def["ignore_above"]); ig != "" {
+		parts = append(parts, "ignore_above:"+ig)
+	}
+	if rawTyp == "date" {
+		if fmtStr, ok := def["format"].(string); ok && strings.TrimSpace(fmtStr) != "" {
+			parts = append(parts, redact.SanitizeInline(strings.TrimSpace(fmtStr)))
+		}
+	}
+	return strings.Join(parts, " · ")
 }
 
 func decorateMappingType(typ string, def map[string]any) string {
@@ -327,7 +432,13 @@ func extractMappingSubfields(def map[string]any) []string {
 			continue
 		}
 		if sfType, ok := sfDef["type"].(string); ok && sfType != "" {
-			subfields = append(subfields, sf+":"+sfType)
+			entry := sf + ":" + sfType
+			if sfAn, ok := sfDef["analyzer"].(string); ok && strings.TrimSpace(sfAn) != "" {
+				entry += "(" + redact.SanitizeInline(strings.TrimSpace(sfAn)) + ")"
+			} else if sfNorm, ok := sfDef["normalizer"].(string); ok && strings.TrimSpace(sfNorm) != "" {
+				entry += "(" + redact.SanitizeInline(strings.TrimSpace(sfNorm)) + ")"
+			}
+			subfields = append(subfields, entry)
 		} else {
 			subfields = append(subfields, sf)
 		}
@@ -364,6 +475,85 @@ func PruneExplain(exp *client.AllocationExplain) *client.AllocationExplain {
 	}
 	cp.NodeAllocationDecisions = pruned
 	return &cp
+}
+
+// WrapLine word-wraps s (preserving ANSI escapes) into display lines of at most width columns,
+// falling back to character-level hardwrap only for unbroken tokens wider than width.
+func WrapLine(s string, width int) []string {
+	if width <= 0 {
+		return nil
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\ufffd")
+	}
+	if lipgloss.Width(s) <= width {
+		return []string{s}
+	}
+	wordWrapped := ansi.Wordwrap(s, width, " ")
+	rawLines := strings.Split(wordWrapped, "\n")
+	out := make([]string, 0, len(rawLines))
+	for _, wl := range rawLines {
+		if lipgloss.Width(wl) > width {
+			out = append(out, strings.Split(ansi.Hardwrap(wl, width, true), "\n")...)
+		} else {
+			out = append(out, wl)
+		}
+	}
+	return out
+}
+
+// CompactJSONBytes pretty-prints raw JSON while collapsing numeric slices (len > 32)
+// into "[<numeric_array len=N>]", preserving all top-level and hit-level fields
+// (_explanation, inner_hits, highlight, sort, matched_queries) with 64-bit integer precision.
+func CompactJSONBytes(raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return raw
+	}
+	compacted, _ := compactValue(root)
+	var buf bytes.Buffer
+	if err := WriteJSON(&buf, compacted); err != nil {
+		return raw
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n")
+}
+
+// ExtractRawHits decodes hits.hits from a raw _search JSON payload as unstripped maps
+// (preserving _score, _explanation, inner_hits, highlight, sort, matched_queries),
+// optionally compacting long numeric vector slices.
+func ExtractRawHits(raw []byte, compactVectors bool) []map[string]any {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var payload struct {
+		Hits struct {
+			Hits []map[string]any `json:"hits"`
+		} `json:"hits"`
+	}
+	if err := dec.Decode(&payload); err != nil || len(payload.Hits.Hits) == 0 {
+		return nil
+	}
+	if !compactVectors {
+		return payload.Hits.Hits
+	}
+	out := make([]map[string]any, len(payload.Hits.Hits))
+	for i, h := range payload.Hits.Hits {
+		if cm, changed := compactMap(h); changed {
+			out[i] = cm
+		} else {
+			out[i] = h
+		}
+	}
+	return out
 }
 
 // CompactSearchHits returns a copy of hits where long numeric slices (len > 32)

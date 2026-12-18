@@ -71,12 +71,12 @@ func highlightPrettyJSON(src string, st ui.Styles) string {
 		}
 
 		if strings.HasPrefix(src[i:], "true") && isTokenBoundary(src, i+4) {
-			out.WriteString(st.Title.Render("true"))
+			out.WriteString(st.Bool.Render("true"))
 			i += 4
 			continue
 		}
 		if strings.HasPrefix(src[i:], "false") && isTokenBoundary(src, i+5) {
-			out.WriteString(st.Title.Render("false"))
+			out.WriteString(st.Bool.Render("false"))
 			i += 5
 			continue
 		}

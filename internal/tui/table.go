@@ -3,24 +3,56 @@ package tui
 import (
 	"strings"
 
+	"charm.land/lipgloss/v2"
+
 	"github.com/GBerghoff/es9s/internal/render"
 	"github.com/GBerghoff/es9s/internal/ui"
 )
 
-// Column describes one table column.
-type Column struct {
-	Title      string
-	MinWidth   int
-	Weight     int
-	RightAlign bool
+// CellTone specifies semantic salience for a single table cell.
+// Healthy resting rows stay calm default/dim slate; saturated color highlights anomalies.
+type CellTone int
+
+const (
+	ToneDefault CellTone = iota
+	ToneBright
+	ToneDim
+	ToneAccent
+	TonePass
+	ToneWarn
+	ToneFail
+)
+
+// Cell holds raw sanitized text plus display formatting hints so padding/truncation
+// occurs on exact terminal display width prior to ANSI styling.
+type Cell struct {
+	Text        string
+	Tone        CellTone
+	TruncMiddle bool
 }
 
-// TableState tracks selection, scroll offset, and sort state for one view.
+// Column describes one adaptive table column.
+type Column struct {
+	Title       string
+	MinWidth    int
+	Weight      int
+	RightAlign  bool
+	TruncMiddle bool
+}
+
+// TableRow pairs a stable entity key (for refresh-safe cursor locking) with styled cells.
+type TableRow struct {
+	Key   string
+	Cells []Cell
+}
+
+// TableState tracks selection, entity key locking, scroll offset, and sort state for one view.
 type TableState struct {
-	Selected int
-	Offset   int
-	SortCol  int
-	SortDesc bool
+	Selected    int
+	SelectedKey string
+	Offset      int
+	SortCol     int
+	SortDesc    bool
 }
 
 // Clamp ensures selection and scroll offset stay valid for rowCount and visibleRows.
@@ -50,36 +82,69 @@ func (t *TableState) Clamp(rowCount, visibleRows int) {
 	}
 }
 
-// Move shifts selection by delta and keeps the selected row visible.
-func (t *TableState) Move(delta, rowCount, visibleRows int) {
-	t.Selected += delta
-	t.Clamp(rowCount, visibleRows)
+// SyncRows locks selection onto SelectedKey if present after a sort or background refresh,
+// then clamps scroll offset cleanly.
+func (t *TableState) SyncRows(rows []TableRow, visibleRows int) {
+	if len(rows) == 0 {
+		t.Selected = 0
+		t.Offset = 0
+		return
+	}
+	if t.SelectedKey != "" {
+		for i, r := range rows {
+			if r.Key == t.SelectedKey {
+				t.Selected = i
+				t.Clamp(len(rows), visibleRows)
+				return
+			}
+		}
+	}
+	t.Clamp(len(rows), visibleRows)
+	t.SelectedKey = rows[t.Selected].Key
 }
 
-func renderTable(cols []Column, rows [][]string, state TableState, width, height int, st ui.Styles) string {
-	if width <= 0 || height <= 0 {
-		return ""
+// Move shifts selection by delta, updates SelectedKey, and keeps the selected row visible.
+func (t *TableState) Move(delta int, rows []TableRow, visibleRows int) {
+	t.SyncRows(rows, visibleRows)
+	if len(rows) == 0 {
+		return
 	}
-	if len(cols) == 0 {
-		return ""
+	t.Selected += delta
+	t.Clamp(len(rows), visibleRows)
+	t.SelectedKey = rows[t.Selected].Key
+}
+
+func renderStyledTable(
+	cols []Column,
+	rows []TableRow,
+	state *TableState,
+	width, height int,
+	emptyHint string,
+	st ui.Styles,
+) []string {
+	if width <= 0 || height <= 0 || len(cols) == 0 {
+		return nil
 	}
 
-	// Reserve 2 lines for header + divider when height permits.
-	bodyHeight := max(1, height-2)
-	if height <= 2 {
-		bodyHeight = 1
+	bodyHeight := max(1, height-1)
+	state.SyncRows(rows, bodyHeight)
+
+	// In color mode, use 1-space calm left margin (no "> " clutter polluting copy-paste);
+	// in NO_COLOR mode, reserve 2 cols so "> " marks the active row accessibly.
+	marginW := 1
+	if !st.Color {
+		marginW = 2
 	}
-	state.Clamp(len(rows), bodyHeight)
+	widths := computeStyledColWidths(cols, width, marginW)
 
-	widths := computeColWidths(cols, width)
+	out := make([]string, 0, height)
 
-	var b strings.Builder
-
-	// Header row (with 2-char marker gutter so selection '>' aligns cleanly).
-	b.WriteString("  ")
+	// Surface-shaded single-row column header band (zero "------" ASCII hyphen fences).
+	var hdr strings.Builder
+	hdr.WriteString(strings.Repeat(" ", marginW))
 	for i, c := range cols {
 		if i > 0 {
-			b.WriteByte(' ')
+			hdr.WriteByte(' ')
 		}
 		title := c.Title
 		if i == state.SortCol {
@@ -89,92 +154,239 @@ func renderTable(cols []Column, rows [][]string, state TableState, width, height
 				title += "▲"
 			}
 		}
-		b.WriteString(st.Section.Render(padCell(title, widths[i], c.RightAlign)))
+		hdr.WriteString(padPlainCell(title, widths[i], c.RightAlign, false))
 	}
-	b.WriteByte('\n')
+	out = append(out, renderSurfaceLine(hdr.String(), width, st.BandHeader, st.Color))
 
-	if height >= 2 {
-		b.WriteString(st.Divider.Render(strings.Repeat("-", max(0, width))) + "\n")
+	if height == 1 {
+		return out
 	}
 
 	if len(rows) == 0 {
-		b.WriteString(st.Dim.Render("  (no matching items)") + "\n")
-		return b.String()
+		msg := emptyHint
+		if msg == "" {
+			msg = "(no matching items)"
+		}
+		out = append(out, st.Dim.Render(render.Truncate(" "+msg, width)))
+		for len(out) < height {
+			out = append(out, "")
+		}
+		return out
 	}
 
 	end := min(len(rows), state.Offset+bodyHeight)
 	for rIdx := state.Offset; rIdx < end; rIdx++ {
 		row := rows[rIdx]
 		selected := rIdx == state.Selected
-		prefix := "  "
-		if selected {
-			prefix = "> "
-		}
 
-		var line strings.Builder
-		line.WriteString(prefix)
-		for cIdx, c := range cols {
-			if cIdx > 0 {
-				line.WriteByte(' ')
-			}
-			val := ""
-			if cIdx < len(row) {
-				val = row[cIdx]
-			}
-			line.WriteString(padCell(val, widths[cIdx], c.RightAlign))
-		}
-		rendered := line.String()
 		if selected {
-			rendered = st.SelectedRow.Render(rendered)
+			out = append(out, renderSelectedTableRow(cols, row, widths, width, marginW, st))
+		} else {
+			out = append(out, renderRestingTableRow(cols, row, widths, width, marginW, st))
 		}
-		b.WriteString(rendered + "\n")
 	}
 
-	return b.String()
+	for len(out) < height {
+		out = append(out, "")
+	}
+	return out
 }
 
-func computeColWidths(cols []Column, totalWidth int) []int {
-	// Account for 2-char prefix + 1 space separator per column gap.
-	usable := max(len(cols), totalWidth-2-max(0, len(cols)-1))
+func renderSelectedTableRow(cols []Column, row TableRow, widths []int, totalWidth, marginW int, st ui.Styles) string {
+	var plain strings.Builder
+	if !st.Color {
+		plain.WriteString("> ")
+	} else {
+		plain.WriteString(strings.Repeat(" ", marginW))
+	}
+	for cIdx, c := range cols {
+		if cIdx > 0 {
+			plain.WriteByte(' ')
+		}
+		var cell Cell
+		if cIdx < len(row.Cells) {
+			cell = row.Cells[cIdx]
+		}
+		useMid := c.TruncMiddle || cell.TruncMiddle
+		plain.WriteString(padPlainCell(cell.Text, widths[cIdx], c.RightAlign, useMid))
+	}
+	return renderSurfaceLine(plain.String(), totalWidth, st.SelectedRow, st.Color)
+}
+
+func renderRestingTableRow(cols []Column, row TableRow, widths []int, totalWidth, marginW int, st ui.Styles) string {
+	var line strings.Builder
+	line.WriteString(strings.Repeat(" ", marginW))
+	used := marginW
+	for cIdx, c := range cols {
+		if cIdx > 0 {
+			line.WriteByte(' ')
+			used++
+		}
+		var cell Cell
+		if cIdx < len(row.Cells) {
+			cell = row.Cells[cIdx]
+		}
+		useMid := c.TruncMiddle || cell.TruncMiddle
+		padded := padPlainCell(cell.Text, widths[cIdx], c.RightAlign, useMid)
+		used += widths[cIdx]
+		line.WriteString(applyCellTone(padded, cell.Tone, st))
+	}
+	if used > totalWidth {
+		return render.Truncate(line.String(), totalWidth)
+	}
+	return line.String()
+}
+
+func applyCellTone(padded string, tone CellTone, st ui.Styles) string {
+	if !st.Color {
+		return padded
+	}
+	switch tone {
+	case ToneBright:
+		return st.Title.Render(padded)
+	case ToneDim:
+		return st.Dim.Render(padded)
+	case ToneAccent:
+		return st.Accent.Render(padded)
+	case TonePass:
+		return st.Pass.Render(padded)
+	case ToneWarn:
+		return st.Warn.Render(padded)
+	case ToneFail:
+		return st.Fail.Render(padded)
+	default:
+		return st.Value.Render(padded)
+	}
+}
+
+func renderSurfaceLine(plainOrStyled string, width int, barStyle lipgloss.Style, hasColor bool) string {
+	clipped := render.Truncate(plainOrStyled, width)
+	w := lipgloss.Width(clipped)
+	if w < width {
+		clipped += strings.Repeat(" ", width-w)
+	}
+	if !hasColor {
+		return strings.TrimRight(clipped, " ")
+	}
+	// Lipgloss v2 barStyle.Render wraps "\x1b[<sgr>m" + str + "\x1b[m".
+	// If str contains inner styled tokens ending in "\x1b[m" or "\x1b[0m", re-inject the
+	// outer bar's SGR prefix immediately after each inner reset so background surfaces
+	// (such as the [RW] maroon danger bar or slate masthead) never drop mid-line!
+	sample := barStyle.Render("X")
+	if idx := strings.IndexByte(sample, 'X'); idx > 0 {
+		prefix := sample[:idx]
+		reinjected := strings.ReplaceAll(clipped, "\x1b[0m", "\x1b[m")
+		reinjected = strings.ReplaceAll(reinjected, "\x1b[m", "\x1b[m"+prefix)
+		return prefix + reinjected + "\x1b[m"
+	}
+	return barStyle.Render(clipped)
+}
+
+func computeStyledColWidths(cols []Column, totalWidth, marginW int) []int {
+	gaps := max(0, len(cols)-1)
+	usable := max(len(cols), totalWidth-marginW-gaps)
 	widths := make([]int, len(cols))
 
 	totalWeight := 0
+	sumMin := 0
 	for i, c := range cols {
 		w := max(1, c.MinWidth)
 		widths[i] = w
+		sumMin += w
 		if c.Weight > 0 {
 			totalWeight += c.Weight
 		}
 	}
 
-	sumMin := 0
-	for _, w := range widths {
-		sumMin += w
-	}
-
 	if sumMin > usable {
-		// Shrink proportional to fit narrow terminals without negative widths.
+		allocated := 0
 		for i := range widths {
 			widths[i] = max(1, (widths[i]*usable)/max(1, sumMin))
+			allocated += widths[i]
+		}
+		for i := 0; allocated < usable && i < len(widths); i++ {
+			widths[i]++
+			allocated++
 		}
 		return widths
 	}
 
 	extra := usable - sumMin
 	if extra > 0 && totalWeight > 0 {
+		distributed := 0
+		lastWeighted := -1
 		for i, c := range cols {
 			if c.Weight > 0 {
 				add := (extra * c.Weight) / totalWeight
 				widths[i] += add
+				distributed += add
+				lastWeighted = i
 			}
+		}
+		if rem := extra - distributed; rem > 0 && lastWeighted >= 0 {
+			widths[lastWeighted] += rem
 		}
 	}
 	return widths
 }
 
-func padCell(val string, width int, right bool) string {
-	if right {
-		return render.PadLeft(val, width)
+func padPlainCell(val string, width int, rightAlign, truncMid bool) string {
+	if width <= 0 {
+		return ""
 	}
-	return render.PadRight(val, width)
+	var clipped string
+	if truncMid {
+		clipped = render.TruncateMiddle(val, width)
+	} else {
+		clipped = render.Truncate(val, width)
+	}
+	pad := max(0, width-lipgloss.Width(clipped))
+	if pad == 0 {
+		return clipped
+	}
+	if rightAlign {
+		return strings.Repeat(" ", pad) + clipped
+	}
+	return clipped + strings.Repeat(" ", pad)
+}
+
+// matchesFilter performs search-engineer friendly multi-token AND + !negation matching across fields.
+// For example, "/yellow checkout !kibana" requires both "yellow" AND "checkout" somewhere across the row's
+// fields while excluding any row containing "kibana".
+func matchesFilter(query string, fields ...string) bool {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return true
+	}
+	tokens := strings.Fields(strings.ToLower(q))
+	if len(tokens) == 0 {
+		return true
+	}
+
+	lowerFields := make([]string, len(fields))
+	for i, f := range fields {
+		lowerFields[i] = strings.ToLower(f)
+	}
+
+	for _, tok := range tokens {
+		neg := false
+		if (strings.HasPrefix(tok, "!") || strings.HasPrefix(tok, "-")) && len(tok) > 1 {
+			neg = true
+			tok = tok[1:]
+		}
+		found := false
+		for _, lf := range lowerFields {
+			if strings.Contains(lf, tok) {
+				found = true
+				break
+			}
+		}
+		if neg && found {
+			return false
+		}
+		if !neg && !found {
+			return false
+		}
+	}
+	return true
 }
