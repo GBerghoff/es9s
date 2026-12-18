@@ -1,0 +1,360 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/doctor"
+	"github.com/GBerghoff/es9s/internal/redact"
+)
+
+// PoolRate captures the delta and per-second rate of rejections between consecutive polls.
+type PoolRate struct {
+	RejDelta  int64
+	RejPerSec float64
+}
+
+// NodePressure aggregates live thread-pool queue depth and rejection rates for one node.
+type NodePressure struct {
+	SearchQueue       int64
+	WriteQueue        int64
+	TotalQueue        int64
+	SearchRejPerSec   float64
+	WriteRejPerSec    float64
+	TotalRejPerSec    float64
+	TotalRejDelta     int64
+	TotalRejectedBoot int64
+}
+
+type fetchOptions struct {
+	seq           int
+	cachedInfo    *client.ClusterInfo
+	prevShards    []client.ShardInfo
+	prevExplainFP string
+	prevDoctor    *doctor.Report
+	forceFull     bool
+	skipShards    bool
+}
+
+type clusterSnapshotMsg struct {
+	seq             int
+	fetchedAt       time.Time
+	pollMs          int64
+	info            *client.ClusterInfo
+	health          *client.ClusterHealth
+	doctor          *doctor.Report
+	explainFP       string
+	indices         []client.IndexInfo
+	indicesErr      error
+	shards          []client.ShardInfo
+	shardsErr       error
+	shardsSkipped   bool
+	nodes           []client.NodeInfo
+	nodesErr        error
+	tasks           []client.TaskInfo
+	tasksErr        error
+	aliases         []client.AliasInfo
+	aliasesErr      error
+	threadPools     []client.ThreadPoolInfo
+	threadPoolsErr  error
+	partialWarnings []string
+	err             error
+}
+
+func (m Model) buildFetchOptions(seq int, forceFull bool) fetchOptions {
+	skipShards := false
+	if !forceFull && len(m.shards) > 2000 && m.activeView != ViewDoctor && m.activeView != ViewIndices && m.activeView != ViewShards {
+		if seq%3 != 0 {
+			skipShards = true
+		}
+	}
+	return fetchOptions{
+		seq:           seq,
+		cachedInfo:    m.info,
+		prevShards:    m.shards,
+		prevExplainFP: m.lastExplainFP,
+		prevDoctor:    m.doctorRep,
+		forceFull:     forceFull,
+		skipShards:    skipShards,
+	}
+}
+
+func (m Model) fetchClusterCmd(seq int) tea.Cmd {
+	return m.fetchClusterWithOptsCmd(m.buildFetchOptions(seq, true))
+}
+
+func (m Model) fetchClusterWithOptsCmd(opts fetchOptions) tea.Cmd {
+	c := m.client
+	return func() tea.Msg {
+		start := time.Now()
+		if c == nil {
+			return clusterSnapshotMsg{seq: opts.seq, fetchedAt: start, err: errors.New("no cluster client configured")}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+		defer cancel()
+
+		info := opts.cachedInfo
+		if info == nil || info.Flavor == "" {
+			fetchedInfo, err := c.Info(ctx)
+			if err != nil {
+				if client.IsHTTPForbidden(err) {
+					info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
+				} else {
+					return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), err: err}
+				}
+			} else {
+				info = fetchedInfo
+			}
+		}
+
+		health, err := c.Health(ctx)
+		if err != nil {
+			return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), info: info, err: err}
+		}
+
+		// Always fetch shards if unassigned count changed from what prevShards reflected.
+		skipShards := opts.skipShards
+		if skipShards && countUnassignedInSlice(opts.prevShards) != health.UnassignedShards {
+			skipShards = false
+		}
+
+		var (
+			indices        []client.IndexInfo
+			indicesErr     error
+			shards         []client.ShardInfo
+			shardsErr      error
+			nodes          []client.NodeInfo
+			nodesErr       error
+			tasks          []client.TaskInfo
+			tasksErr       error
+			aliases        []client.AliasInfo
+			aliasesErr     error
+			threadPools    []client.ThreadPoolInfo
+			threadPoolsErr error
+			wg             sync.WaitGroup
+		)
+
+		wg.Add(5)
+		go func() { defer wg.Done(); indices, indicesErr = c.CatIndices(ctx, "") }()
+		go func() { defer wg.Done(); nodes, nodesErr = c.CatNodes(ctx) }()
+		go func() { defer wg.Done(); tasks, tasksErr = c.CatTasks(ctx) }()
+		go func() { defer wg.Done(); aliases, aliasesErr = c.CatAliases(ctx, "") }()
+		go func() { defer wg.Done(); threadPools, threadPoolsErr = c.CatThreadPool(ctx, "") }()
+
+		if skipShards {
+			shards = opts.prevShards
+		} else {
+			wg.Add(1)
+			go func() { defer wg.Done(); shards, shardsErr = c.CatShards(ctx, "") }()
+		}
+		wg.Wait()
+
+		if nodesErr == nil && shardsErr == nil {
+			shardCounts := client.CountShardsByNode(shards)
+			for i := range nodes {
+				nodes[i].ShardCount = shardCounts[nodes[i].Name]
+			}
+		}
+
+		fp := unassignedFingerprint(health, shards)
+		var rep *doctor.Report
+		var derr error
+		if !opts.forceFull && opts.prevDoctor != nil && fp == opts.prevExplainFP && shardsErr == nil {
+			// Unassigned topology unchanged: refresh node/cluster diagnostics without firing 5 POST /_cluster/allocation/explain calls.
+			rep, derr = doctor.DiagnoseSnapshot(ctx, nil, doctor.Snapshot{
+				Info:      info,
+				Health:    health,
+				Nodes:     nodes,
+				NodesErr:  nodesErr,
+				Shards:    shards,
+				ShardsErr: shardsErr,
+			})
+			if rep != nil {
+				rep.Findings = mergeCachedExplainFindings(rep.Findings, opts.prevDoctor.Findings)
+			}
+		} else {
+			rep, derr = doctor.DiagnoseSnapshot(ctx, c, doctor.Snapshot{
+				Info:      info,
+				Health:    health,
+				Nodes:     nodes,
+				NodesErr:  nodesErr,
+				Shards:    shards,
+				ShardsErr: shardsErr,
+			})
+		}
+
+		partials := collectPartialWarnings(indicesErr, shardsErr, nodesErr, tasksErr, aliasesErr, threadPoolsErr)
+		now := time.Now()
+		return clusterSnapshotMsg{
+			seq:             opts.seq,
+			fetchedAt:       now,
+			pollMs:          now.Sub(start).Milliseconds(),
+			info:            info,
+			health:          health,
+			doctor:          rep,
+			explainFP:       fp,
+			indices:         indices,
+			indicesErr:      indicesErr,
+			shards:          shards,
+			shardsErr:       shardsErr,
+			shardsSkipped:   skipShards,
+			nodes:           nodes,
+			nodesErr:        nodesErr,
+			tasks:           tasks,
+			tasksErr:        tasksErr,
+			aliases:         aliases,
+			aliasesErr:      aliasesErr,
+			threadPools:     threadPools,
+			threadPoolsErr:  threadPoolsErr,
+			partialWarnings: partials,
+			err:             derr,
+		}
+	}
+}
+
+func countUnassignedInSlice(shards []client.ShardInfo) int {
+	n := 0
+	for _, s := range shards {
+		if !strings.EqualFold(s.State, "STARTED") && !strings.EqualFold(s.State, "RELOCATING") {
+			n++
+		}
+	}
+	return n
+}
+
+func unassignedFingerprint(h *client.ClusterHealth, shards []client.ShardInfo) string {
+	if h == nil {
+		return ""
+	}
+	var items []string
+	for _, s := range shards {
+		if strings.EqualFold(s.State, "UNASSIGNED") {
+			items = append(items, fmt.Sprintf("%s#%d#%s#%s", s.Index, s.Shard, s.PriRep, s.UnassignedReason))
+		}
+	}
+	sort.Strings(items)
+	return fmt.Sprintf("%s:%d:%d:%s", h.Status, h.UnassignedShards, h.DelayedUnassignedShards, strings.Join(items, "|"))
+}
+
+func isNodeResourceFinding(code string) bool {
+	switch code {
+	case "DISK_FLOOD_WATERMARK", "DISK_HIGH_WATERMARK", "DISK_LOW_WATERMARK",
+		"DISK_FLOOD_STAGE", "DISK_WATERMARK_HIGH", "DISK_WATERMARK_LOW", "GREEN_HIGH_DISK",
+		"JVM_HEAP_CRITICAL", "JVM_HEAP_HIGH", "CLUSTER_RED_UNASSIGNED_PRIMARIES", "CLUSTER_YELLOW_RECOVERING":
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeCachedExplainFindings(fresh, prev []doctor.Finding) []doctor.Finding {
+	var cached []doctor.Finding
+	for _, f := range prev {
+		if !isNodeResourceFinding(f.Code) {
+			cached = append(cached, f)
+		}
+	}
+	if len(cached) == 0 {
+		return fresh
+	}
+	// Replace generic fallback red/yellow findings when concrete explain findings exist.
+	out := make([]doctor.Finding, 0, len(fresh)+len(cached))
+	for _, f := range fresh {
+		if f.Code == "CLUSTER_RED_UNASSIGNED_PRIMARIES" || f.Code == "CLUSTER_YELLOW_RECOVERING" {
+			continue
+		}
+		out = append(out, f)
+	}
+	out = append(out, cached...)
+	return out
+}
+
+func collectPartialWarnings(indicesErr, shardsErr, nodesErr, tasksErr, aliasesErr, poolsErr error) []string {
+	type pair struct {
+		name string
+		err  error
+	}
+	checks := []pair{
+		{"indices", indicesErr},
+		{"shards", shardsErr},
+		{"nodes", nodesErr},
+		{"tasks", tasksErr},
+		{"aliases", aliasesErr},
+		{"pools", poolsErr},
+	}
+	var out []string
+	for _, chk := range checks {
+		if chk.err != nil {
+			out = append(out, chk.name+" unavailable")
+		}
+	}
+	return out
+}
+
+func poolMapKey(node, pool string) string {
+	return node + "\x00" + pool
+}
+
+func computeThreadPoolDeltas(
+	prev map[string]int64,
+	elapsed time.Duration,
+	pools []client.ThreadPoolInfo,
+) (map[string]int64, map[string]PoolRate, map[string]NodePressure) {
+	nextTotals := make(map[string]int64, len(pools))
+	rates := make(map[string]PoolRate, len(pools))
+	byNode := make(map[string]NodePressure)
+
+	secs := elapsed.Seconds()
+	havePrev := len(prev) > 0 && secs >= 0.2
+
+	for _, tp := range pools {
+		k := poolMapKey(tp.NodeName, tp.Name)
+		nextTotals[k] = tp.Rejected
+
+		var delta int64
+		var perSec float64
+		if havePrev {
+			if old, ok := prev[k]; ok && tp.Rejected >= old {
+				delta = tp.Rejected - old
+				perSec = float64(delta) / secs
+			}
+		}
+		rates[k] = PoolRate{RejDelta: delta, RejPerSec: perSec}
+
+		np := byNode[tp.NodeName]
+		np.TotalQueue += tp.Queue
+		np.TotalRejectedBoot += tp.Rejected
+		np.TotalRejDelta += delta
+		np.TotalRejPerSec += perSec
+
+		lowerPool := strings.ToLower(tp.Name)
+		switch {
+		case strings.Contains(lowerPool, "search"):
+			np.SearchQueue += tp.Queue
+			np.SearchRejPerSec += perSec
+		case lowerPool == "write" || lowerPool == "bulk" || strings.Contains(lowerPool, "index"):
+			np.WriteQueue += tp.Queue
+			np.WriteRejPerSec += perSec
+		}
+		byNode[tp.NodeName] = np
+	}
+	return nextTotals, rates, byNode
+}
+
+// isInternalMonitorTask reports whether t is a transient cluster/es9s monitoring action
+// so real search, write, reindex, and byquery tasks aren't buried by es9s's own polling.
+func isInternalMonitorTask(t client.TaskInfo) bool {
+	act := strings.ToLower(strings.TrimSpace(redact.SanitizeInline(t.Action)))
+	if strings.HasPrefix(act, "cluster:monitor/") || strings.HasPrefix(act, "indices:monitor/") {
+		return t.RunningTimeNs < int64(2*time.Second)
+	}
+	return false
+}

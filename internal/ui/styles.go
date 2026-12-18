@@ -9,16 +9,23 @@ import (
 	"github.com/GBerghoff/es9s/internal/redact"
 )
 
-// ANSI 256 color tokens consistent across CLI output and TUI views.
+// ANSI 256 color tokens tuned for calm slate chrome and high-salience anomalies.
 const (
-	ColorPrimary   = "99"  // Purple: titles and active highlights
-	ColorSecondary = "241" // Gray: headers, dim labels
-	ColorPass      = "42"  // Green: healthy status, string literals
-	ColorFail      = "196" // Red: critical errors, red cluster status
-	ColorWarn      = "214" // Orange/Yellow: warnings, yellow cluster status
-	ColorValue     = "250" // Light gray: primary values
-	ColorDivider   = "238" // Dark gray: borders and dividers
-	ColorAccent    = "39"  // Cyan: keys, commands, paths
+	ColorPrimary   = "110" // Steel blue: titles and primary identifiers
+	ColorSecondary = "243" // Slate gray: column headers, muted metadata
+	ColorPass      = "42"  // Emerald green: healthy status, string literals
+	ColorFail      = "196" // Crimson red: critical errors, red cluster status, unassigned primaries
+	ColorWarn      = "214" // Amber: warnings, yellow status, unassigned replicas, watermarks
+	ColorValue     = "252" // Crisp off-white: primary table values
+	ColorDivider   = "237" // Hairline gray: subtle pane dividers
+	ColorAccent    = "117" // Sky cyan: shortcut keys, paths, JSON object keys
+	ColorBool      = "173" // Muted terracotta: JSON boolean literals
+
+	ColorBgMast1   = "235" // Top telemetry bar surface
+	ColorBgMast1RW = "52"  // Warm dark maroon surface when --allow-write [RW] is active
+	ColorBgMast2   = "234" // Workspace navigation bar surface
+	ColorBgBand    = "236" // Table header & section band surface
+	ColorBgSelect  = "237" // Active row / active tab surface
 )
 
 // Styles holds themed Lipgloss v2 styles with optional color disabling.
@@ -34,6 +41,7 @@ type Styles struct {
 	Warn        lipgloss.Style
 	Fail        lipgloss.Style
 	Accent      lipgloss.Style
+	Bool        lipgloss.Style
 	BadgeGreen  lipgloss.Style
 	BadgeYellow lipgloss.Style
 	BadgeRed    lipgloss.Style
@@ -42,6 +50,14 @@ type Styles struct {
 	SelectedRow lipgloss.Style
 	TabActive   lipgloss.Style
 	TabInactive lipgloss.Style
+
+	Masthead1   lipgloss.Style
+	Masthead1RW lipgloss.Style
+	Masthead2   lipgloss.Style
+	BandHeader  lipgloss.Style
+	FooterBar   lipgloss.Style
+	ScopeChip   lipgloss.Style
+	PopupBorder lipgloss.Style
 }
 
 // NewStyles constructs a Styles palette. When color is false, no ANSI escapes are emitted.
@@ -60,6 +76,7 @@ func NewStyles(color bool) Styles {
 			Warn:        plain,
 			Fail:        plain,
 			Accent:      plain,
+			Bool:        plain,
 			BadgeGreen:  plain,
 			BadgeYellow: plain,
 			BadgeRed:    plain,
@@ -68,35 +85,51 @@ func NewStyles(color bool) Styles {
 			SelectedRow: plain,
 			TabActive:   plain,
 			TabInactive: plain,
+			Masthead1:   plain,
+			Masthead1RW: plain,
+			Masthead2:   plain,
+			BandHeader:  plain,
+			FooterBar:   plain,
+			ScopeChip:   plain,
+			PopupBorder: plain,
 		}
 	}
 
 	return Styles{
 		Color:   true,
-		Title:   lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorPrimary)),
+		Title:   lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")),
 		Section: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorSecondary)),
-		Key:     lipgloss.NewStyle().Foreground(lipgloss.Color(ColorAccent)),
+		Key:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorAccent)),
 		Value:   lipgloss.NewStyle().Foreground(lipgloss.Color(ColorValue)),
 		Dim:     lipgloss.NewStyle().Foreground(lipgloss.Color(ColorSecondary)),
 		Divider: lipgloss.NewStyle().Foreground(lipgloss.Color(ColorDivider)),
 		Pass:    lipgloss.NewStyle().Foreground(lipgloss.Color(ColorPass)),
-		Warn:    lipgloss.NewStyle().Foreground(lipgloss.Color(ColorWarn)),
-		Fail:    lipgloss.NewStyle().Foreground(lipgloss.Color(ColorFail)),
+		Warn:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorWarn)),
+		Fail:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorFail)),
 		Accent:  lipgloss.NewStyle().Foreground(lipgloss.Color(ColorAccent)),
+		Bool:    lipgloss.NewStyle().Foreground(lipgloss.Color(ColorBool)),
 
-		BadgeGreen:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color(ColorPass)).Padding(0, 1),
-		BadgeYellow: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color(ColorWarn)).Padding(0, 1),
+		BadgeGreen:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorPass)),
+		BadgeYellow: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color(ColorWarn)).Padding(0, 1),
 		BadgeRed:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Background(lipgloss.Color(ColorFail)).Padding(0, 1),
-		BadgeRO:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorAccent)),
-		BadgeRW:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorWarn)),
+		BadgeRO:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorAccent)).Background(lipgloss.Color(ColorBgSelect)).Padding(0, 1),
+		BadgeRW:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color(ColorWarn)).Padding(0, 1),
 
-		SelectedRow: lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("236")).Foreground(lipgloss.Color("255")),
-		TabActive:   lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Background(lipgloss.Color(ColorPrimary)).Padding(0, 1),
-		TabInactive: lipgloss.NewStyle().Foreground(lipgloss.Color(ColorSecondary)).Padding(0, 1),
+		SelectedRow: lipgloss.NewStyle().Bold(true).Background(lipgloss.Color(ColorBgSelect)).Foreground(lipgloss.Color("255")),
+		TabActive:   lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(lipgloss.Color(ColorBgSelect)).Padding(0, 1),
+		TabInactive: lipgloss.NewStyle().Foreground(lipgloss.Color(ColorSecondary)),
+
+		Masthead1:   lipgloss.NewStyle().Background(lipgloss.Color(ColorBgMast1)).Foreground(lipgloss.Color(ColorValue)),
+		Masthead1RW: lipgloss.NewStyle().Background(lipgloss.Color(ColorBgMast1RW)).Foreground(lipgloss.Color("255")),
+		Masthead2:   lipgloss.NewStyle().Background(lipgloss.Color(ColorBgMast2)).Foreground(lipgloss.Color(ColorValue)),
+		BandHeader:  lipgloss.NewStyle().Bold(true).Background(lipgloss.Color(ColorBgBand)).Foreground(lipgloss.Color("248")),
+		FooterBar:   lipgloss.NewStyle().Background(lipgloss.Color(ColorBgMast1)).Foreground(lipgloss.Color(ColorValue)),
+		ScopeChip:   lipgloss.NewStyle().Foreground(lipgloss.Color(ColorAccent)).Background(lipgloss.Color(ColorBgBand)).Padding(0, 1),
+		PopupBorder: lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(ColorPrimary)).Padding(0, 1),
 	}
 }
 
-// HealthBadge formats a cluster health string (green, yellow, red).
+// HealthBadge formats a cluster health string with shape + hue (● GREEN, ▲ YELLOW, ✖ RED).
 func (s Styles) HealthBadge(status string) string {
 	upper := strings.ToUpper(strings.TrimSpace(redact.SanitizeInline(status)))
 	if upper == "" {
@@ -104,11 +137,11 @@ func (s Styles) HealthBadge(status string) string {
 	}
 	switch strings.ToLower(upper) {
 	case "green":
-		return s.BadgeGreen.Render("GREEN")
+		return s.BadgeGreen.Render("● GREEN")
 	case "yellow":
-		return s.BadgeYellow.Render("YELLOW")
+		return s.BadgeYellow.Render("▲ YELLOW")
 	case "red":
-		return s.BadgeRed.Render("RED")
+		return s.BadgeRed.Render("✖ RED")
 	default:
 		return s.Dim.Render(upper)
 	}

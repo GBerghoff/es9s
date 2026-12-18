@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)](https://github.com/GBerghoff/es9s/releases)
 
-A `k9s`-style terminal UI and read-safe CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Built for debugging clusters over SSH or `kubectl port-forward`, and for coding agents that need compact diagnostics instead of megabytes of raw cluster JSON.
+A terminal UI and read-safe diagnostic CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Built for debugging clusters over SSH or `kubectl port-forward`, and for coding agents that need compact diagnostics instead of megabytes of raw cluster JSON.
 
 ![es9s demo](assets/demo.gif)
 
@@ -104,15 +104,16 @@ Supported environment variables:
 
 | Key | Action |
 |-----|--------|
-| `1`-`7`, `:`, `/`, `Esc`, `c` | Switch views (Doctor, Indices, Shards, Nodes, Tasks, Query, Aliases), command palette, filter, clear filter/error, profiles (resets to `[RO]`) |
-| `j`/`k`, `g`/`G`, `PgUp`/`PgDn` | Navigate rows or scroll detail, doctor, query, and help screens |
-| `o`, `O`, `r`, `?`, `q` | Cycle sort, reverse sort, refresh (5s auto), scrollable help, quit |
-| `Enter`/`d`, `m`, `s`, `h`, `.` | Indices: sample docs, mappings, settings, jump to shards, toggle `.system` |
-| `Enter`/`e`, `u`, `.` | Shards: live allocation explain, toggle unassigned-only, toggle `.system` |
-| `Enter`/`p`, `t` | Nodes: thread-pool queues/rejections (`p`), hot threads (`t`) |
-| `Enter`/`d` | Tasks: full task metadata and untruncated description |
-| `Enter`, `d`, `m` | Aliases: jump to target index, sample docs, or mappings |
-| `i`, `m`, `Ctrl+U`, `Ctrl+R`, `[`/`]` | Query: edit inputs, toggle Search/REST mode, clear field, execute, cycle history (`Alt+Up`/`Alt+Down` while editing) |
+| `1`-`7`, `:`, `c` | Workspaces (`1` Triage, `2` Nodes, `3` Indices, `4` Aliases, `5` Shards, `6` Tasks, `7` Query), live command palette (`:doc`, `:analyze <idx> [field=<f>] <text>`, `:query`), profile switcher (resets to `[RO]`) |
+| `/`, `X`, `Esc` / `Backspace` | Multi-token filter (`/yellow logs !kibana`) or text search (`n`/`N`), clear filter (`X`), close popup or pop back through pivot trail (`Esc`) |
+| `Space`, `Tab`, `z` | Toggle synchronized Split Inspector (bottom split `<120` cols, right split `>=120` cols), focus Inspector (`Tab`), full-width zoom (`z`) |
+| `y`, `s` (`o`/`O`), `r`, `P`, `?`, `q` | `which-key` Yank menu (OSC 52 + OS clipboard: ID, JSON, redacted `curl`, `es9s` CLI), Sort column menu (`s`), refresh (`r`), pause 5s polling (`P`), help (`?`), quit (`q`) |
+| `Enter` (Triage) | Pivot directly to the offending Node, Unassigned Shards, or Runaway Task |
+| `Enter`/`p`, `H`, `t`, `h` | Nodes: thread pools & live `rej/s` (`p`), hot threads (`H`), pivot to node Tasks (`t`) or Shards (`h`) |
+| `Enter`/`h`, `m`, `d`, `i`, `Q`, `.` | Indices: pivot to Shards (`Enter`/`h`), inspect Mappings (`m`), Sample Docs (`d`), Settings (`i`), open Query Workbench (`Q`), toggle `.system` (`.`) |
+| `Enter`/`e`, `u`, `n`, `i`, `.` | Shards: live Allocation Explain (`Enter`/`e`), unassigned-only (`u`), jump to Node (`n`) or Index (`i`), toggle `.system` (`.`) |
+| `Enter`/`d`, `!`, `n`, `C` | Tasks: task detail (`Enter`/`d`), toggle `<2s` monitor tasks (`!`), jump to Node (`n`), stage `_cancel` in REST (`C`) |
+| `i`, `m` (`Alt+1..4`), `Ctrl+R`, `Ctrl+E`, `Ctrl+F`, `Ctrl+B`, `t`/`a`/`J`/`v`/`C`, `[`/`]` | Query Workbench: edit, switch `DSL` / `ES\|QL` or `PPL` / `Lucene` / `REST`, run (`Ctrl+R`), open `$EDITOR` (`Ctrl+E`), format JSON (`Ctrl+F`), schema sidebar (`Ctrl+B`), toggle Hits Table (`t`) / Aggs (`a`) / JSON (`J`), raw vectors (`v`), fold JSON (`C`), persistent history (`[`/`]`) |
 
 ## Read-Only Safety & AI Agents
 

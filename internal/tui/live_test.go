@@ -27,7 +27,7 @@ func TestLiveClusterTUI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m := NewModel(c, ui.NewStyles(false))
+	m := NewModel(c, ui.NewStyles(false), Options{DisableOSClipboard: true})
 	m = runModelCmd(t, m, m.fetchClusterCmd(m.fetchSeq))
 	if m.errMsg != "" {
 		t.Fatalf("live fetchClusterCmd error: %s", m.errMsg)
@@ -36,51 +36,52 @@ func TestLiveClusterTUI(t *testing.T) {
 		t.Fatalf("live flavor = %q, want %q", m.info.Flavor, wantFlavor)
 	}
 
+	assertFixedGridBounds(t, m)
 	view := m.View().Content
 	if !strings.Contains(view, "YELLOW") || !strings.Contains(view, "SINGLE_NODE_REPLICA") {
-		t.Fatalf("unexpected live Doctor TUI view:\n%s", view)
+		t.Fatalf("unexpected live Triage TUI view:\n%s", view)
 	}
 
-	// Switch through all 7 views and verify live data populates cleanly.
+	// Switch through all 7 views and verify fixed grid bounds & live data.
 	for _, key := range []rune{'2', '3', '4', '5', '6', '7'} {
-		next, _ := m.Update(tea.KeyPressMsg{Code: key, Text: string(key)})
-		m = next.(Model)
-		_ = m.View().Content
+		next, cmd := m.Update(tea.KeyPressMsg{Code: key, Text: string(key)})
+		m = runModelCmd(t, next.(Model), cmd)
+		assertFixedGridBounds(t, m)
 	}
 
-	// Verify .ds-logs-app data stream index is visible by default on Indices view.
+	// Verify 2 Nodes thread-pool Split Inspector drill-down.
 	next, _ := m.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
-	m = next.(Model)
-	if !strings.Contains(m.View().Content, ".ds-logs-app") {
-		t.Fatalf("expected .ds-logs-app visible by default on Indices view:\n%s", m.View().Content)
-	}
-
-	// Verify Aliases view contains payments-write.
-	next, _ = m.Update(tea.KeyPressMsg{Code: '7', Text: "7"})
-	m = next.(Model)
-	if !strings.Contains(m.View().Content, "payments-write") {
-		t.Fatalf("expected payments-write on Aliases view:\n%s", m.View().Content)
-	}
-
-	// Verify Nodes view thread-pool drill-down.
-	next, _ = m.Update(tea.KeyPressMsg{Code: '4', Text: "4"})
 	m = next.(Model)
 	next, cmd := m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
 	m = runModelCmd(t, next.(Model), cmd)
-	if m.overlay != OverlayDetail || !strings.Contains(m.View().Content, "NODE") {
-		t.Fatalf("expected live node thread-pools overlay, got:\n%s", m.View().Content)
+	if !m.inspectorOpen || !strings.Contains(m.View().Content, "LIVE REJ/S") {
+		t.Fatalf("expected live node thread-pools Split Inspector, got:\n%s", m.View().Content)
 	}
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
-	m = next.(Model)
+	m.closeInspector()
 
-	// Check Shards view explain overlay on live unassigned shard.
+	// Verify 3 Indices shows .ds-logs-app data stream and inline payments-write★ alias by default.
 	next, _ = m.Update(tea.KeyPressMsg{Code: '3', Text: "3"})
+	m = next.(Model)
+	idxContent := m.View().Content
+	if !strings.Contains(idxContent, ".ds-logs-app") || !strings.Contains(idxContent, "payments-write") {
+		t.Fatalf("expected .ds-logs-app and payments-write on 3 Indices view:\n%s", idxContent)
+	}
+
+	// Verify 4 Aliases view contains payments-write.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '4', Text: "4"})
+	m = next.(Model)
+	if !strings.Contains(m.View().Content, "payments-write") {
+		t.Fatalf("expected payments-write on 4 Aliases view:\n%s", m.View().Content)
+	}
+
+	// Verify 5 Shards Split Inspector Allocation Explain on live unassigned shard.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '5', Text: "5"})
 	m = next.(Model)
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'u', Text: "u"})
 	m = next.(Model)
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'e', Text: "e"})
 	m = runModelCmd(t, next.(Model), cmd)
-	if m.overlay != OverlayDetail || !strings.Contains(m.View().Content, "SINGLE_NODE_REPLICA") {
-		t.Fatalf("expected live shard explain overlay, got:\n%s", m.View().Content)
+	if !m.inspectorOpen || !strings.Contains(m.View().Content, "SINGLE_NODE_REPLICA") {
+		t.Fatalf("expected live shard explain Split Inspector, got:\n%s", m.View().Content)
 	}
 }

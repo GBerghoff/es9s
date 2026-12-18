@@ -43,7 +43,7 @@ func newRootCmd(rt *cliRuntime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "es9s",
 		Short: "Terminal UI and diagnostic CLI for Elasticsearch and OpenSearch",
-		Long: `es9s is a k9s-style terminal UI and read-safe CLI for Elasticsearch (7/8/9)
+		Long: `es9s is a terminal UI and read-safe diagnostic CLI for Elasticsearch (7/8/9)
 and OpenSearch (2/3). Run 'es9s' in a terminal for the interactive UI, or run
 subcommands such as 'es9s doctor --short' and 'es9s doctor --json' for diagnostics.
 

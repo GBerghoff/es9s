@@ -613,8 +613,12 @@ type rawSearchShards struct {
 		Index  string `json:"index"`
 		Node   string `json:"node"`
 		Reason struct {
-			Type   string `json:"type"`
-			Reason string `json:"reason"`
+			Type     string `json:"type"`
+			Reason   string `json:"reason"`
+			CausedBy *struct {
+				Type   string `json:"type"`
+				Reason string `json:"reason"`
+			} `json:"caused_by"`
 		} `json:"reason"`
 	} `json:"failures"`
 }
@@ -639,6 +643,19 @@ func (c *Client) extractSearchShards(shards *rawSearchShards) *SearchShards {
 		reason := strings.TrimSpace(f.Reason.Reason)
 		if reason == "" {
 			reason = strings.TrimSpace(f.Reason.Type)
+		}
+		if f.Reason.CausedBy != nil {
+			cause := strings.TrimSpace(f.Reason.CausedBy.Reason)
+			if cause == "" {
+				cause = strings.TrimSpace(f.Reason.CausedBy.Type)
+			}
+			if cause != "" && !strings.Contains(reason, cause) {
+				if reason != "" {
+					reason += " (caused_by: " + cause + ")"
+				} else {
+					reason = cause
+				}
+			}
 		}
 		failures = append(failures, SearchShardFailure{
 			Shard:  f.Shard,

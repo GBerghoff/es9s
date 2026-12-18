@@ -1,13 +1,12 @@
 package tui
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
+	"bytes"
+	"cmp"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -25,20 +24,12 @@ const (
 	maxQueryHistory = 50
 )
 
-// Options configures optional TUI display and profile switching context.
+// Options configures optional TUI display, history persistence, and profile context.
 type Options struct {
-	ConfigPath  string
-	ProfileName string
-}
-
-// QueryHistoryEntry records an executed Search or REST request in the current session.
-type QueryHistoryEntry struct {
-	RestMode bool
-	Index    string
-	Query    string
-	Method   string
-	Path     string
-	Body     string
+	ConfigPath         string
+	ProfileName        string
+	HistoryPath        string
+	DisableOSClipboard bool
 }
 
 type profileEntry struct {
@@ -50,94 +41,118 @@ type profileEntry struct {
 
 type tickMsg struct{}
 
-type clusterSnapshotMsg struct {
-	seq        int
-	info       *client.ClusterInfo
-	health     *client.ClusterHealth
-	doctor     *doctor.Report
-	indices    []client.IndexInfo
-	indicesErr error
-	shards     []client.ShardInfo
-	shardsErr  error
-	nodes      []client.NodeInfo
-	nodesErr   error
-	tasks      []client.TaskInfo
-	tasksErr   error
-	aliases    []client.AliasInfo
-	aliasesErr error
-	err        error
-}
-
-type detailResultMsg struct {
-	profileGen int
-	title      string
-	lines      []string
-	err        error
-}
-
-type queryResultMsg struct {
-	profileGen int
-	lines      []string
-	status     string
-	err        error
-}
-
 // Model implements Bubble Tea v2 tea.Model for es9s.
 type Model struct {
-	client      *client.Client
-	styles      ui.Styles
-	readOnly    bool
-	configPath  string
-	profileName string
+	client             *client.Client
+	styles             ui.Styles
+	readOnly           bool
+	configPath         string
+	profileName        string
+	historyPath        string
+	disableOSClipboard bool
 
 	width  int
 	height int
 
 	activeView ViewID
 	overlay    OverlayID
+	navStack   []navCrumb
 
-	info      *client.ClusterInfo
-	health    *client.ClusterHealth
-	doctorRep *doctor.Report
-	indices   []client.IndexInfo
-	shards    []client.ShardInfo
-	nodes     []client.NodeInfo
-	tasks     []client.TaskInfo
-	aliases   []client.AliasInfo
+	info            *client.ClusterInfo
+	health          *client.ClusterHealth
+	doctorRep       *doctor.Report
+	lastExplainFP   string
+	indices         []client.IndexInfo
+	shards          []client.ShardInfo
+	nodes           []client.NodeInfo
+	tasks           []client.TaskInfo
+	aliases         []client.AliasInfo
+	threadPools     []client.ThreadPoolInfo
+	prevPoolTotals  map[string]int64
+	poolRates       map[string]PoolRate
+	nodePressure    map[string]NodePressure
+	partialWarnings []string
 
-	loading     bool
-	fetchSeq    int
-	profileGen  int
-	lastRefresh time.Time
-	statusMsg   string
-	errMsg      string
+	loading         bool
+	pollingPaused   bool
+	fetchSeq        int
+	profileGen      int
+	lastRefresh     time.Time
+	pollMs          int64
+	statusMsg       string
+	statusExpiresAt time.Time
+	errMsg          string
+	quitArmedUntil  time.Time
+	lastYanked      string
 
-	tableStates    map[ViewID]TableState
-	filters        map[ViewID]string
-	doctorScroll   int
-	helpScroll     int
-	showSystem     bool
-	unassignedOnly bool
+	tableStates      map[ViewID]TableState
+	filters          map[ViewID]string
+	helpScroll       int
+	showSystem       bool
+	unassignedOnly   bool
+	showMonitorTasks bool
 
-	commandInput string
-	filterInput  string
+	cmdEditor        LineEditor
+	paletteSel       int
+	filterEditor     LineEditor
+	filterRevert     string
+	textSearchEditor LineEditor
+	textSearchRevert string
+	textSearchInInsp bool
 
-	detailTitle  string
-	detailLines  []string
-	detailScroll int
+	// Synchronized Split Inspector state
+	inspectorOpen      bool
+	inspectorZoom      bool
+	inspectorFocused   bool
+	inspectorLoading   bool
+	inspectorTab       InspectorTab
+	inspectorCacheKey  string
+	inspectorTitle     string
+	inspectorLines     []string
+	inspectorRawJSON   string
+	inspectorScroll    int
+	inspectorSearch    string
+	inspectorMatches   []int
+	inspectorMatchIdx  int
+	inspectorCustomCmd tea.Cmd
+	inspectorCache     map[string]inspectorCacheEntry
+	schemaCache        map[string][]render.FieldMapping
 
-	queryRestMode   bool
-	queryEditing    bool
-	queryFocus      int
-	queryIndex      string
-	queryInput      string
-	restMethod      string
-	restPath        string
-	restBody        string
-	queryOutput     []string
-	queryRespScroll int
-	queryHistory    []QueryHistoryEntry
-	queryHistoryIdx int
+	// 7 Query Workbench state
+	queryMode           QueryMode
+	queryRestMode       bool
+	queryEditing        bool
+	queryLoading        bool
+	queryPane           QueryPane
+	querySchemaOpen     bool
+	schemaFiltering     bool
+	schemaFilter        LineEditor
+	schemaSel           int
+	targetInput         LineEditor
+	methodInput         LineEditor
+	pathInput           LineEditor
+	queryBuf            TextBuffer
+	restBodyBuf         TextBuffer
+	queryEnvelope       string
+	queryEnvelopeTone   CellTone
+	queryRawBytes       []byte
+	querySearchResp     *client.SearchResponse
+	queryPipeCols       []string
+	queryPipeRows       [][]string
+	queryResultView     ResultViewMode
+	queryRawVectors     bool
+	queryFolded         bool
+	queryOutput         []string
+	queryRespScroll     int
+	queryHitTableState  TableState
+	queryHitDetailOpen  bool
+	queryHitDetailIdx   int
+	queryHitDetailLines []string
+	querySearch         string
+	queryMatches        []int
+	queryMatchIdx       int
+	queryHistory        []QueryHistoryEntry
+	queryHistoryIdx     int
 
 	profileList []profileEntry
 	profileSel  int
@@ -153,29 +168,50 @@ func NewModel(c *client.Client, st ui.Styles, opts ...Options) Model {
 	if len(opts) > 0 {
 		cfg = opts[0]
 	}
+	histPath := resolveDefaultHistoryPath(cfg.ConfigPath, cfg.HistoryPath)
+	loadedHist := loadQueryHistoryFromDisk(histPath)
+	preloadedProfiles, preloadedSel, _ := loadProfileEntries(cfg.ConfigPath, cfg.ProfileName)
+
 	return Model{
-		client:      c,
-		styles:      st,
-		readOnly:    c == nil || !c.AllowWrite(),
-		configPath:  cfg.ConfigPath,
-		profileName: cfg.ProfileName,
-		width:       100,
-		height:      30,
+		client:             c,
+		styles:             st,
+		readOnly:           c == nil || !c.AllowWrite(),
+		configPath:         cfg.ConfigPath,
+		profileName:        cfg.ProfileName,
+		historyPath:        histPath,
+		disableOSClipboard: cfg.DisableOSClipboard,
+		width:              110,
+		height:             32,
+		activeView:         ViewTriage,
 		tableStates: map[ViewID]TableState{
-			ViewIndices: {SortCol: 2},
-			ViewShards:  {SortCol: 0},
-			ViewNodes:   {SortCol: 0},
+			ViewTriage:  {SortCol: -1},
+			ViewNodes:   {SortCol: 0, SortDesc: true},
+			ViewIndices: {SortCol: 0, SortDesc: false},
+			ViewAliases: {SortCol: 2, SortDesc: false},
+			ViewShards:  {SortCol: 2, SortDesc: false},
 			ViewTasks:   {SortCol: 3, SortDesc: true},
-			ViewAliases: {SortCol: 0},
 		},
-		filters:         map[ViewID]string{},
-		queryIndex:      "_all",
-		queryInput:      "*",
-		restMethod:      "GET",
-		restPath:        "/_cluster/health",
-		queryHistoryIdx: -1,
-		loading:         true,
-		fetchSeq:        1,
+		filters:            map[ViewID]string{},
+		inspectorCache:     map[string]inspectorCacheEntry{},
+		schemaCache:        map[string][]render.FieldMapping{},
+		poolRates:          map[string]PoolRate{},
+		nodePressure:       map[string]NodePressure{},
+		queryMode:          QueryModeDSL,
+		queryPane:          QPaneEditor,
+		querySchemaOpen:    true,
+		targetInput:        NewLineEditor("_all"),
+		methodInput:        NewLineEditor("GET"),
+		pathInput:          NewLineEditor("/_cluster/health"),
+		queryBuf:           NewTextBuffer(defaultDSLTemplate),
+		restBodyBuf:        NewTextBuffer(""),
+		queryHitTableState: TableState{SortCol: -1},
+		queryHitDetailIdx:  -1,
+		queryHistory:       loadedHist,
+		queryHistoryIdx:    -1,
+		profileList:        preloadedProfiles,
+		profileSel:         preloadedSel,
+		loading:            true,
+		fetchSeq:           1,
 	}
 }
 
@@ -197,83 +233,23 @@ func cmdTimeout(c *client.Client, minDur time.Duration) time.Duration {
 	return max(minDur, c.Timeout())
 }
 
-func (m Model) fetchClusterCmd(seq int) tea.Cmd {
-	c := m.client
-	return func() tea.Msg {
-		if c == nil {
-			return clusterSnapshotMsg{seq: seq, err: errors.New("no cluster client configured")}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
-		defer cancel()
-
-		info, err := c.Info(ctx)
-		if err != nil {
-			if client.IsHTTPForbidden(err) {
-				info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
-			} else {
-				return clusterSnapshotMsg{seq: seq, err: err}
-			}
-		}
-		health, err := c.Health(ctx)
-		if err != nil {
-			return clusterSnapshotMsg{seq: seq, info: info, err: err}
-		}
-
-		var (
-			indices    []client.IndexInfo
-			indicesErr error
-			shards     []client.ShardInfo
-			shardsErr  error
-			nodes      []client.NodeInfo
-			nodesErr   error
-			tasks      []client.TaskInfo
-			tasksErr   error
-			aliases    []client.AliasInfo
-			aliasesErr error
-			wg         sync.WaitGroup
-		)
-		wg.Add(5)
-		go func() { defer wg.Done(); indices, indicesErr = c.CatIndices(ctx, "") }()
-		go func() { defer wg.Done(); shards, shardsErr = c.CatShards(ctx, "") }()
-		go func() { defer wg.Done(); nodes, nodesErr = c.CatNodes(ctx) }()
-		go func() { defer wg.Done(); tasks, tasksErr = c.CatTasks(ctx) }()
-		go func() { defer wg.Done(); aliases, aliasesErr = c.CatAliases(ctx, "") }()
-		wg.Wait()
-
-		if nodesErr == nil && shardsErr == nil {
-			shardCounts := client.CountShardsByNode(shards)
-			for i := range nodes {
-				nodes[i].ShardCount = shardCounts[nodes[i].Name]
-			}
-		}
-
-		rep, derr := doctor.DiagnoseSnapshot(ctx, c, doctor.Snapshot{
-			Info:      info,
-			Health:    health,
-			Nodes:     nodes,
-			NodesErr:  nodesErr,
-			Shards:    shards,
-			ShardsErr: shardsErr,
-		})
-
-		return clusterSnapshotMsg{
-			seq:        seq,
-			info:       info,
-			health:     health,
-			doctor:     rep,
-			indices:    indices,
-			indicesErr: indicesErr,
-			shards:     shards,
-			shardsErr:  shardsErr,
-			nodes:      nodes,
-			nodesErr:   nodesErr,
-			tasks:      tasks,
-			tasksErr:   tasksErr,
-			aliases:    aliases,
-			aliasesErr: aliasesErr,
-			err:        derr,
-		}
+func (m *Model) setTimedStatus(msg string, ttl time.Duration) {
+	m.statusMsg = msg
+	if ttl > 0 {
+		m.statusExpiresAt = time.Now().Add(ttl)
+	} else {
+		m.statusExpiresAt = time.Time{}
 	}
+}
+
+func (m Model) activeStatusMsg() string {
+	if m.statusMsg == "" {
+		return ""
+	}
+	if !m.statusExpiresAt.IsZero() && time.Now().After(m.statusExpiresAt) {
+		return ""
+	}
+	return m.statusMsg
 }
 
 // Update handles messages and updates model state.
@@ -285,901 +261,1745 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tickMsg:
-		if m.loading || m.overlay == OverlayCommand || m.overlay == OverlayFilter || m.overlay == OverlayConfirmWrite || m.overlay == OverlayProfiles || (m.activeView == ViewQuery && m.queryEditing) {
+		if m.shouldPauseAutoRefresh() {
 			return m, scheduleTickCmd()
 		}
 		m.fetchSeq++
 		m.loading = true
-		return m, tea.Batch(m.fetchClusterCmd(m.fetchSeq), scheduleTickCmd())
+		opts := m.buildFetchOptions(m.fetchSeq, false)
+		return m, tea.Batch(m.fetchClusterWithOptsCmd(opts), scheduleTickCmd())
 
 	case clusterSnapshotMsg:
-		if msg.seq != m.fetchSeq {
-			return m, nil
-		}
-		m.loading = false
-		if msg.info != nil {
-			m.info = msg.info
-		}
-		if msg.health != nil {
-			m.health = msg.health
-		}
-		if msg.doctor != nil {
-			m.doctorRep = msg.doctor
-		}
-		if msg.indicesErr == nil {
-			m.indices = msg.indices
-		}
-		if msg.shardsErr == nil {
-			m.shards = msg.shards
-		}
-		if msg.nodesErr == nil {
-			m.nodes = msg.nodes
-		}
-		if msg.tasksErr == nil {
-			m.tasks = msg.tasks
-		}
-		if msg.aliasesErr == nil {
-			m.aliases = msg.aliases
-		}
-		m.clampAllTableStates()
-		if msg.err != nil {
-			m.errMsg = msg.err.Error()
-			return m, nil
-		}
-		m.errMsg = ""
-		m.lastRefresh = time.Now()
-		return m, nil
+		return m.handleClusterSnapshot(msg)
 
 	case detailResultMsg:
-		if msg.profileGen != m.profileGen {
-			return m, nil
+		return m.handleDetailResult(msg), nil
+
+	case schemaLoadedMsg:
+		if msg.profileGen == m.profileGen && msg.err == nil && len(msg.fields) > 0 {
+			m.schemaCache[msg.target] = msg.fields
 		}
-		if msg.err != nil {
-			m.errMsg = msg.err.Error()
-			return m, nil
-		}
-		m.errMsg = ""
-		m.detailTitle = msg.title
-		m.detailLines = msg.lines
-		m.detailScroll = 0
-		m.overlay = OverlayDetail
 		return m, nil
+
+	case editorFinishedMsg:
+		return m.handleEditorFinished(msg), nil
 
 	case queryResultMsg:
 		if msg.profileGen != m.profileGen {
 			return m, nil
 		}
-		if msg.err != nil {
-			m.errMsg = msg.err.Error()
-			if len(msg.lines) > 0 {
-				m.queryOutput = msg.lines
-				m.queryRespScroll = 0
-			}
-			return m, nil
+		m.applyQueryResult(msg)
+		if msg.wasWrite && msg.err == nil {
+			m.fetchSeq++
+			m.loading = true
+			return m, m.fetchClusterCmd(m.fetchSeq)
 		}
-		m.errMsg = ""
-		m.statusMsg = msg.status
-		m.queryOutput = msg.lines
-		m.queryRespScroll = 0
 		return m, nil
 
 	case tea.PasteMsg:
 		return m.handlePaste(msg.Content), nil
 
 	case tea.KeyPressMsg:
-		return m.handleKeyPress(msg)
+		return m.handleKey(msg)
 	}
 
 	return m, nil
 }
 
-// View renders the full Bubble Tea v2 terminal view using AltScreen.
+func (m Model) shouldPauseAutoRefresh() bool {
+	if m.loading || m.pollingPaused {
+		return true
+	}
+	switch m.overlay {
+	case OverlayCommand, OverlayFilter, OverlayConfirmWrite, OverlayProfiles, OverlayYank, OverlaySort, OverlayTextSearch:
+		return true
+	}
+	if m.activeView == ViewQuery && (m.queryEditing || m.schemaFiltering) {
+		return true
+	}
+	return false
+}
+
+func (m Model) handleClusterSnapshot(msg clusterSnapshotMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.fetchSeq {
+		return m, nil
+	}
+	m.loading = false
+	m.pollMs = msg.pollMs
+	if m.statusMsg == "refreshing…" {
+		m.statusMsg = ""
+	}
+	if msg.info != nil {
+		m.info = msg.info
+	}
+	if msg.err != nil {
+		m.errMsg = msg.err.Error()
+		return m, nil
+	}
+	m.errMsg = ""
+
+	var elapsed time.Duration
+	if !m.lastRefresh.IsZero() && !msg.fetchedAt.IsZero() {
+		elapsed = msg.fetchedAt.Sub(m.lastRefresh)
+	}
+	m.lastRefresh = msg.fetchedAt
+	if m.lastRefresh.IsZero() {
+		m.lastRefresh = time.Now()
+	}
+
+	m.health = msg.health
+	m.doctorRep = msg.doctor
+	m.lastExplainFP = msg.explainFP
+	m.partialWarnings = msg.partialWarnings
+
+	if msg.indicesErr == nil {
+		m.indices = msg.indices
+	}
+	if msg.shardsErr == nil && !msg.shardsSkipped {
+		m.shards = msg.shards
+	}
+	if msg.nodesErr == nil {
+		m.nodes = msg.nodes
+	}
+	if msg.tasksErr == nil {
+		m.tasks = msg.tasks
+	}
+	if msg.aliasesErr == nil {
+		m.aliases = msg.aliases
+	}
+	if msg.threadPoolsErr == nil {
+		m.threadPools = msg.threadPools
+		m.prevPoolTotals, m.poolRates, m.nodePressure = computeThreadPoolDeltas(m.prevPoolTotals, elapsed, msg.threadPools)
+	}
+
+	m.syncAllTableSelections()
+
+	// Keep open in-memory inspectors (Node Thread Pools live rej/s & Task Detail) fresh on every tick!
+	if m.inspectorOpen && (m.inspectorTab == InspNodePools || m.inspectorTab == InspTaskDetail) {
+		return m, m.syncInspectorForSelection(false)
+	}
+	return m, nil
+}
+
+func (m Model) handleDetailResult(msg detailResultMsg) Model {
+	if msg.profileGen != m.profileGen {
+		return m
+	}
+	if len(msg.mappings) > 0 && msg.targetKey != "" {
+		m.schemaCache[msg.targetKey] = msg.mappings
+	}
+	if msg.err != nil {
+		if msg.cacheKey == m.inspectorCacheKey {
+			m.inspectorLoading = false
+			m.errMsg = msg.err.Error()
+		}
+		return m
+	}
+	entry := inspectorCacheEntry{
+		title:    msg.title,
+		lines:    msg.lines,
+		rawJSON:  msg.rawJSON,
+		mappings: msg.mappings,
+	}
+	if m.inspectorCache == nil {
+		m.inspectorCache = make(map[string]inspectorCacheEntry)
+	}
+	if msg.cacheKey != "" {
+		m.inspectorCache[msg.cacheKey] = entry
+	}
+	if msg.cacheKey == "" || msg.cacheKey == m.inspectorCacheKey {
+		m.errMsg = ""
+		m.inspectorLoading = false
+		m.inspectorTitle = entry.title
+		m.inspectorLines = entry.lines
+		m.inspectorRawJSON = entry.rawJSON
+		m.inspectorScroll = 0
+		m.recomputeInspectorMatches()
+	}
+	return m
+}
+
+func (m Model) handleEditorFinished(msg editorFinishedMsg) Model {
+	if msg.tempPath != "" {
+		defer func() { _ = os.Remove(msg.tempPath) }()
+	}
+	if msg.err != nil {
+		m.errMsg = "External editor failed: " + redact.SanitizeInline(msg.err.Error())
+		return m
+	}
+	if msg.tempPath == "" {
+		return m
+	}
+	data, err := os.ReadFile(msg.tempPath)
+	if err != nil {
+		m.errMsg = "Read edited query: " + redact.SanitizeInline(err.Error())
+		return m
+	}
+	updated := string(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+	if m.queryMode == QueryModeREST {
+		if updated != m.restBodyBuf.Text() {
+			m.restBodyBuf.SetText(updated)
+			m.restBodyBuf.dirty = true
+		}
+	} else {
+		if updated != m.queryBuf.Text() {
+			m.queryBuf.SetText(updated)
+			m.queryBuf.dirty = true
+		}
+	}
+	m.setTimedStatus("Loaded query from external editor", 3*time.Second)
+	return m
+}
+
+// View renders the fixed W × H terminal canvas (2-row masthead + padded body + anchored footer).
+// Every line is strictly clamped to m.width so soft-wrapping can never push Row 1 off AltScreen.
 func (m Model) View() tea.View {
-	bodyHeight := max(1, m.height-4)
-	body := strings.TrimRight(m.renderBody(bodyHeight), "\n")
-	content := m.renderHeader() + "\n" + body + "\n" + m.renderFooter()
-	v := tea.NewView(content)
+	w := max(1, m.width)
+	h := max(4, m.height)
+	bodyHeight := max(1, h-3)
+
+	row1, row2 := m.renderMasthead()
+	bodyLines := m.renderBodyLines(bodyHeight)
+	footer := m.renderFooter()
+
+	all := make([]string, 0, h)
+	all = append(all, render.Truncate(row1, w), render.Truncate(row2, w))
+	for _, bl := range bodyLines {
+		all = append(all, render.Truncate(bl, w))
+	}
+	all = append(all, render.Truncate(footer, w))
+
+	v := tea.NewView(strings.Join(all, "\n"))
 	v.AltScreen = true
 	return v
 }
 
 func (m Model) handlePaste(raw string) Model {
-	clean := redact.SanitizeInline(raw)
-	if clean == "" {
+	if raw == "" {
 		return m
 	}
 	switch m.overlay {
 	case OverlayCommand:
-		m.commandInput += clean
+		m.cmdEditor.InsertText(raw)
+		m.paletteSel = 0
+		return m
 	case OverlayFilter:
-		m.filterInput += clean
-		m.filters[m.activeView] = m.filterInput
-		m.clampActiveTableState()
-	case OverlayNone:
-		if m.activeView == ViewQuery && m.queryEditing {
-			m.setQueryField(m.queryFocus, m.getQueryField(m.queryFocus)+clean)
+		m.filterEditor.InsertText(raw)
+		m.applyLiveFilterText(m.filterEditor.Text())
+		return m
+	case OverlayTextSearch:
+		m.textSearchEditor.InsertText(raw)
+		m.applyLiveTextSearch(m.textSearchEditor.Text())
+		return m
+	}
+	if m.activeView == ViewQuery {
+		if m.queryPane == QPaneSchema && m.schemaFiltering {
+			m.schemaFilter.InsertText(raw)
+			m.schemaSel = 0
+			return m
+		}
+		if !m.queryEditing {
+			m.queryEditing = true
+			m.queryPane = QPaneEditor
+		}
+		switch m.queryPane {
+		case QPaneTarget:
+			if m.queryMode == QueryModeREST {
+				m.pathInput.InsertText(raw)
+			} else {
+				m.targetInput.InsertText(raw)
+			}
+		case QPaneMethod:
+			m.methodInput.InsertText(raw)
+		default:
+			if m.queryMode == QueryModeREST {
+				m.restBodyBuf.InsertText(raw)
+			} else {
+				m.queryBuf.InsertText(raw)
+			}
 		}
 	}
 	return m
 }
 
-func (m *Model) clampActiveTableState() {
-	bodyH := max(1, m.height-6)
-	if st, ok := m.tableStates[m.activeView]; ok {
-		st.Clamp(m.currentRowCount(), bodyH)
-		m.tableStates[m.activeView] = st
-	}
-}
-
-func (m *Model) clampAllTableStates() {
-	bodyH := max(1, m.height-6)
-	counts := map[ViewID]int{
-		ViewIndices: len(m.filteredIndices()),
-		ViewShards:  len(m.filteredShards()),
-		ViewNodes:   len(m.filteredNodes()),
-		ViewTasks:   len(m.filteredTasks()),
-		ViewAliases: len(m.filteredAliases()),
-	}
-	for v, cnt := range counts {
-		st := m.tableStates[v]
-		st.Clamp(cnt, bodyH)
-		m.tableStates[v] = st
-	}
-}
-
-func (m Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	key := msg.String()
-	if key == "ctrl+c" {
+func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	if ks == "ctrl+c" {
 		return m, tea.Quit
 	}
 
 	if m.overlay != OverlayNone {
-		return m.handleOverlayKey(msg, key)
+		return m.handleOverlayKey(msg)
 	}
 
-	// Query view input mode captures typing keys.
-	if m.activeView == ViewQuery && m.queryEditing {
-		return m.handleQueryEditingKey(msg, key)
-	}
-
-	// Global navigation keys.
-	switch key {
-	case "q":
-		return m, tea.Quit
-	case "?":
-		m.helpScroll = 0
-		m.overlay = OverlayHelp
-		return m, nil
-	case ":":
-		m.overlay = OverlayCommand
-		m.commandInput = ""
-		return m, nil
-	case "/":
-		m.overlay = OverlayFilter
-		m.filterInput = m.filters[m.activeView]
-		return m, nil
-	case "c":
-		return m.openProfilesOverlay(), nil
-	case "esc":
-		m.errMsg = ""
-		if m.filters[m.activeView] != "" {
-			m.filters[m.activeView] = ""
-			m.clampActiveTableState()
+	if m.activeView == ViewQuery {
+		if m.queryPane == QPaneSchema && m.schemaFiltering {
+			return m.handleSchemaFilteringKey(msg), nil
 		}
-		return m, nil
-	case "r":
-		m.fetchSeq++
-		m.loading = true
-		m.errMsg = ""
-		m.statusMsg = "refreshing..."
-		return m, m.fetchClusterCmd(m.fetchSeq)
-	case "1":
-		m.errMsg = ""
-		m.activeView = ViewDoctor
-		return m, nil
-	case "2":
-		m.errMsg = ""
-		m.activeView = ViewIndices
-		return m, nil
-	case "3":
-		m.errMsg = ""
-		m.activeView = ViewShards
-		return m, nil
-	case "4":
-		m.errMsg = ""
-		m.activeView = ViewNodes
-		return m, nil
-	case "5":
-		m.errMsg = ""
-		m.activeView = ViewTasks
-		return m, nil
-	case "6":
-		m.errMsg = ""
-		m.activeView = ViewQuery
-		return m, nil
-	case "7":
-		m.errMsg = ""
-		m.activeView = ViewAliases
-		return m, nil
+		if m.queryEditing {
+			return m.handleQueryEditingKey(msg)
+		}
 	}
 
-	return m.handleViewKey(key)
+	return m.handleNormalKey(msg)
 }
 
-func (m Model) handleOverlayKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
-	bodyH := max(1, m.height-4)
-	switch m.overlay {
-	case OverlayConfirmWrite:
-		switch key {
-		case "y", "Y":
-			m.overlay = OverlayNone
-			method, path, body := m.pendingMethod, m.pendingPath, m.pendingBody
-			m.pendingMethod, m.pendingPath, m.pendingBody = "", "", ""
-			return m, m.runRawRequestCmd(method, path, body)
-		case "n", "N", "esc":
-			m.overlay = OverlayNone
-			m.statusMsg = "write request canceled"
-		}
-		return m, nil
-
-	case OverlayProfiles:
-		switch key {
-		case "esc", "q":
-			m.overlay = OverlayNone
-		case "j", "down":
-			if len(m.profileList) > 0 {
-				m.profileSel = min(len(m.profileList)-1, m.profileSel+1)
-			}
-		case "k", "up":
-			m.profileSel = max(0, m.profileSel-1)
-		case "enter":
-			if len(m.profileList) > 0 && m.profileSel >= 0 && m.profileSel < len(m.profileList) {
-				return m.switchProfile(m.profileList[m.profileSel].Name)
-			}
-		}
-		return m, nil
-
-	case OverlayHelp:
-		maxHelpScroll := max(0, len(m.helpLines())-bodyH)
-		switch key {
-		case "?", "esc", "q", "enter":
-			m.overlay = OverlayNone
-		case "j", "down":
-			m.helpScroll = min(maxHelpScroll, m.helpScroll+1)
-		case "k", "up":
-			m.helpScroll = max(0, m.helpScroll-1)
-		case "pgdown":
-			m.helpScroll = min(maxHelpScroll, m.helpScroll+bodyH)
-		case "pgup":
-			m.helpScroll = max(0, m.helpScroll-bodyH)
-		case "g", "home":
-			m.helpScroll = 0
-		case "G", "end":
-			m.helpScroll = maxHelpScroll
-		}
-		return m, nil
-
-	case OverlayDetail:
-		detailH := max(1, m.height-6)
-		maxDetailScroll := max(0, len(m.detailLines)-detailH)
-		switch key {
-		case "esc", "q":
-			m.overlay = OverlayNone
-		case "j", "down":
-			m.detailScroll = min(maxDetailScroll, m.detailScroll+1)
-		case "k", "up":
-			m.detailScroll = max(0, m.detailScroll-1)
-		case "pgdown":
-			m.detailScroll = min(maxDetailScroll, m.detailScroll+detailH)
-		case "pgup":
-			m.detailScroll = max(0, m.detailScroll-detailH)
-		case "g", "home":
-			m.detailScroll = 0
-		case "G", "end":
-			m.detailScroll = maxDetailScroll
-		}
-		return m, nil
-
-	case OverlayCommand:
-		switch key {
-		case "esc":
-			m.overlay = OverlayNone
-			m.commandInput = ""
-		case "enter":
-			cmdText := strings.TrimSpace(m.commandInput)
-			m.overlay = OverlayNone
-			m.commandInput = ""
-			return m.executeCommand(cmdText)
-		case "ctrl+u":
-			m.commandInput = ""
-		case "backspace":
-			m.commandInput = trimLastRune(m.commandInput)
-		default:
-			if txt := printableText(msg); txt != "" {
-				m.commandInput += txt
-			}
-		}
-		return m, nil
-
-	case OverlayFilter:
-		switch key {
-		case "esc":
-			m.overlay = OverlayNone
-			m.filterInput = ""
-			m.filters[m.activeView] = ""
-			m.clampActiveTableState()
-		case "enter":
-			m.overlay = OverlayNone
-			m.filters[m.activeView] = m.filterInput
-			m.clampActiveTableState()
-		case "ctrl+u":
-			m.filterInput = ""
-			m.filters[m.activeView] = ""
-			m.clampActiveTableState()
-		case "backspace":
-			m.filterInput = trimLastRune(m.filterInput)
-			m.filters[m.activeView] = m.filterInput
-			m.clampActiveTableState()
-		default:
-			if txt := printableText(msg); txt != "" {
-				m.filterInput += txt
-				m.filters[m.activeView] = m.filterInput
-				m.clampActiveTableState()
-			}
-		}
-		return m, nil
-	}
-	return m, nil
-}
-
-func (m Model) handleQueryEditingKey(msg tea.KeyPressMsg, key string) (tea.Model, tea.Cmd) {
-	maxFields := 2
-	if m.queryRestMode {
-		maxFields = 3
-	}
-	switch key {
-	case "esc":
-		m.queryEditing = false
-		return m, nil
-	case "tab":
-		m.queryFocus = (m.queryFocus + 1) % maxFields
-		return m, nil
-	case "shift+tab":
-		m.queryFocus = (m.queryFocus - 1 + maxFields) % maxFields
-		return m, nil
-	case "alt+up":
-		m.cycleQueryHistory(-1)
-		return m, nil
-	case "alt+down":
-		m.cycleQueryHistory(1)
-		return m, nil
-	case "ctrl+r":
-		return m.triggerQueryExecute()
-	case "enter":
-		if m.queryRestMode && m.queryFocus == 2 {
-			return m, nil
-		}
-		return m.triggerQueryExecute()
-	case "ctrl+u":
-		m.setQueryField(m.queryFocus, "")
-		return m, nil
-	case "backspace":
-		m.setQueryField(m.queryFocus, trimLastRune(m.getQueryField(m.queryFocus)))
-		return m, nil
+func (m Model) handleSchemaFilteringKey(msg tea.KeyPressMsg) Model {
+	switch msg.Key().Code {
+	case tea.KeyEscape, tea.KeyEnter:
+		m.schemaFiltering = false
 	default:
-		if txt := printableText(msg); txt != "" {
-			m.setQueryField(m.queryFocus, m.getQueryField(m.queryFocus)+txt)
-		}
-		return m, nil
-	}
-}
-
-func (m Model) handleDoctorViewKey(key string) (tea.Model, tea.Cmd) {
-	viewH := max(1, m.height-4)
-	maxScroll := max(0, len(m.doctorLines())-viewH)
-	switch key {
-	case "j", "down":
-		m.doctorScroll = min(maxScroll, m.doctorScroll+1)
-	case "k", "up":
-		m.doctorScroll = max(0, m.doctorScroll-1)
-	case "pgdown":
-		m.doctorScroll = min(maxScroll, m.doctorScroll+viewH)
-	case "pgup":
-		m.doctorScroll = max(0, m.doctorScroll-viewH)
-	case "g", "home":
-		m.doctorScroll = 0
-	case "G", "end":
-		m.doctorScroll = maxScroll
-	}
-	return m, nil
-}
-
-func (m Model) handleQueryViewKey(key string) (tea.Model, tea.Cmd) {
-	respH := max(1, m.height-8)
-	if m.queryRestMode {
-		respH = max(1, m.height-9)
-	}
-	maxRespScroll := max(0, len(m.queryOutput)-respH)
-	switch key {
-	case "i", "enter":
-		m.queryEditing = true
-		return m, nil
-	case "m", "tab":
-		m.queryRestMode = !m.queryRestMode
-		m.queryFocus = 0
-		return m, nil
-	case "ctrl+r":
-		return m.triggerQueryExecute()
-	case "alt+up", "[":
-		m.cycleQueryHistory(-1)
-		return m, nil
-	case "alt+down", "]":
-		m.cycleQueryHistory(1)
-		return m, nil
-	case "j", "down":
-		m.queryRespScroll = min(maxRespScroll, m.queryRespScroll+1)
-	case "k", "up":
-		m.queryRespScroll = max(0, m.queryRespScroll-1)
-	case "pgdown":
-		m.queryRespScroll = min(maxRespScroll, m.queryRespScroll+respH)
-	case "pgup":
-		m.queryRespScroll = max(0, m.queryRespScroll-respH)
-	case "g", "home":
-		m.queryRespScroll = 0
-	case "G", "end":
-		m.queryRespScroll = maxRespScroll
-	}
-	return m, nil
-}
-
-func (m Model) handleViewKey(key string) (tea.Model, tea.Cmd) {
-	switch m.activeView {
-	case ViewDoctor:
-		return m.handleDoctorViewKey(key)
-	case ViewQuery:
-		return m.handleQueryViewKey(key)
-	}
-
-	bodyH := max(1, m.height-6)
-
-	// Table views: Indices, Shards, Nodes, Tasks.
-	rowCount := m.currentRowCount()
-	st := m.tableStates[m.activeView]
-	st.Clamp(rowCount, bodyH)
-	switch key {
-	case "j", "down":
-		st.Move(1, rowCount, bodyH)
-	case "k", "up":
-		st.Move(-1, rowCount, bodyH)
-	case "pgdown":
-		st.Move(bodyH, rowCount, bodyH)
-	case "pgup":
-		st.Move(-bodyH, rowCount, bodyH)
-	case "g", "home":
-		st.Selected = 0
-		st.Clamp(rowCount, bodyH)
-	case "G", "end":
-		st.Selected = max(0, rowCount-1)
-		st.Clamp(rowCount, bodyH)
-	case "o":
-		cols := m.columnCount(m.activeView)
-		st.SortCol = (st.SortCol + 1) % max(1, cols)
-	case "O":
-		st.SortDesc = !st.SortDesc
-	}
-	m.tableStates[m.activeView] = st
-
-	if m.activeView == ViewIndices {
-		if key == "." {
-			m.showSystem = !m.showSystem
-			m.clampActiveTableState()
-			return m, nil
-		}
-		rows := m.filteredIndices()
-		if len(rows) > 0 && st.Selected >= 0 && st.Selected < len(rows) {
-			sel := rows[st.Selected].Index
-			switch key {
-			case "m":
-				return m, m.fetchIndexDetailCmd(sel, "mappings")
-			case "s":
-				return m, m.fetchIndexDetailCmd(sel, "settings")
-			case "d", "enter":
-				return m, m.fetchIndexDetailCmd(sel, "docs")
-			case "h":
-				if isSystemIndex(sel) {
-					m.showSystem = true
-				}
-				m.filters[ViewShards] = sel
-				shSt := m.tableStates[ViewShards]
-				shSt.Selected, shSt.Offset = 0, 0
-				m.tableStates[ViewShards] = shSt
-				m.activeView = ViewShards
-				return m, nil
-			}
+		if m.schemaFilter.HandleKey(msg) {
+			m.schemaSel = 0
 		}
 	}
-
-	if m.activeView == ViewShards {
-		switch key {
-		case "u":
-			m.unassignedOnly = !m.unassignedOnly
-			m.clampActiveTableState()
-			return m, nil
-		case ".":
-			m.showSystem = !m.showSystem
-			m.clampActiveTableState()
-			return m, nil
-		}
-		rows := m.filteredShards()
-		if (key == "e" || key == "enter") && len(rows) > 0 && st.Selected >= 0 && st.Selected < len(rows) {
-			sh := rows[st.Selected]
-			return m, m.fetchShardExplainCmd(sh)
-		}
-	}
-
-	if m.activeView == ViewTasks {
-		rows := m.filteredTasks()
-		if (key == "enter" || key == "d") && len(rows) > 0 && st.Selected >= 0 && st.Selected < len(rows) {
-			return m.openTaskDetailOverlay(rows[st.Selected]), nil
-		}
-	}
-
-	if m.activeView == ViewNodes {
-		rows := m.filteredNodes()
-		if len(rows) > 0 && st.Selected >= 0 && st.Selected < len(rows) {
-			selNode := rows[st.Selected].Name
-			switch key {
-			case "p", "enter":
-				return m, m.fetchNodeThreadPoolsCmd(selNode)
-			case "t":
-				return m, m.fetchNodeHotThreadsCmd(selNode)
-			}
-		}
-	}
-
-	if m.activeView == ViewAliases {
-		rows := m.filteredAliases()
-		if len(rows) > 0 && st.Selected >= 0 && st.Selected < len(rows) {
-			targetIdx := rows[st.Selected].Index
-			switch key {
-			case "enter":
-				if isSystemIndex(targetIdx) {
-					m.showSystem = true
-				}
-				m.filters[ViewIndices] = targetIdx
-				idxSt := m.tableStates[ViewIndices]
-				idxSt.Selected, idxSt.Offset = 0, 0
-				m.tableStates[ViewIndices] = idxSt
-				m.activeView = ViewIndices
-				return m, nil
-			case "d":
-				return m, m.fetchIndexDetailCmd(targetIdx, "docs")
-			case "m":
-				return m, m.fetchIndexDetailCmd(targetIdx, "mappings")
-			}
-		}
-	}
-
-	return m, nil
-}
-
-func (m Model) openTaskDetailOverlay(t client.TaskInfo) Model {
-	s := redact.SanitizeInline
-	parent := s(t.ParentTaskID)
-	if parent == "" {
-		parent = "-"
-	}
-	desc := redact.SanitizeTerminal(t.Description)
-	if strings.TrimSpace(desc) == "" {
-		desc = "(none)"
-	}
-	descLines := strings.Split(desc, "\n")
-	lines := make([]string, 0, 9+len(descLines))
-	lines = append(lines,
-		fmt.Sprintf("Task ID:     %s", s(t.TaskID)),
-		fmt.Sprintf("Parent Task: %s", parent),
-		fmt.Sprintf("Node:        %s", s(t.Node)),
-		fmt.Sprintf("Action:      %s", s(t.Action)),
-		fmt.Sprintf("Type:        %s", s(t.Type)),
-		fmt.Sprintf("Start Time:  %s", s(t.StartTime)),
-		fmt.Sprintf("Running:     %s", s(t.RunningTime)),
-		"",
-		"Description:",
-	)
-	for _, ln := range descLines {
-		lines = append(lines, "  "+ln)
-	}
-	m.errMsg = ""
-	m.detailTitle = "Task: " + s(t.TaskID)
-	m.detailLines = lines
-	m.detailScroll = 0
-	m.overlay = OverlayDetail
 	return m
 }
 
-func (m Model) executeCommand(cmd string) (tea.Model, tea.Cmd) {
-	c := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cmd), ":"))
-	m.errMsg = ""
-	switch c {
-	case "", "none":
-		return m, nil
-	case "q", "quit", "exit":
+func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+
+	switch {
+	case ks == "q":
+		if m.hasDirtyQueryDraft() && time.Now().After(m.quitArmedUntil) {
+			m.quitArmedUntil = time.Now().Add(4 * time.Second)
+			m.setTimedStatus("Unsaved query draft — press q again or :q to quit", 4*time.Second)
+			return m, nil
+		}
 		return m, tea.Quit
-	case "health", "doctor", "doc", "1":
-		m.activeView = ViewDoctor
-	case "indices", "index", "idx", "2":
-		m.activeView = ViewIndices
-	case "shards", "shard", "sh", "3":
-		m.activeView = ViewShards
-	case "nodes", "node", "no", "4":
-		m.activeView = ViewNodes
-	case "tasks", "task", "5":
-		m.activeView = ViewTasks
-	case "query", "rest", "q6", "6":
-		m.activeView = ViewQuery
-	case "aliases", "alias", "al", "7":
-		m.activeView = ViewAliases
-	case "ctx", "context", "profile", "profiles":
+	case ks == "?":
+		m.overlay = OverlayHelp
+		m.helpScroll = 0
+		return m, nil
+	case ks == ":":
+		m.overlay = OverlayCommand
+		m.cmdEditor.Clear()
+		m.paletteSel = 0
+		return m, nil
+	case ks == "c":
 		return m.openProfilesOverlay(), nil
-	case "refresh", "r":
+	case ks == "P":
+		m.pollingPaused = !m.pollingPaused
+		if m.pollingPaused {
+			m.setTimedStatus("Background polling paused (press P to resume)", 4*time.Second)
+		} else {
+			m.setTimedStatus("Background polling resumed", 3*time.Second)
+		}
+		return m, nil
+	case ks == "/":
+		if m.activeView == ViewQuery && m.queryPane == QPaneSchema && m.shouldShowQuerySchemaRail(m.width) && !m.inspectorFocused {
+			m.schemaFiltering = true
+			return m, nil
+		}
+		return m.openSearchOrFilterOverlay(), nil
+	case ks == "X":
+		if m.inspectorOpen && m.inspectorFocused && m.inspectorSearch != "" {
+			m.inspectorSearch = ""
+			m.inspectorMatches = nil
+			return m, nil
+		}
+		if m.activeView == ViewQuery && m.querySearch != "" {
+			m.querySearch = ""
+			m.queryMatches = nil
+			return m, nil
+		}
+		if m.currentFilter() != "" {
+			m.filters[m.activeView] = ""
+			m.resetTableSelection(m.activeView)
+			return m, m.syncInspectorForSelection(false)
+		}
+		return m, nil
+	case ks == "y":
+		m.overlay = OverlayYank
+		return m, nil
+	case ks == "r":
+		if m.inspectorOpen {
+			m.setTimedStatus("refreshing inspector…", 3*time.Second)
+			return m, m.syncInspectorForSelection(true)
+		}
 		m.fetchSeq++
 		m.loading = true
-		return m, m.fetchClusterCmd(m.fetchSeq)
-	case "system", "sys":
-		m.showSystem = !m.showSystem
-	case "unassigned", "u":
-		m.unassignedOnly = !m.unassignedOnly
-		m.activeView = ViewShards
-	case "help", "?":
-		m.helpScroll = 0
-		m.overlay = OverlayHelp
-	default:
-		m.errMsg = fmt.Sprintf("unknown command %q (try :doctor, :indices, :shards, :nodes, :tasks, :query, :aliases, :ctx, :q)", cmd)
+		m.setTimedStatus("refreshing…", 5*time.Second)
+		cmd := m.fetchClusterCmd(m.fetchSeq)
+		if m.activeView == ViewQuery {
+			return m, tea.Batch(cmd, m.ensureQuerySchemaCmd())
+		}
+		return m, cmd
+	case k.Code == tea.KeyEscape || k.Code == tea.KeyBackspace:
+		return m.handleEscapeOrBack()
+	case ks >= "1" && ks <= "7":
+		idx := int(ks[0] - '1')
+		return m.switchWorkspace(orderedViews[idx])
+	}
+
+	// Global Inspector focus/zoom controls (work across ALL views including Triage & Query :doc/:analyze!).
+	if m.inspectorOpen {
+		if k.Code == tea.KeyTab {
+			m.inspectorFocused = !m.inspectorFocused
+			return m, nil
+		}
+		if ks == "z" {
+			m.inspectorZoom = !m.inspectorZoom
+			return m, nil
+		}
+		if m.inspectorFocused {
+			return m.handleFocusedInspectorKey(msg)
+		}
+	}
+
+	return m.handleViewKey(msg)
+}
+
+func (m Model) hasDirtyQueryDraft() bool {
+	return m.queryBuf.Dirty() || m.restBodyBuf.Dirty()
+}
+
+func (m Model) switchWorkspace(target ViewID) (tea.Model, tea.Cmd) {
+	if target == m.activeView {
+		return m, nil
+	}
+	m.activeView = target
+	m.errMsg = ""
+	m.inspectorFocused = false
+	m.inspectorZoom = false
+	if target == ViewTriage || target == ViewQuery {
+		m.closeInspector()
+	} else if m.inspectorOpen {
+		m.inspectorTab = defaultInspectorTabForView(target)
+		return m, m.syncInspectorForSelection(false)
+	}
+	if target == ViewQuery {
+		return m, m.ensureQuerySchemaCmd()
 	}
 	return m, nil
 }
 
-func (m Model) triggerQueryExecute() (tea.Model, tea.Cmd) {
-	m.queryEditing = false
-	if !m.queryRestMode {
-		idx := strings.TrimSpace(m.queryIndex)
-		if idx == "" {
-			idx = "_all"
+func (m Model) handleEscapeOrBack() (tea.Model, tea.Cmd) {
+	if m.inspectorOpen {
+		if m.inspectorZoom {
+			m.inspectorZoom = false
+			return m, nil
 		}
-		q := strings.TrimSpace(m.queryInput)
-		m.recordQueryHistory(QueryHistoryEntry{
-			RestMode: false,
-			Index:    idx,
-			Query:    q,
-		})
-		return m, m.runSearchCmd(idx, q)
-	}
-
-	method := strings.ToUpper(strings.TrimSpace(m.restMethod))
-	if method == "" {
-		method = "GET"
-	}
-	path := strings.TrimSpace(m.restPath)
-	if path == "" {
-		path = "/"
-	}
-	body := m.restBody
-
-	if err := client.CheckWriteGuard(method, path, !m.readOnly); err != nil {
-		m.errMsg = err.Error()
+		if m.inspectorFocused {
+			// If custom (:doc / :analyze) inspector, Esc closes it cleanly in one press.
+			if m.inspectorTab == InspCustom {
+				m.closeInspector()
+				return m, nil
+			}
+			m.inspectorFocused = false
+			return m, nil
+		}
+		m.closeInspector()
 		return m, nil
 	}
-	m.recordQueryHistory(QueryHistoryEntry{
-		RestMode: true,
-		Method:   method,
-		Path:     path,
-		Body:     body,
+	if m.activeView == ViewQuery {
+		if m.queryHitDetailOpen {
+			m.queryHitDetailOpen = false
+			m.queryHitDetailIdx = -1
+			m.queryRespScroll = 0
+			m.recomputeQueryMatches()
+			return m, nil
+		}
+		if m.querySearch != "" {
+			m.querySearch = ""
+			m.queryMatches = nil
+			return m, nil
+		}
+	}
+	if m.errMsg != "" {
+		m.errMsg = ""
+		return m, nil
+	}
+	// If the user typed a manual ad-hoc '/' filter on top of the current view, clear that filter FIRST
+	// before popping the breadcrumb back-stack!
+	curFlt := m.currentFilter()
+	isPivotScope := len(m.navStack) > 0 &&
+		m.navStack[len(m.navStack)-1].targetView == m.activeView &&
+		curFlt == m.navStack[len(m.navStack)-1].appliedPivotScope
+	if curFlt != "" && !isPivotScope {
+		m.filters[m.activeView] = ""
+		m.resetTableSelection(m.activeView)
+		return m, nil
+	}
+	if len(m.navStack) > 0 {
+		crumb := m.navStack[len(m.navStack)-1]
+		m.navStack = m.navStack[:len(m.navStack)-1]
+		// Clean up the temporary pivot filter we placed on the target view!
+		if m.filters[crumb.targetView] == crumb.appliedPivotScope {
+			m.filters[crumb.targetView] = crumb.targetPrevFilter
+		}
+		m.activeView = crumb.view
+		m.filters[crumb.view] = crumb.filter
+		m.unassignedOnly = crumb.unassignedOnly
+		m.showSystem = crumb.showSystem
+		ts := m.tableStates[crumb.view]
+		ts.SelectedKey = crumb.selectedKey
+		m.tableStates[crumb.view] = ts
+		m.syncAllTableSelections()
+		m.errMsg = ""
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) pushPivot(targetDesc, appliedScope string) {
+	m.pushPivotTo(m.activeView, targetDesc, appliedScope)
+}
+
+func (m *Model) pushPivotTo(targetView ViewID, targetDesc, appliedScope string) {
+	selKey := ""
+	if ts, ok := m.tableStates[m.activeView]; ok {
+		selKey = ts.SelectedKey
+	}
+	lbl := strings.ToLower(m.activeView.String())
+	if targetDesc != "" {
+		lbl += ":" + targetDesc
+	}
+	m.navStack = append(m.navStack, navCrumb{
+		view:              m.activeView,
+		filter:            m.filters[m.activeView],
+		selectedKey:       selKey,
+		unassignedOnly:    m.unassignedOnly,
+		showSystem:        m.showSystem,
+		targetView:        targetView,
+		targetPrevFilter:  m.filters[targetView],
+		appliedPivotScope: appliedScope,
+		label:             lbl,
 	})
-	if !client.IsReadOnlyRequest(method, path) && !m.readOnly {
-		m.pendingMethod = method
-		m.pendingPath = path
-		m.pendingBody = body
-		m.overlay = OverlayConfirmWrite
+	if len(m.navStack) > 16 {
+		m.navStack = m.navStack[len(m.navStack)-16:]
+	}
+}
+
+func (m Model) openSearchOrFilterOverlay() Model {
+	if m.activeView == ViewQuery || (m.inspectorOpen && m.inspectorFocused) {
+		m.overlay = OverlayTextSearch
+		m.textSearchInInsp = m.inspectorOpen && m.inspectorFocused
+		cur := m.querySearch
+		if m.textSearchInInsp {
+			cur = m.inspectorSearch
+		}
+		m.textSearchRevert = cur
+		m.textSearchEditor = NewLineEditor(cur)
+		return m
+	}
+	m.overlay = OverlayFilter
+	cur := m.filters[m.activeView]
+	m.filterRevert = cur
+	m.filterEditor = NewLineEditor(cur)
+	return m
+}
+
+func (m *Model) applyLiveFilterText(val string) {
+	m.filters[m.activeView] = val
+	ts := m.tableStates[m.activeView]
+	ts.Selected = 0
+	ts.Offset = 0
+	ts.SelectedKey = ""
+	m.tableStates[m.activeView] = ts
+}
+
+func (m *Model) applyLiveTextSearch(val string) {
+	if m.textSearchInInsp {
+		m.inspectorSearch = val
+		m.recomputeInspectorMatches()
+		if len(m.inspectorMatches) > 0 {
+			m.inspectorScroll = m.inspectorMatches[0]
+		}
+		return
+	}
+	m.querySearch = val
+	m.recomputeQueryMatches()
+	if len(m.queryMatches) > 0 {
+		m.queryRespScroll = m.queryMatches[0]
+	}
+}
+
+func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch m.overlay {
+	case OverlayHelp:
+		return m.handleHelpOverlayKey(msg), nil
+	case OverlayYank:
+		return m.handleYankOverlayKey(msg)
+	case OverlaySort:
+		return m.handleSortOverlayKey(msg)
+	case OverlayFilter:
+		return m.handleFilterOverlayKey(msg)
+	case OverlayTextSearch:
+		return m.handleTextSearchOverlayKey(msg), nil
+	case OverlayCommand:
+		return m.handleCommandOverlayKey(msg)
+	case OverlayConfirmWrite:
+		return m.handleConfirmOverlayKey(msg)
+	case OverlayProfiles:
+		return m.handleProfilesOverlayKey(msg)
+	}
+	m.overlay = OverlayNone
+	return m, nil
+}
+
+func (m Model) handleHelpOverlayKey(msg tea.KeyPressMsg) Model {
+	ks := msg.String()
+	k := msg.Key()
+	page := max(1, m.height-5)
+	maxOff := max(0, len(m.helpLines())-page)
+	switch {
+	case k.Code == tea.KeyEscape || ks == "q" || ks == "?":
+		m.overlay = OverlayNone
+	case ks == "j" || k.Code == tea.KeyDown:
+		m.helpScroll = min(maxOff, m.helpScroll+1)
+	case ks == "k" || k.Code == tea.KeyUp:
+		m.helpScroll = max(0, m.helpScroll-1)
+	case k.Code == tea.KeyPgDown || ks == "ctrl+d":
+		m.helpScroll = min(maxOff, m.helpScroll+page)
+	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
+		m.helpScroll = max(0, m.helpScroll-page)
+	case ks == "g" || k.Code == tea.KeyHome:
+		m.helpScroll = 0
+	case ks == "G" || k.Code == tea.KeyEnd:
+		m.helpScroll = maxOff
+	}
+	return m
+}
+
+func (m Model) handleYankOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if msg.Key().Code == tea.KeyEscape || msg.String() == "q" {
+		m.overlay = OverlayNone
 		return m, nil
 	}
-	return m, m.runRawRequestCmd(method, path, body)
+	txt := printableText(msg)
+	if len(txt) == 1 {
+		r := []rune(txt)[0]
+		for _, opt := range m.buildYankOptions() {
+			if opt.Key == r {
+				cmd := m.executeYank(opt)
+				return m, cmd
+			}
+		}
+		m.overlay = OverlayNone
+		m.setTimedStatus(fmt.Sprintf("No '%c' yank option in this view", r), 2500*time.Millisecond)
+		return m, nil
+	}
+	m.overlay = OverlayNone
+	return m, nil
 }
 
-func (m Model) fetchIndexDetailCmd(index, kind string) tea.Cmd {
-	c := m.client
-	st := m.styles
-	gen := m.profileGen
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
-		defer cancel()
-
-		safeIndex := redact.SanitizeInline(index)
-		switch kind {
-		case "mappings":
-			mp, err := c.IndexMappings(ctx, index)
-			if err != nil {
-				return detailResultMsg{profileGen: gen, err: err}
-			}
-			flat := render.FlattenMappings(mp)
-			raw, _ := json.Marshal(mp)
-			lines := make([]string, 0, len(flat)+4)
-			lines = append(lines, fmt.Sprintf("Flattened fields (%d):", len(flat)))
-			for _, f := range flat {
-				sf := ""
-				if len(f.Subfields) > 0 {
-					safeSubs := make([]string, len(f.Subfields))
-					for i, sub := range f.Subfields {
-						safeSubs[i] = redact.SanitizeInline(sub)
-					}
-					sf = " (" + strings.Join(safeSubs, ", ") + ")"
+func (m Model) handleSortOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if msg.Key().Code == tea.KeyEscape || msg.String() == "q" {
+		m.overlay = OverlayNone
+		return m, nil
+	}
+	txt := printableText(msg)
+	if len(txt) == 1 {
+		r := []rune(txt)[0]
+		ts, ok := m.tableStates[m.activeView]
+		if !ok {
+			m.overlay = OverlayNone
+			return m, nil
+		}
+		if r == 'R' {
+			ts.SortDesc = !ts.SortDesc
+			m.tableStates[m.activeView] = ts
+			m.overlay = OverlayNone
+			return m, m.syncInspectorForSelection(false)
+		}
+		for _, opt := range m.buildSortOptions() {
+			if opt.Key == r {
+				if ts.SortCol == opt.Col {
+					ts.SortDesc = !ts.SortDesc
+				} else {
+					ts.SortCol = opt.Col
+					ts.SortDesc = opt.DefaultDesc
 				}
-				lines = append(lines, fmt.Sprintf("  %-34s %s%s", redact.SanitizeInline(f.Path), redact.SanitizeInline(f.Type), sf))
-			}
-			lines = append(lines, "", "Raw JSON:")
-			lines = append(lines, strings.Split(render.FormatJSON(raw, st), "\n")...)
-			return detailResultMsg{profileGen: gen, title: "Mappings: " + safeIndex, lines: lines}
-
-		case "settings":
-			cfg, err := c.IndexSettings(ctx, index)
-			if err != nil {
-				return detailResultMsg{profileGen: gen, err: err}
-			}
-			raw, _ := json.Marshal(cfg)
-			return detailResultMsg{
-				profileGen: gen,
-				title:      "Settings: " + safeIndex,
-				lines:      strings.Split(render.FormatJSON(raw, st), "\n"),
-			}
-
-		default:
-			sr, err := c.Search(ctx, index, "", nil, 10, "", nil)
-			if err != nil {
-				return detailResultMsg{profileGen: gen, err: err}
-			}
-			srCopy := *sr
-			srCopy.Hits = render.CompactSearchHits(sr.Hits)
-			text := render.SearchText(&srCopy, st)
-			return detailResultMsg{
-				profileGen: gen,
-				title:      "Sample Docs: " + safeIndex,
-				lines:      strings.Split(strings.TrimRight(text, "\n"), "\n"),
+				ts.Selected = 0
+				ts.Offset = 0
+				ts.SelectedKey = ""
+				m.tableStates[m.activeView] = ts
+				m.overlay = OverlayNone
+				return m, m.syncInspectorForSelection(false)
 			}
 		}
 	}
+	m.overlay = OverlayNone
+	return m, nil
 }
 
-func (m Model) fetchShardExplainCmd(sh client.ShardInfo) tea.Cmd {
-	c := m.client
-	st := m.styles
-	gen := m.profileGen
-	dataNodes := 0
-	if m.health != nil {
-		dataNodes = m.health.NumberOfDataNodes
+func (m Model) handleFilterOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.Key()
+	switch k.Code {
+	case tea.KeyEscape:
+		m.applyLiveFilterText(m.filterRevert)
+		m.overlay = OverlayNone
+		return m, m.syncInspectorForSelection(false)
+	case tea.KeyEnter:
+		m.overlay = OverlayNone
+		return m, m.syncInspectorForSelection(false)
 	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
-		defer cancel()
+	if m.filterEditor.HandleKey(msg) {
+		m.applyLiveFilterText(m.filterEditor.Text())
+	}
+	return m, nil
+}
 
-		exp, err := c.AllocationExplain(ctx, &client.ExplainRequest{
-			Index:   sh.Index,
-			Shard:   sh.Shard,
-			Primary: sh.Primary,
+func (m Model) handleTextSearchOverlayKey(msg tea.KeyPressMsg) Model {
+	k := msg.Key()
+	switch k.Code {
+	case tea.KeyEscape:
+		m.applyLiveTextSearch(m.textSearchRevert)
+		m.overlay = OverlayNone
+		return m
+	case tea.KeyEnter:
+		m.overlay = OverlayNone
+		return m
+	}
+	if m.textSearchEditor.HandleKey(msg) {
+		m.applyLiveTextSearch(m.textSearchEditor.Text())
+	}
+	return m
+}
+
+func (m Model) handleCommandOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.Key()
+	items := m.filteredPaletteItems()
+	switch k.Code {
+	case tea.KeyEscape:
+		m.overlay = OverlayNone
+		m.cmdEditor.Clear()
+		return m, nil
+	case tea.KeyUp:
+		if m.paletteSel > 0 {
+			m.paletteSel--
+		}
+		return m, nil
+	case tea.KeyDown:
+		if m.paletteSel < len(items)-1 {
+			m.paletteSel++
+		}
+		return m, nil
+	case tea.KeyTab:
+		if len(items) > 0 {
+			sel := min(max(0, m.paletteSel), len(items)-1)
+			m.cmdEditor.SetText(items[sel].Command)
+		}
+		return m, nil
+	case tea.KeyEnter:
+		rawCmd := strings.TrimSpace(m.cmdEditor.Text())
+		if rawCmd == "" && len(items) > 0 {
+			sel := min(max(0, m.paletteSel), len(items)-1)
+			rawCmd = strings.TrimSpace(items[sel].Command)
+		}
+		m.overlay = OverlayNone
+		m.cmdEditor.Clear()
+		return m.executeCommand(rawCmd)
+	}
+	if m.cmdEditor.HandleKey(msg) {
+		m.paletteSel = 0
+	}
+	return m, nil
+}
+
+func (m Model) handleConfirmOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+	switch {
+	case ks == "y" || ks == "Y":
+		method := m.pendingMethod
+		path := m.pendingPath
+		body := m.pendingBody
+		m.pendingMethod, m.pendingPath, m.pendingBody = "", "", ""
+		m.overlay = OverlayNone
+		m.recordQueryHistory(QueryHistoryEntry{
+			Profile: m.profileName,
+			Mode:    QueryModeREST,
+			Method:  method,
+			Path:    path,
+			Body:    body,
 		})
-		if err != nil {
-			return detailResultMsg{profileGen: gen, err: err}
-		}
-		pruned := render.PruneExplain(exp)
-		finding := doctor.TranslateExplain(exp, dataNodes, 1, []string{sh.Index})
-		res := &render.ExplainResult{
-			Raw:       pruned,
-			Diagnosis: &finding,
-		}
-		if m.info != nil {
-			res.Flavor = m.info.Flavor
-		}
-		text := render.ExplainText(res, st)
-		raw, _ := json.Marshal(pruned)
-		lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
-		lines = append(lines, "", "Raw Explain JSON:")
-		lines = append(lines, strings.Split(render.FormatJSON(raw, st), "\n")...)
-		return detailResultMsg{
-			profileGen: gen,
-			title:      fmt.Sprintf("Allocation Explain: %s[%d]", redact.SanitizeInline(sh.Index), sh.Shard),
-			lines:      lines,
-		}
+		m.restBodyBuf.MarkClean()
+		m.queryLoading = true
+		return m, m.runRestWorkbenchCmd(method, path, body, true)
+	case ks == "n" || ks == "N" || k.Code == tea.KeyEscape:
+		m.pendingMethod, m.pendingPath, m.pendingBody = "", "", ""
+		m.overlay = OverlayNone
+		m.setTimedStatus("write cancelled", 3*time.Second)
 	}
+	return m, nil
 }
 
-func (m Model) fetchNodeThreadPoolsCmd(node string) tea.Cmd {
-	c := m.client
-	st := m.styles
-	gen := m.profileGen
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
-		defer cancel()
-
-		pools, err := c.CatThreadPool(ctx, node)
-		if err != nil {
-			return detailResultMsg{profileGen: gen, err: err}
+func (m Model) handleProfilesOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+	switch {
+	case k.Code == tea.KeyEscape || ks == "q":
+		m.overlay = OverlayNone
+	case ks == "j" || k.Code == tea.KeyDown:
+		if m.profileSel < len(m.profileList)-1 {
+			m.profileSel++
 		}
-		text := render.ThreadPoolsText(pools, st)
-		return detailResultMsg{
-			profileGen: gen,
-			title:      "Thread Pools: " + redact.SanitizeInline(node),
-			lines:      strings.Split(strings.TrimRight(text, "\n"), "\n"),
+	case ks == "k" || k.Code == tea.KeyUp:
+		if m.profileSel > 0 {
+			m.profileSel--
 		}
+	case k.Code == tea.KeyEnter:
+		if len(m.profileList) == 0 || m.profileSel < 0 || m.profileSel >= len(m.profileList) {
+			m.overlay = OverlayNone
+			return m, nil
+		}
+		return m.switchProfile(m.profileList[m.profileSel].Name)
 	}
+	return m, nil
 }
 
-func (m Model) fetchNodeHotThreadsCmd(node string) tea.Cmd {
-	c := m.client
-	st := m.styles
-	gen := m.profileGen
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
-		defer cancel()
-
-		res, err := c.NodeHotThreads(ctx, node)
-		if err != nil {
-			return detailResultMsg{profileGen: gen, err: err}
+func (m Model) handleFocusedInspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+	page := max(1, m.height/2-2)
+	if m.inspectorZoom {
+		page = max(1, m.height-5)
+	}
+	totalLines := len(m.inspectorLines)
+	if m.shouldSoftWrapInspector() {
+		paneW := max(20, m.width)
+		if !m.inspectorZoom && m.width >= 120 {
+			paneW = max(30, m.width-(m.width*52)/100-1)
 		}
-		text := render.HotThreadsText(res, st)
-		return detailResultMsg{
-			profileGen: gen,
-			title:      "Hot Threads: " + redact.SanitizeInline(node),
-			lines:      strings.Split(strings.TrimRight(text, "\n"), "\n"),
+		totalLines = len(softWrapStyledLines(m.inspectorLines, paneW, -1, m.styles))
+	}
+	maxOff := max(0, totalLines-max(2, page/2))
+
+	switch {
+	case ks == " ":
+		m.closeInspector()
+		return m, nil
+	case ks == "j" || k.Code == tea.KeyDown:
+		m.inspectorScroll = min(maxOff, m.inspectorScroll+1)
+		return m, nil
+	case ks == "k" || k.Code == tea.KeyUp:
+		m.inspectorScroll = max(0, m.inspectorScroll-1)
+		return m, nil
+	case k.Code == tea.KeyPgDown || ks == "ctrl+d":
+		m.inspectorScroll = min(maxOff, m.inspectorScroll+page)
+		return m, nil
+	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
+		m.inspectorScroll = max(0, m.inspectorScroll-page)
+		return m, nil
+	case ks == "g" || k.Code == tea.KeyHome:
+		m.inspectorScroll = 0
+		return m, nil
+	case ks == "G" || k.Code == tea.KeyEnd:
+		m.inspectorScroll = maxOff
+		return m, nil
+	case ks == "n":
+		if len(m.inspectorMatches) > 0 {
+			m.inspectorMatchIdx = (m.inspectorMatchIdx + 1) % len(m.inspectorMatches)
+			m.inspectorScroll = m.inspectorMatches[m.inspectorMatchIdx]
+		}
+		return m, nil
+	case ks == "N":
+		if len(m.inspectorMatches) > 0 {
+			m.inspectorMatchIdx = (m.inspectorMatchIdx - 1 + len(m.inspectorMatches)) % len(m.inspectorMatches)
+			m.inspectorScroll = m.inspectorMatches[m.inspectorMatchIdx]
+		}
+		return m, nil
+	}
+
+	for _, tb := range inspectorSubTabsForView(m.activeView, m.inspectorTab) {
+		if ks == tb.key {
+			m.inspectorTab = tb.tab
+			return m, m.syncInspectorForSelection(false)
 		}
 	}
+	return m, nil
 }
 
-func (m Model) openProfilesOverlay() Model {
-	cfgPath := strings.TrimSpace(m.configPath)
-	if cfgPath == "" {
-		if p, err := config.DefaultPath(); err == nil {
-			cfgPath = p
+func (m Model) handleViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.activeView == ViewQuery {
+		return m.handleQueryNormalKey(msg)
+	}
+	if m.activeView == ViewTriage {
+		return m.handleTriageKey(msg)
+	}
+
+	ks := msg.String()
+	k := msg.Key()
+
+	switch ks {
+	case " ":
+		if m.inspectorOpen {
+			m.closeInspector()
+			return m, nil
+		}
+		m.inspectorOpen = true
+		m.inspectorTab = defaultInspectorTabForView(m.activeView)
+		return m, m.syncInspectorForSelection(false)
+	case "s", "S":
+		if len(m.buildSortOptions()) > 0 {
+			m.overlay = OverlaySort
+		}
+		return m, nil
+	case "o":
+		m.cycleSort(false)
+		return m, m.syncInspectorForSelection(false)
+	case "O":
+		m.cycleSort(true)
+		return m, m.syncInspectorForSelection(false)
+	}
+
+	if moved, cmd := m.handleTableCursorMove(msg); moved {
+		return m, cmd
+	}
+
+	switch m.activeView {
+	case ViewNodes:
+		return m.handleNodesActionKey(ks, k)
+	case ViewIndices:
+		return m.handleIndicesActionKey(ks, k)
+	case ViewAliases:
+		return m.handleAliasesActionKey(ks, k)
+	case ViewShards:
+		return m.handleShardsActionKey(ks, k)
+	case ViewTasks:
+		return m.handleTasksActionKey(ks, k)
+	}
+	return m, nil
+}
+
+func (m *Model) handleTableCursorMove(msg tea.KeyPressMsg) (bool, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+	rows := m.currentTableRowStubs()
+	ts := m.tableStates[m.activeView]
+	vis := max(1, m.height-5)
+	if m.inspectorOpen && m.width < 120 {
+		vis = max(1, (m.height-4)/2)
+	}
+
+	switch {
+	case ks == "j" || k.Code == tea.KeyDown:
+		ts.Move(1, rows, vis)
+	case ks == "k" || k.Code == tea.KeyUp:
+		ts.Move(-1, rows, vis)
+	case k.Code == tea.KeyPgDown || ks == "ctrl+d":
+		ts.Move(vis, rows, vis)
+	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
+		ts.Move(-vis, rows, vis)
+	case ks == "g" || k.Code == tea.KeyHome:
+		ts.Move(-max(1, len(rows)), rows, vis)
+	case ks == "G" || k.Code == tea.KeyEnd:
+		ts.Move(max(1, len(rows)), rows, vis)
+	default:
+		return false, nil
+	}
+	m.tableStates[m.activeView] = ts
+	return true, m.syncInspectorForSelection(false)
+}
+
+func (m Model) handleTriageKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+	items := m.buildTriageItems()
+	stubs := make([]TableRow, len(items))
+	for i, it := range items {
+		stubs[i] = TableRow{Key: it.Key}
+	}
+	ts := m.tableStates[ViewTriage]
+	vis := max(1, m.height/2)
+
+	switch {
+	case ks == "j" || k.Code == tea.KeyDown:
+		ts.Move(1, stubs, vis)
+		m.tableStates[ViewTriage] = ts
+	case ks == "k" || k.Code == tea.KeyUp:
+		ts.Move(-1, stubs, vis)
+		m.tableStates[ViewTriage] = ts
+	case ks == "g" || k.Code == tea.KeyHome:
+		ts.Move(-max(1, len(stubs)), stubs, vis)
+		m.tableStates[ViewTriage] = ts
+	case ks == "G" || k.Code == tea.KeyEnd:
+		ts.Move(max(1, len(stubs)), stubs, vis)
+		m.tableStates[ViewTriage] = ts
+	case k.Code == tea.KeyEnter:
+		if len(items) == 0 {
+			return m, nil
+		}
+		sel := min(max(0, ts.Selected), len(items)-1)
+		return m.pivotFromTriageItem(items[sel])
+	}
+	return m, nil
+}
+
+func (m Model) pivotFromTriageItem(it TriageItem) (tea.Model, tea.Cmd) {
+	switch it.Pivot {
+	case PivotNode:
+		m.pushPivotTo(ViewNodes, it.Code, "")
+		m.activeView = ViewNodes
+		m.filters[ViewNodes] = ""
+		ts := m.tableStates[ViewNodes]
+		ts.SelectedKey = it.TargetNode
+		m.tableStates[ViewNodes] = ts
+		m.syncAllTableSelections()
+		m.inspectorOpen = true
+		m.inspectorTab = InspNodePools
+		return m, m.syncInspectorForSelection(false)
+
+	case PivotShards:
+		m.pushPivotTo(ViewShards, it.Code, it.TargetIndex)
+		m.activeView = ViewShards
+		m.unassignedOnly = true
+		m.filters[ViewShards] = it.TargetIndex
+		m.resetTableSelection(ViewShards)
+		m.syncAllTableSelections()
+		return m, nil
+
+	case PivotTask:
+		m.pushPivotTo(ViewTasks, it.Code, "")
+		m.activeView = ViewTasks
+		m.filters[ViewTasks] = ""
+		ts := m.tableStates[ViewTasks]
+		ts.SelectedKey = it.TargetTask
+		m.tableStates[ViewTasks] = ts
+		m.syncAllTableSelections()
+		m.inspectorOpen = true
+		m.inspectorTab = InspTaskDetail
+		return m, m.syncInspectorForSelection(false)
+
+	case PivotAliases:
+		m.pushPivotTo(ViewAliases, it.Code, it.TargetAlias)
+		m.activeView = ViewAliases
+		m.filters[ViewAliases] = it.TargetAlias
+		m.resetTableSelection(ViewAliases)
+		m.syncAllTableSelections()
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) handleNodesActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) {
+	node := m.selectedNodeName()
+	if node == "" {
+		return m, nil
+	}
+	switch {
+	case k.Code == tea.KeyEnter || ks == "p":
+		m.inspectorOpen = true
+		m.inspectorTab = InspNodePools
+		return m, m.syncInspectorForSelection(false)
+	case ks == "H":
+		m.inspectorOpen = true
+		m.inspectorTab = InspNodeHot
+		return m, m.syncInspectorForSelection(false)
+	case ks == "t":
+		m.pushPivotTo(ViewTasks, node, node)
+		m.closeInspector()
+		m.activeView = ViewTasks
+		m.filters[ViewTasks] = node
+		m.resetTableSelection(ViewTasks)
+		return m, nil
+	case ks == "h":
+		m.pushPivotTo(ViewShards, node, node)
+		m.closeInspector()
+		m.activeView = ViewShards
+		m.unassignedOnly = false
+		m.filters[ViewShards] = node
+		m.resetTableSelection(ViewShards)
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) handleIndicesActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) {
+	if ks == "." {
+		m.showSystem = !m.showSystem
+		m.resetTableSelection(ViewIndices)
+		return m, m.syncInspectorForSelection(false)
+	}
+	idx := m.selectedIndexName()
+	if idx == "" {
+		return m, nil
+	}
+	switch {
+	case ks == "m":
+		m.inspectorOpen = true
+		m.inspectorTab = InspIndexMappings
+		return m, m.syncInspectorForSelection(false)
+	case ks == "d":
+		m.inspectorOpen = true
+		m.inspectorTab = InspIndexDocs
+		return m, m.syncInspectorForSelection(false)
+	case ks == "i":
+		m.inspectorOpen = true
+		m.inspectorTab = InspIndexSettings
+		return m, m.syncInspectorForSelection(false)
+	case k.Code == tea.KeyEnter || ks == "h":
+		m.pushPivotTo(ViewShards, idx, idx)
+		m.closeInspector()
+		m.activeView = ViewShards
+		m.unassignedOnly = false
+		m.filters[ViewShards] = idx
+		m.resetTableSelection(ViewShards)
+		return m, nil
+	case ks == "t":
+		m.pushPivotTo(ViewTasks, idx, idx)
+		m.closeInspector()
+		m.activeView = ViewTasks
+		m.filters[ViewTasks] = idx
+		m.resetTableSelection(ViewTasks)
+		return m, nil
+	case ks == "Q":
+		target := idx
+		if wa := m.writeAliasForIndex(idx); wa != "" {
+			target = wa
+		}
+		cmd := m.handoffToQueryWorkbench(target)
+		return m, cmd
+	}
+	return m, nil
+}
+
+func (m Model) handleAliasesActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) {
+	al, ok := m.selectedAlias()
+	if !ok {
+		return m, nil
+	}
+	switch {
+	case k.Code == tea.KeyEnter:
+		m.pushPivotTo(ViewIndices, al.Alias, al.Index)
+		m.closeInspector()
+		m.activeView = ViewIndices
+		if isSystemIndex(al.Index) {
+			m.showSystem = true
+		}
+		m.filters[ViewIndices] = al.Index
+		ts := m.tableStates[ViewIndices]
+		ts.SelectedKey = al.Index
+		m.tableStates[ViewIndices] = ts
+		m.syncAllTableSelections()
+		return m, nil
+	case ks == "m":
+		m.inspectorOpen = true
+		m.inspectorTab = InspIndexMappings
+		return m, m.syncInspectorForSelection(false)
+	case ks == "d":
+		m.inspectorOpen = true
+		m.inspectorTab = InspIndexDocs
+		return m, m.syncInspectorForSelection(false)
+	case ks == "i":
+		m.inspectorOpen = true
+		m.inspectorTab = InspIndexSettings
+		return m, m.syncInspectorForSelection(false)
+	case ks == "Q":
+		cmd := m.handoffToQueryWorkbench(al.Alias)
+		return m, cmd
+	}
+	return m, nil
+}
+
+func (m Model) handleShardsActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) {
+	switch ks {
+	case "u":
+		m.unassignedOnly = !m.unassignedOnly
+		m.resetTableSelection(ViewShards)
+		return m, m.syncInspectorForSelection(false)
+	case ".":
+		m.showSystem = !m.showSystem
+		m.resetTableSelection(ViewShards)
+		return m, m.syncInspectorForSelection(false)
+	}
+	sh, ok := m.selectedShard()
+	if !ok {
+		return m, nil
+	}
+	switch {
+	case k.Code == tea.KeyEnter || ks == "e":
+		m.inspectorOpen = true
+		m.inspectorTab = InspShardExplain
+		return m, m.syncInspectorForSelection(false)
+	case ks == "n":
+		node := strings.TrimSpace(sh.Node)
+		if arrow := strings.Index(node, " -> "); arrow > 0 {
+			node = strings.TrimSpace(node[:arrow])
+		}
+		if node != "" {
+			m.pushPivotTo(ViewNodes, sh.Index, "")
+			m.closeInspector()
+			m.activeView = ViewNodes
+			m.filters[ViewNodes] = ""
+			ts := m.tableStates[ViewNodes]
+			ts.SelectedKey = node
+			m.tableStates[ViewNodes] = ts
+			m.syncAllTableSelections()
+		}
+		return m, nil
+	case ks == "i":
+		m.pushPivotTo(ViewIndices, fmt.Sprintf("%s[%d]", sh.Index, sh.Shard), "")
+		m.closeInspector()
+		m.activeView = ViewIndices
+		m.filters[ViewIndices] = ""
+		ts := m.tableStates[ViewIndices]
+		ts.SelectedKey = sh.Index
+		m.tableStates[ViewIndices] = ts
+		m.syncAllTableSelections()
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) handleTasksActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) {
+	if ks == "!" {
+		m.showMonitorTasks = !m.showMonitorTasks
+		m.resetTableSelection(ViewTasks)
+		return m, m.syncInspectorForSelection(false)
+	}
+	tk, ok := m.selectedTask()
+	if !ok {
+		return m, nil
+	}
+	switch {
+	case k.Code == tea.KeyEnter || ks == "d":
+		m.inspectorOpen = true
+		m.inspectorTab = InspTaskDetail
+		return m, m.syncInspectorForSelection(false)
+	case ks == "n":
+		if tk.Node != "" {
+			m.pushPivotTo(ViewNodes, tk.TaskID, "")
+			m.closeInspector()
+			m.activeView = ViewNodes
+			m.filters[ViewNodes] = ""
+			ts := m.tableStates[ViewNodes]
+			ts.SelectedKey = tk.Node
+			m.tableStates[ViewNodes] = ts
+			m.syncAllTableSelections()
+		}
+		return m, nil
+	case ks == "C":
+		m.pushPivotTo(ViewQuery, tk.TaskID, "")
+		m.closeInspector()
+		m.activeView = ViewQuery
+		m.setQueryMode(QueryModeREST)
+		m.methodInput.SetText("POST")
+		m.pathInput.SetText("/_tasks/" + tk.TaskID + "/_cancel")
+		m.restBodyBuf.SetText("")
+		m.queryEditing = false
+		if m.readOnly {
+			m.setTimedStatus("Staged _cancel in REST ([RO] active — press y e / y c to yank CLI/curl)", 5*time.Second)
+		} else {
+			m.setTimedStatus("Staged _cancel in REST (press Ctrl+R then y to execute)", 4*time.Second)
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) handleQueryNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+
+	switch {
+	case ks == "i":
+		m.queryEditing = true
+		if m.queryPane == QPaneResults || m.queryPane == QPaneSchema {
+			m.queryPane = QPaneEditor
+		}
+		return m, nil
+	case ks == "ctrl+b":
+		m.querySchemaOpen = !m.querySchemaOpen
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "ctrl+e" || ks == "ctrl+o" || ks == "e":
+		return m, m.launchExternalEditorCmd()
+	case ks == "ctrl+f":
+		return m.formatActiveQueryBuffer(), nil
+	case ks == "ctrl+r":
+		cmd := m.executeWorkbenchRequest()
+		return m, cmd
+	case ks == "m":
+		nextMode := (m.queryMode + 1) % 4
+		m.setQueryMode(nextMode)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "alt+1":
+		m.setQueryMode(QueryModeDSL)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "alt+2":
+		m.setQueryMode(QueryModePipe)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "alt+3":
+		m.setQueryMode(QueryModeLucene)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "alt+4":
+		m.setQueryMode(QueryModeREST)
+		return m, nil
+	case k.Code == tea.KeyTab:
+		m.cycleQueryPane(k.Mod&tea.ModShift == 0)
+		return m, nil
+	case ks == "[":
+		m.cycleQueryHistory(-1)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "]":
+		m.cycleQueryHistory(1)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "t":
+		if m.queryResultView == ResultViewTable && !m.queryHitDetailOpen {
+			m.queryResultView = ResultViewJSON
+		} else {
+			m.queryResultView = ResultViewTable
+		}
+		m.queryHitDetailOpen = false
+		m.queryHitDetailIdx = -1
+		m.recomputeQueryMatches()
+		return m, nil
+	case ks == "J":
+		m.queryResultView = ResultViewJSON
+		m.queryHitDetailOpen = false
+		m.queryHitDetailIdx = -1
+		m.queryRespScroll = 0
+		m.recomputeQueryMatches()
+		return m, nil
+	case ks == "a":
+		if m.querySearchResp != nil && len(m.querySearchResp.Aggregations) > 0 {
+			m.queryResultView = ResultViewAggs
+			m.queryHitDetailOpen = false
+			m.queryHitDetailIdx = -1
+			m.queryRespScroll = 0
+			m.recomputeQueryMatches()
+		}
+		return m, nil
+	case ks == "v":
+		m.queryRawVectors = !m.queryRawVectors
+		m.rebuildQueryJSONLines()
+		return m, nil
+	case ks == "C":
+		m.queryFolded = !m.queryFolded
+		m.rebuildQueryJSONLines()
+		return m, nil
+	case ks == "n":
+		if len(m.queryMatches) > 0 {
+			m.queryMatchIdx = (m.queryMatchIdx + 1) % len(m.queryMatches)
+			m.queryRespScroll = m.queryMatches[m.queryMatchIdx]
+		}
+		return m, nil
+	case ks == "N":
+		if len(m.queryMatches) > 0 {
+			m.queryMatchIdx = (m.queryMatchIdx - 1 + len(m.queryMatches)) % len(m.queryMatches)
+			m.queryRespScroll = m.queryMatches[m.queryMatchIdx]
+		}
+		return m, nil
+	}
+
+	if m.queryPane == QPaneSchema && m.shouldShowQuerySchemaRail(m.width) {
+		return m.handleSchemaPaneKey(msg), nil
+	}
+	return m.handleQueryResultsNavKey(msg), nil
+}
+
+func (m Model) handleSchemaPaneKey(msg tea.KeyPressMsg) Model {
+	ks := msg.String()
+	k := msg.Key()
+	fields := m.filteredSchemaFields()
+
+	switch {
+	case ks == "j" || k.Code == tea.KeyDown:
+		if m.schemaSel < len(fields)-1 {
+			m.schemaSel++
+		}
+	case ks == "k" || k.Code == tea.KeyUp:
+		if m.schemaSel > 0 {
+			m.schemaSel--
+		}
+	case ks == "f":
+		if len(fields) > 0 {
+			sel := min(max(0, m.schemaSel), len(fields)-1)
+			m.insertSchemaFieldIntoQuery(fields[sel], true)
+		}
+	case k.Code == tea.KeyEnter:
+		if len(fields) > 0 {
+			sel := min(max(0, m.schemaSel), len(fields)-1)
+			m.insertSchemaFieldIntoQuery(fields[sel], false)
+		}
+	case ks == "s" || ks == "/":
+		m.schemaFiltering = true
+	}
+	return m
+}
+
+func (m Model) handleQueryResultsNavKey(msg tea.KeyPressMsg) Model {
+	ks := msg.String()
+	k := msg.Key()
+
+	if m.queryResultView == ResultViewTable && !m.queryHitDetailOpen {
+		_, rows, _ := m.buildHitsTable()
+		if len(rows) > 0 {
+			vis := max(1, m.height/3)
+			switch {
+			case ks == "j" || k.Code == tea.KeyDown:
+				m.queryHitTableState.Move(1, rows, vis)
+				return m
+			case ks == "k" || k.Code == tea.KeyUp:
+				m.queryHitTableState.Move(-1, rows, vis)
+				return m
+			case k.Code == tea.KeyPgDown || ks == "ctrl+d":
+				m.queryHitTableState.Move(vis, rows, vis)
+				return m
+			case k.Code == tea.KeyPgUp || ks == "ctrl+u":
+				m.queryHitTableState.Move(-vis, rows, vis)
+				return m
+			case ks == "g" || k.Code == tea.KeyHome:
+				m.queryHitTableState.Move(-len(rows), rows, vis)
+				return m
+			case ks == "G" || k.Code == tea.KeyEnd:
+				m.queryHitTableState.Move(len(rows), rows, vis)
+				return m
+			case k.Code == tea.KeyEnter:
+				m.openSelectedHitDetail()
+				return m
+			}
+			return m
 		}
 	}
-	m.configPath = cfgPath
 
-	file, err := config.Load(cfgPath)
-	if err != nil {
-		m.errMsg = err.Error()
+	if k.Code == tea.KeyEnter && !m.queryHitDetailOpen {
+		m.queryEditing = true
+		m.queryPane = QPaneEditor
 		return m
 	}
 
-	names := make([]string, 0, len(file.Profiles))
-	for name := range file.Profiles {
-		names = append(names, name)
+	lines := m.activeQueryTextLines()
+	page := max(1, m.height/3)
+	maxOff := max(0, len(lines)-3)
+	switch {
+	case ks == "j" || k.Code == tea.KeyDown:
+		m.queryRespScroll = min(maxOff, m.queryRespScroll+1)
+	case ks == "k" || k.Code == tea.KeyUp:
+		m.queryRespScroll = max(0, m.queryRespScroll-1)
+	case k.Code == tea.KeyPgDown || ks == "ctrl+d":
+		m.queryRespScroll = min(maxOff, m.queryRespScroll+page)
+	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
+		m.queryRespScroll = max(0, m.queryRespScroll-page)
+	case ks == "g" || k.Code == tea.KeyHome:
+		m.queryRespScroll = 0
+	case ks == "G" || k.Code == tea.KeyEnd:
+		m.queryRespScroll = maxOff
 	}
-	sort.Strings(names)
+	return m
+}
 
-	active := m.profileName
-	if active == "" {
-		active = file.ActiveProfile
+func (m *Model) openSelectedHitDetail() {
+	origIdx := m.selectedFilteredHitIndex()
+	if origIdx < 0 {
+		return
+	}
+	m.queryHitDetailIdx = origIdx
+	m.rebuildSingleHitDetailLines()
+	if len(m.queryHitDetailLines) > 0 {
+		m.queryHitDetailOpen = true
+		m.queryRespScroll = 0
+		m.recomputeQueryMatches()
+	}
+}
+
+func (m Model) handleQueryEditingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+
+	switch {
+	case k.Code == tea.KeyEscape:
+		m.queryEditing = false
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "ctrl+r":
+		cmd := m.executeWorkbenchRequest()
+		return m, cmd
+	case ks == "ctrl+o" || (ks == "ctrl+e" && m.queryPane == QPaneEditor):
+		return m, m.launchExternalEditorCmd()
+	case ks == "ctrl+f":
+		return m.formatActiveQueryBuffer(), nil
+	case ks == "ctrl+b":
+		m.querySchemaOpen = !m.querySchemaOpen
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "alt+1":
+		m.setQueryMode(QueryModeDSL)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "alt+2":
+		m.setQueryMode(QueryModePipe)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "alt+3":
+		m.setQueryMode(QueryModeLucene)
+		return m, m.ensureQuerySchemaCmd()
+	case ks == "alt+4":
+		m.setQueryMode(QueryModeREST)
+		return m, nil
+	case k.Code == tea.KeyUp && k.Mod&tea.ModAlt != 0:
+		m.cycleQueryHistory(-1)
+		return m, m.ensureQuerySchemaCmd()
+	case k.Code == tea.KeyDown && k.Mod&tea.ModAlt != 0:
+		m.cycleQueryHistory(1)
+		return m, m.ensureQuerySchemaCmd()
+	case k.Code == tea.KeyTab:
+		m.cycleQueryPane(k.Mod&tea.ModShift == 0)
+		return m, m.ensureQuerySchemaCmd()
 	}
 
-	entries := make([]profileEntry, 0, len(names))
-	sel := 0
-	for i, name := range names {
-		p := file.Profiles[name]
-		auth := "none"
-		switch {
-		case p.APIKey != "":
-			auth = "apikey"
-		case p.Bearer != "":
-			auth = "bearer"
-		case p.User != "" || p.Password != "":
-			auth = "basic"
+	switch m.queryPane {
+	case QPaneMethod:
+		if k.Code == tea.KeyEnter {
+			m.queryPane = QPaneTarget
+			return m, nil
 		}
-		if name == active {
-			sel = i
+		m.methodInput.HandleKey(msg)
+	case QPaneTarget:
+		if k.Code == tea.KeyEnter {
+			if m.queryMode == QueryModeREST {
+				cmd := m.executeWorkbenchRequest()
+				return m, cmd
+			}
+			m.queryPane = QPaneEditor
+			return m, m.ensureQuerySchemaCmd()
+		}
+		if m.queryMode == QueryModeREST {
+			m.pathInput.HandleKey(msg)
+		} else {
+			m.targetInput.HandleKey(msg)
+		}
+	case QPaneSchema:
+		m.queryEditing = false
+		return m.handleSchemaPaneKey(msg), nil
+	default:
+		if m.queryMode == QueryModeLucene && k.Code == tea.KeyEnter {
+			cmd := m.executeWorkbenchRequest()
+			return m, cmd
+		}
+		if m.queryMode == QueryModeREST {
+			m.restBodyBuf.HandleKey(msg)
+		} else {
+			m.queryBuf.HandleKey(msg)
+		}
+	}
+	return m, nil
+}
+
+func (m Model) formatActiveQueryBuffer() Model {
+	var err error
+	switch m.queryMode {
+	case QueryModeREST:
+		err = m.restBodyBuf.FormatJSON()
+	case QueryModeDSL:
+		err = m.queryBuf.FormatJSON()
+	}
+	if err != nil {
+		m.errMsg = redact.SanitizeInline(err.Error())
+	} else {
+		m.errMsg = ""
+		m.setTimedStatus("Formatted valid JSON", 2500*time.Millisecond)
+	}
+	return m
+}
+
+func (m *Model) cycleQueryPane(forward bool) {
+	var order []QueryPane
+	if m.queryMode == QueryModeREST {
+		order = []QueryPane{QPaneMethod, QPaneTarget, QPaneEditor, QPaneResults}
+	} else if m.shouldShowQuerySchemaRail(m.width) {
+		order = []QueryPane{QPaneTarget, QPaneEditor, QPaneSchema, QPaneResults}
+	} else {
+		order = []QueryPane{QPaneTarget, QPaneEditor, QPaneResults}
+	}
+	curIdx := 0
+	for i, p := range order {
+		if p == m.queryPane {
+			curIdx = i
+			break
+		}
+	}
+	if forward {
+		curIdx = (curIdx + 1) % len(order)
+	} else {
+		curIdx = (curIdx - 1 + len(order)) % len(order)
+	}
+	m.queryPane = order[curIdx]
+	m.queryEditing = m.queryPane == QPaneMethod || m.queryPane == QPaneTarget || m.queryPane == QPaneEditor
+}
+
+func (m Model) executeCommand(raw string) (tea.Model, tea.Cmd) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, ":"))
+	if trimmed == "" {
+		return m, nil
+	}
+	fields := strings.Fields(trimmed)
+	verb := strings.ToLower(fields[0])
+	argRest := strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0]))
+
+	switch verb {
+	case "q", "quit", "exit":
+		return m, tea.Quit
+	case "pause":
+		m.pollingPaused = !m.pollingPaused
+		if m.pollingPaused {
+			m.setTimedStatus("Background polling paused", 4*time.Second)
+		} else {
+			m.setTimedStatus("Background polling resumed", 3*time.Second)
+		}
+		return m, nil
+	case "doctor", "dr", "triage", "tri":
+		return m.switchWorkspace(ViewTriage)
+	case "nodes", "node", "no":
+		if argRest != "" {
+			m.filters[ViewNodes] = argRest
+		}
+		return m.switchWorkspace(ViewNodes)
+	case "indices", "index", "idx":
+		if argRest != "" {
+			m.filters[ViewIndices] = argRest
+		}
+		return m.switchWorkspace(ViewIndices)
+	case "aliases", "alias", "al":
+		if argRest != "" {
+			m.filters[ViewAliases] = argRest
+		}
+		return m.switchWorkspace(ViewAliases)
+	case "shards", "shard", "sh":
+		if argRest != "" {
+			m.filters[ViewShards] = argRest
+		}
+		return m.switchWorkspace(ViewShards)
+	case "tasks", "task", "ta":
+		if argRest != "" {
+			m.filters[ViewTasks] = argRest
+		}
+		return m.switchWorkspace(ViewTasks)
+	case "query", "search", "qry":
+		if argRest != "" {
+			cmd := m.handoffToQueryWorkbench(argRest)
+			return m, cmd
+		}
+		return m.switchWorkspace(ViewQuery)
+	case "doc":
+		if len(fields) < 3 {
+			m.errMsg = "Usage: :doc <index> <_id>"
+			return m, nil
+		}
+		idx := fields[1]
+		docID := strings.Trim(strings.TrimSpace(strings.TrimPrefix(argRest, idx)), `"'`)
+		cmd := m.fetchPointDocCmd(idx, docID)
+		m.inspectorOpen = true
+		m.inspectorFocused = true
+		m.inspectorTab = InspCustom
+		m.inspectorLoading = true
+		m.inspectorCustomCmd = cmd
+		m.inspectorCacheKey = fmt.Sprintf("%d:doc:%s:%s", m.profileGen, idx, docID)
+		return m, cmd
+	case "analyze":
+		idx, fieldOrAn, isAn, text, ok := m.parseAnalyzeArgs(argRest)
+		if !ok {
+			m.errMsg = "Usage: :analyze <index> [field=<f>|analyzer=<a>] <text>"
+			return m, nil
+		}
+		cmd := m.fetchAnalyzeCmd(idx, fieldOrAn, isAn, text)
+		m.inspectorOpen = true
+		m.inspectorFocused = true
+		m.inspectorTab = InspCustom
+		m.inspectorLoading = true
+		m.inspectorCustomCmd = cmd
+		m.inspectorCacheKey = fmt.Sprintf("%d:analyze:%s:%s:%v:%s", m.profileGen, idx, fieldOrAn, isAn, text)
+		return m, cmd
+	case "ctx", "context", "profile", "profiles":
+		if argRest != "" {
+			return m.switchProfile(argRest)
+		}
+		return m.openProfilesOverlay(), nil
+	default:
+		m.errMsg = fmt.Sprintf("unknown command :%s (try :triage, :indices, :query <idx>, :doc <idx> <id>, :analyze, :ctx)", redact.SanitizeInline(verb))
+		return m, nil
+	}
+}
+
+func (m Model) parseAnalyzeArgs(argRest string) (index, fieldOrAn string, isAnalyzer bool, text string, ok bool) {
+	tokens := strings.Fields(argRest)
+	if len(tokens) < 2 {
+		return "", "", false, "", false
+	}
+	index = tokens[0]
+	rem := strings.TrimSpace(strings.TrimPrefix(argRest, index))
+	remTokens := strings.Fields(rem)
+	if len(remTokens) == 0 {
+		return "", "", false, "", false
+	}
+
+	first := remTokens[0]
+	switch {
+	case strings.HasPrefix(first, "field=") && len(remTokens) >= 2:
+		fieldOrAn = strings.TrimPrefix(first, "field=")
+		text = strings.TrimSpace(strings.TrimPrefix(rem, first))
+		return index, fieldOrAn, false, text, text != ""
+	case strings.HasPrefix(first, "analyzer=") && len(remTokens) >= 2:
+		fieldOrAn = strings.TrimPrefix(first, "analyzer=")
+		text = strings.TrimSpace(strings.TrimPrefix(rem, first))
+		return index, fieldOrAn, true, text, text != ""
+	case (first == "--field" || first == "-f") && len(remTokens) >= 3:
+		fieldOrAn = remTokens[1]
+		afterFlag := strings.TrimSpace(strings.TrimPrefix(rem, first))
+		text = strings.TrimSpace(strings.TrimPrefix(afterFlag, fieldOrAn))
+		return index, fieldOrAn, false, text, text != ""
+	case (first == "--analyzer" || first == "-a") && len(remTokens) >= 3:
+		fieldOrAn = remTokens[1]
+		afterFlag := strings.TrimSpace(strings.TrimPrefix(rem, first))
+		text = strings.TrimSpace(strings.TrimPrefix(afterFlag, fieldOrAn))
+		return index, fieldOrAn, true, text, text != ""
+	}
+
+	// Auto-detect if token 2 matches a cached field path on <index>!
+	if len(remTokens) >= 2 {
+		for _, f := range m.schemaCache[index] {
+			if f.Path == first {
+				text = strings.TrimSpace(strings.TrimPrefix(rem, first))
+				return index, first, false, text, text != ""
+			}
+		}
+	}
+	return index, "", false, rem, true
+}
+
+func loadProfileEntries(configPath, activeName string) ([]profileEntry, int, error) {
+	cfgPath := configPath
+	if cfgPath == "" {
+		resolvedPath, err := config.DefaultPath()
+		if err != nil {
+			return nil, 0, err
+		}
+		cfgPath = resolvedPath
+	}
+	f, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	entries := make([]profileEntry, 0, len(f.Profiles))
+	for name, p := range f.Profiles {
+		u := redact.URL(p.URL)
+		if u == "" {
+			u = config.DefaultURL
 		}
 		entries = append(entries, profileEntry{
 			Name:     name,
-			URL:      redact.URL(p.URL),
-			Active:   name == active,
-			AuthKind: auth,
+			URL:      u,
+			Active:   name == activeName || (activeName == "" && name == f.ActiveProfile),
+			AuthKind: profileAuthKind(p),
 		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name < entries[j].Name
+	})
+	sel := 0
+	for i, e := range entries {
+		if e.Active {
+			sel = i
+			break
+		}
+	}
+	return entries, sel, nil
+}
+
+func (m Model) openProfilesOverlay() Model {
+	entries, sel, err := loadProfileEntries(m.configPath, m.profileName)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m
 	}
 	m.profileList = entries
 	m.profileSel = sel
@@ -1187,24 +2007,37 @@ func (m Model) openProfilesOverlay() Model {
 	return m
 }
 
+func profileAuthKind(p config.Profile) string {
+	switch {
+	case p.APIKey != "":
+		return "api_key"
+	case p.Bearer != "":
+		return "bearer"
+	case p.User != "" || p.Password != "":
+		return "basic"
+	default:
+		return "none"
+	}
+}
+
 func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
-	cfgPath := strings.TrimSpace(m.configPath)
+	cfgPath := m.configPath
 	if cfgPath == "" {
-		var err error
-		cfgPath, err = config.DefaultPath()
+		resolvedPath, err := config.DefaultPath()
 		if err != nil {
 			m.errMsg = err.Error()
 			m.overlay = OverlayNone
 			return m, nil
 		}
+		cfgPath = resolvedPath
 	}
-	file, err := config.Load(cfgPath)
+	f, err := config.Load(cfgPath)
 	if err != nil {
 		m.errMsg = err.Error()
 		m.overlay = OverlayNone
 		return m, nil
 	}
-	resolved, err := config.Resolve(file, nil, config.Overrides{
+	resolved, err := config.Resolve(f, nil, config.Overrides{
 		Profile:       name,
 		AllowWrite:    false,
 		AllowWriteSet: true,
@@ -1214,32 +2047,34 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 		m.overlay = OverlayNone
 		return m, nil
 	}
-	c, err := client.New(resolved)
+	newClient, err := client.New(resolved)
 	if err != nil {
 		m.errMsg = err.Error()
 		m.overlay = OverlayNone
 		return m, nil
 	}
+	oldClient := m.client
 
-	if m.client != nil {
-		m.client.Close()
-	}
-	m.client = c
-	m.readOnly = true
+	m.client = newClient
 	m.profileName = name
+	m.readOnly = !newClient.AllowWrite()
 	m.overlay = OverlayNone
-	m.errMsg = ""
-	m.statusMsg = "switched to profile " + redact.SanitizeInline(name)
-	m.fetchSeq++
-	m.profileGen++
-	m.loading = true
-	m.doctorScroll = 0
+	m.navStack = nil
 	m.filters = map[ViewID]string{}
-	for k, st := range m.tableStates {
-		st.Selected = 0
-		st.Offset = 0
-		m.tableStates[k] = st
-	}
+	m.unassignedOnly = false
+	m.showSystem = false
+	m.showMonitorTasks = false
+	m.pollingPaused = false
+	m.closeInspector()
+	m.inspectorCache = map[string]inspectorCacheEntry{}
+	m.schemaCache = map[string][]render.FieldMapping{}
+	m.prevPoolTotals = nil
+	m.poolRates = map[string]PoolRate{}
+	m.nodePressure = map[string]NodePressure{}
+	m.partialWarnings = nil
+	m.lastRefresh = time.Time{}
+	m.pollMs = 0
+	m.lastExplainFP = ""
 	m.info = nil
 	m.health = nil
 	m.doctorRep = nil
@@ -1248,102 +2083,90 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 	m.nodes = nil
 	m.tasks = nil
 	m.aliases = nil
-	return m, m.fetchClusterCmd(m.fetchSeq)
+	m.threadPools = nil
+	m.queryOutput = nil
+	m.queryRawBytes = nil
+	m.querySearchResp = nil
+	m.queryPipeCols = nil
+	m.queryPipeRows = nil
+	m.queryEnvelope = ""
+	m.queryHitDetailOpen = false
+	m.queryHitDetailIdx = -1
+	m.querySearch = ""
+	m.queryMatches = nil
+	m.queryHistoryIdx = -1
+	m.profileList, m.profileSel, _ = loadProfileEntries(m.configPath, name)
+	m.errMsg = ""
+	m.setTimedStatus("switched to profile "+name+" ([RO])", 4*time.Second)
+	m.loading = true
+	m.fetchSeq++
+	m.profileGen++
+
+	closeOldCmd := func() tea.Msg {
+		if oldClient != nil {
+			oldClient.Close()
+		}
+		return nil
+	}
+	return m, tea.Batch(closeOldCmd, m.fetchClusterCmd(m.fetchSeq))
 }
 
 func (m *Model) recordQueryHistory(entry QueryHistoryEntry) {
-	if n := len(m.queryHistory); n > 0 && m.queryHistory[n-1] == entry {
-		m.queryHistoryIdx = n - 1
+	if len(m.queryHistory) > 0 && m.queryHistory[len(m.queryHistory)-1] == entry {
+		m.queryHistoryIdx = len(m.queryHistory) - 1
 		return
 	}
 	m.queryHistory = append(m.queryHistory, entry)
 	if len(m.queryHistory) > maxQueryHistory {
-		m.queryHistory = append([]QueryHistoryEntry(nil), m.queryHistory[len(m.queryHistory)-maxQueryHistory:]...)
+		m.queryHistory = m.queryHistory[len(m.queryHistory)-maxQueryHistory:]
 	}
 	m.queryHistoryIdx = len(m.queryHistory) - 1
+	m.saveQueryHistoryToDisk()
+}
+
+func (m Model) profileHistoryIndices() []int {
+	var indices []int
+	for i, e := range m.queryHistory {
+		if m.profileName == "" || e.Profile == "" || e.Profile == m.profileName {
+			indices = append(indices, i)
+		}
+	}
+	if len(indices) == 0 {
+		for i := range m.queryHistory {
+			indices = append(indices, i)
+		}
+	}
+	return indices
 }
 
 func (m *Model) cycleQueryHistory(delta int) {
-	n := len(m.queryHistory)
-	if n == 0 {
+	indices := m.profileHistoryIndices()
+	if len(indices) == 0 {
 		return
 	}
-	if m.queryHistoryIdx < 0 || m.queryHistoryIdx >= n {
-		if delta < 0 {
-			m.queryHistoryIdx = n - 1
-		} else {
-			m.queryHistoryIdx = 0
-		}
-	} else {
-		m.queryHistoryIdx += delta
-		if m.queryHistoryIdx < 0 {
-			m.queryHistoryIdx = 0
-		} else if m.queryHistoryIdx >= n {
-			m.queryHistoryIdx = n - 1
+	pos := -1
+	for i, rawIdx := range indices {
+		if rawIdx == m.queryHistoryIdx {
+			pos = i
+			break
 		}
 	}
-
+	if pos < 0 {
+		pos = len(indices) - 1
+	} else {
+		pos = min(max(0, pos+delta), len(indices)-1)
+	}
+	m.queryHistoryIdx = indices[pos]
 	e := m.queryHistory[m.queryHistoryIdx]
-	m.queryRestMode = e.RestMode
-	if e.RestMode {
-		m.restMethod = e.Method
-		m.restPath = e.Path
-		m.restBody = e.Body
+	m.queryMode = e.Mode
+	m.queryRestMode = e.Mode == QueryModeREST
+	if m.queryRestMode {
+		m.methodInput.SetText(e.Method)
+		m.pathInput.SetText(e.Path)
+		m.restBodyBuf.SetText(e.Body)
 	} else {
-		m.queryIndex = e.Index
-		m.queryInput = e.Query
-	}
-	m.queryFocus = 0
-}
-
-func (m Model) runSearchCmd(index, q string) tea.Cmd {
-	c := m.client
-	st := m.styles
-	gen := m.profileGen
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
-		defer cancel()
-
-		var dsl []byte
-		lucene := q
-		if strings.HasPrefix(strings.TrimSpace(q), "{") {
-			dsl = []byte(q)
-			lucene = ""
-		}
-		sr, err := c.Search(ctx, index, lucene, dsl, 20, "", nil)
-		if err != nil {
-			return queryResultMsg{profileGen: gen, err: err}
-		}
-		formatted := render.FormatJSON(sr.RawResponse, st)
-		return queryResultMsg{
-			profileGen: gen,
-			lines:      strings.Split(formatted, "\n"),
-			status:     fmt.Sprintf("%d hits (%dms)", sr.TotalHits, sr.Took),
-		}
-	}
-}
-
-func (m Model) runRawRequestCmd(method, path, body string) tea.Cmd {
-	c := m.client
-	st := m.styles
-	gen := m.profileGen
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
-		defer cancel()
-
-		resp, err := c.RawRequest(ctx, method, path, []byte(body))
-		var lines []string
-		if resp != nil && len(resp.Body) > 0 {
-			lines = strings.Split(render.FormatJSON(resp.Body, st), "\n")
-		}
-		if err != nil {
-			return queryResultMsg{profileGen: gen, lines: lines, err: err}
-		}
-		return queryResultMsg{
-			profileGen: gen,
-			lines:      lines,
-			status:     fmt.Sprintf("%s %s -> HTTP %d (%dms)", resp.Method, redact.SanitizeInline(resp.Path), resp.StatusCode, resp.DurationMs),
-		}
+		m.targetInput.SetText(e.Target)
+		m.queryBuf.SetText(e.Query)
 	}
 }
 
@@ -1351,164 +2174,301 @@ func (m Model) currentFilter() string {
 	return m.filters[m.activeView]
 }
 
-func (m Model) currentRowCount() int {
-	switch m.activeView {
-	case ViewIndices:
-		return len(m.filteredIndices())
-	case ViewShards:
-		return len(m.filteredShards())
-	case ViewNodes:
-		return len(m.filteredNodes())
-	case ViewTasks:
-		return len(m.filteredTasks())
-	case ViewAliases:
-		return len(m.filteredAliases())
-	default:
-		return 0
+func (m *Model) resetTableSelection(v ViewID) {
+	if ts, ok := m.tableStates[v]; ok {
+		ts.Selected = 0
+		ts.Offset = 0
+		ts.SelectedKey = ""
+		m.tableStates[v] = ts
 	}
 }
 
-func (m Model) columnCount(v ViewID) int {
-	switch v {
-	case ViewIndices:
-		return 7
-	case ViewShards:
-		return 8
-	case ViewNodes:
-		return 10
-	case ViewTasks:
-		return 6
-	case ViewAliases:
-		return 6
-	default:
-		return 1
+func (m *Model) cycleSort(reverseOnly bool) {
+	ts, ok := m.tableStates[m.activeView]
+	if !ok {
+		return
 	}
+	colCounts := map[ViewID]int{
+		ViewNodes:   9,
+		ViewIndices: 7,
+		ViewAliases: 5,
+		ViewShards:  7,
+		ViewTasks:   6,
+	}
+	nCols := colCounts[m.activeView]
+	if nCols <= 0 {
+		return
+	}
+	if reverseOnly {
+		ts.SortDesc = !ts.SortDesc
+	} else {
+		ts.SortCol = (ts.SortCol + 1) % nCols
+		ts.SortDesc = isNumericOrPressureCol(m.activeView, ts.SortCol)
+	}
+	ts.Selected = 0
+	ts.Offset = 0
+	ts.SelectedKey = ""
+	m.tableStates[m.activeView] = ts
+}
+
+func isNumericOrPressureCol(v ViewID, col int) bool {
+	switch v {
+	case ViewNodes:
+		return col == 0 || col >= 3
+	case ViewIndices:
+		return col >= 3
+	case ViewShards:
+		return col == 3 || col == 4
+	case ViewTasks:
+		return col == 3
+	default:
+		return false
+	}
+}
+
+func (m *Model) syncAllTableSelections() {
+	views := []ViewID{ViewTriage, ViewNodes, ViewIndices, ViewAliases, ViewShards, ViewTasks}
+	vis := max(1, m.height-5)
+	for _, v := range views {
+		stubs := m.tableRowStubsForView(v)
+		ts := m.tableStates[v]
+		ts.SyncRows(stubs, vis)
+		m.tableStates[v] = ts
+	}
+}
+
+func (m Model) currentTableRowStubs() []TableRow {
+	return m.tableRowStubsForView(m.activeView)
+}
+
+func (m Model) tableRowStubsForView(v ViewID) []TableRow {
+	switch v {
+	case ViewTriage:
+		items := m.buildTriageItems()
+		out := make([]TableRow, len(items))
+		for i, it := range items {
+			out[i] = TableRow{Key: it.Key}
+		}
+		return out
+	case ViewNodes:
+		rows := m.filteredNodes()
+		out := make([]TableRow, len(rows))
+		for i, r := range rows {
+			out[i] = TableRow{Key: r.Name}
+		}
+		return out
+	case ViewIndices:
+		rows := m.filteredIndices()
+		out := make([]TableRow, len(rows))
+		for i, r := range rows {
+			out[i] = TableRow{Key: r.Index}
+		}
+		return out
+	case ViewAliases:
+		rows := m.filteredAliases()
+		out := make([]TableRow, len(rows))
+		for i, r := range rows {
+			out[i] = TableRow{Key: r.Alias + "->" + r.Index}
+		}
+		return out
+	case ViewShards:
+		rows := m.filteredShards()
+		out := make([]TableRow, len(rows))
+		for i, r := range rows {
+			out[i] = TableRow{Key: fmt.Sprintf("%s#%d#%s", r.Index, r.Shard, r.PriRep)}
+		}
+		return out
+	case ViewTasks:
+		rows := m.filteredTasks()
+		out := make([]TableRow, len(rows))
+		for i, r := range rows {
+			out[i] = TableRow{Key: r.TaskID}
+		}
+		return out
+	}
+	return nil
 }
 
 func (m Model) filteredIndices() []client.IndexInfo {
 	f := m.filters[ViewIndices]
+	aliasMap := make(map[string]string)
+	for _, a := range m.aliases {
+		aliasMap[a.Index] += " " + a.Alias
+	}
+
 	out := make([]client.IndexInfo, 0, len(m.indices))
 	for _, idx := range m.indices {
 		if !m.showSystem && isSystemIndex(idx.Index) {
 			continue
 		}
-		if !matchesFilter(f, idx.Index, idx.Health, idx.Status) {
+		if !matchesFilter(f, idx.Index, idx.Health, idx.Status, aliasMap[idx.Index]) {
 			continue
 		}
 		out = append(out, idx)
 	}
-	st := m.tableStates[ViewIndices]
+
+	ts := m.tableStates[ViewIndices]
 	sort.SliceStable(out, func(i, j int) bool {
-		var less bool
-		switch st.SortCol {
+		var c int
+		switch ts.SortCol {
 		case 0:
-			less = severityRank(out[i].Health) < severityRank(out[j].Health)
-		case 1:
-			less = out[i].Status < out[j].Status
+			c = cmp.Compare(severityRank(out[i].Health), severityRank(out[j].Health))
+			if c == 0 {
+				dsi := strings.HasPrefix(out[i].Index, ".ds-")
+				dsj := strings.HasPrefix(out[j].Index, ".ds-")
+				if dsi != dsj {
+					if !dsi {
+						c = -1
+					} else {
+						c = 1
+					}
+				}
+			}
+			if c == 0 {
+				c = cmp.Compare(out[j].StoreBytes, out[i].StoreBytes)
+			}
+		case 2:
+			c = cmp.Compare(aliasMap[out[i].Index], aliasMap[out[j].Index])
 		case 3:
-			less = out[i].Primary < out[j].Primary
+			c = cmp.Compare(out[i].Primary+out[i].Replica, out[j].Primary+out[j].Replica)
 		case 4:
-			less = out[i].Replica < out[j].Replica
+			c = cmp.Compare(out[i].DocsCount, out[j].DocsCount)
 		case 5:
-			less = out[i].DocsCount < out[j].DocsCount
+			c = cmp.Compare(deletedDocsPercent(out[i].DocsCount, out[i].DocsDeleted), deletedDocsPercent(out[j].DocsCount, out[j].DocsDeleted))
 		case 6:
-			less = out[i].StoreBytes < out[j].StoreBytes
+			c = cmp.Compare(out[i].StoreBytes, out[j].StoreBytes)
 		default:
-			less = out[i].Index < out[j].Index
+			c = cmp.Compare(out[i].Index, out[j].Index)
 		}
-		if st.SortDesc {
-			return !less
+		if c == 0 {
+			c = cmp.Compare(out[i].Index, out[j].Index)
 		}
-		return less
+		if ts.SortDesc {
+			return c > 0
+		}
+		return c < 0
 	})
 	return out
 }
 
 func (m Model) filteredShards() []client.ShardInfo {
 	f := m.filters[ViewShards]
-	explicitDot := strings.HasPrefix(strings.TrimSpace(f), ".")
 	out := make([]client.ShardInfo, 0, len(m.shards))
 	for _, sh := range m.shards {
-		if !m.showSystem && !explicitDot && isSystemIndex(sh.Index) {
+		if !m.showSystem && isSystemIndex(sh.Index) {
 			continue
 		}
-		if m.unassignedOnly && sh.State != "UNASSIGNED" {
+		if m.unassignedOnly && strings.EqualFold(sh.State, "STARTED") {
 			continue
 		}
-		if !matchesFilter(f, sh.Index, sh.State, sh.Node, sh.UnassignedReason) {
+		shdTag := fmt.Sprintf("%d%s", sh.Shard, sh.PriRep)
+		if !matchesFilter(f, sh.Index, shdTag, sh.State, sh.Node, sh.UnassignedReason) {
 			continue
 		}
 		out = append(out, sh)
 	}
-	st := m.tableStates[ViewShards]
+
+	ts := m.tableStates[ViewShards]
 	sort.SliceStable(out, func(i, j int) bool {
-		var less bool
-		switch st.SortCol {
+		var c int
+		switch ts.SortCol {
 		case 1:
-			less = out[i].Shard < out[j].Shard
+			c = cmp.Compare(out[i].Shard, out[j].Shard)
 		case 2:
-			less = out[i].PriRep < out[j].PriRep
+			c = cmp.Compare(shardSeverityRank(out[i].State), shardSeverityRank(out[j].State))
+			if c == 0 && out[i].Primary != out[j].Primary {
+				if out[i].Primary {
+					c = -1
+				} else {
+					c = 1
+				}
+			}
 		case 3:
-			less = out[i].State < out[j].State
+			c = cmp.Compare(out[i].Docs, out[j].Docs)
 		case 4:
-			less = out[i].Docs < out[j].Docs
+			c = cmp.Compare(out[i].StoreBytes, out[j].StoreBytes)
 		case 5:
-			less = out[i].StoreBytes < out[j].StoreBytes
+			c = cmp.Compare(out[i].Node, out[j].Node)
 		case 6:
-			less = out[i].Node < out[j].Node
-		case 7:
-			less = out[i].UnassignedReason < out[j].UnassignedReason
+			c = cmp.Compare(out[i].UnassignedReason, out[j].UnassignedReason)
 		default:
-			if out[i].Index != out[j].Index {
-				less = out[i].Index < out[j].Index
-			} else {
-				less = out[i].Shard < out[j].Shard
+			c = cmp.Compare(out[i].Index, out[j].Index)
+		}
+		if c == 0 {
+			c = cmp.Compare(out[i].Index, out[j].Index)
+			if c == 0 {
+				c = cmp.Compare(out[i].Shard, out[j].Shard)
 			}
 		}
-		if st.SortDesc {
-			return !less
+		if ts.SortDesc {
+			return c > 0
 		}
-		return less
+		return c < 0
 	})
 	return out
+}
+
+func shardSeverityRank(state string) int {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "UNASSIGNED":
+		return 0
+	case "INITIALIZING":
+		return 1
+	case "RELOCATING":
+		return 2
+	case "STARTED":
+		return 3
+	default:
+		return 4
+	}
 }
 
 func (m Model) filteredNodes() []client.NodeInfo {
 	f := m.filters[ViewNodes]
 	out := make([]client.NodeInfo, 0, len(m.nodes))
 	for _, n := range m.nodes {
-		if !matchesFilter(f, n.Name, n.IP, n.Role) {
+		masterTag := ""
+		if n.Master {
+			masterTag = "master star"
+		}
+		if !matchesFilter(f, n.Name, n.IP, n.Role, masterTag) {
 			continue
 		}
 		out = append(out, n)
 	}
-	st := m.tableStates[ViewNodes]
+
+	ts := m.tableStates[ViewNodes]
 	sort.SliceStable(out, func(i, j int) bool {
-		var less bool
-		switch st.SortCol {
-		case 1:
-			less = out[i].IP < out[j].IP
+		var c int
+		switch ts.SortCol {
+		case 0:
+			c = cmp.Compare(m.nodeScore(out[i]), m.nodeScore(out[j]))
 		case 2:
-			less = out[i].Role < out[j].Role
+			c = cmp.Compare(out[i].IP, out[j].IP)
+		case 3:
+			c = cmp.Compare(out[i].CPUPercent, out[j].CPUPercent)
 		case 4:
-			less = out[i].CPUPercent < out[j].CPUPercent
+			c = cmp.Compare(out[i].Load1m, out[j].Load1m)
 		case 5:
-			less = out[i].Load1m < out[j].Load1m
+			c = cmp.Compare(out[i].HeapPercent, out[j].HeapPercent)
 		case 6:
-			less = out[i].HeapPercent < out[j].HeapPercent
+			c = cmp.Compare(out[i].DiskUsedPercent, out[j].DiskUsedPercent)
 		case 7:
-			less = out[i].RAMPercent < out[j].RAMPercent
+			pi := m.nodePressure[out[i].Name]
+			pj := m.nodePressure[out[j].Name]
+			c = cmp.Compare(pi.TotalRejPerSec*1000+float64(pi.TotalQueue), pj.TotalRejPerSec*1000+float64(pj.TotalQueue))
 		case 8:
-			less = out[i].DiskUsedPercent < out[j].DiskUsedPercent
-		case 9:
-			less = out[i].ShardCount < out[j].ShardCount
+			c = cmp.Compare(out[i].ShardCount, out[j].ShardCount)
 		default:
-			less = out[i].Name < out[j].Name
+			c = cmp.Compare(out[i].Name, out[j].Name)
 		}
-		if st.SortDesc {
-			return !less
+		if c == 0 {
+			c = cmp.Compare(out[i].Name, out[j].Name)
 		}
-		return less
+		if ts.SortDesc {
+			return c > 0
+		}
+		return c < 0
 	})
 	return out
 }
@@ -1516,115 +2476,182 @@ func (m Model) filteredNodes() []client.NodeInfo {
 func (m Model) filteredTasks() []client.TaskInfo {
 	f := m.filters[ViewTasks]
 	out := make([]client.TaskInfo, 0, len(m.tasks))
-	for _, t := range m.tasks {
-		if !matchesFilter(f, t.Node, t.Action, t.Type, t.TaskID, t.Description) {
+	for _, tk := range m.tasks {
+		if !m.showMonitorTasks && isInternalMonitorTask(tk) {
 			continue
 		}
-		out = append(out, t)
+		if !matchesFilter(f, tk.Node, tk.Action, tk.Type, tk.TaskID, tk.Description) {
+			continue
+		}
+		out = append(out, tk)
 	}
-	st := m.tableStates[ViewTasks]
+
+	ts := m.tableStates[ViewTasks]
 	sort.SliceStable(out, func(i, j int) bool {
-		var less bool
-		switch st.SortCol {
-		case 0:
-			less = out[i].Node < out[j].Node
+		var c int
+		switch ts.SortCol {
 		case 1:
-			less = out[i].Action < out[j].Action
+			c = cmp.Compare(out[i].Action, out[j].Action)
 		case 2:
-			less = out[i].Type < out[j].Type
+			c = cmp.Compare(out[i].Type, out[j].Type)
+		case 3:
+			c = cmp.Compare(out[i].RunningTimeNs, out[j].RunningTimeNs)
 		case 4:
-			less = out[i].TaskID < out[j].TaskID
+			c = cmp.Compare(out[i].TaskID, out[j].TaskID)
 		case 5:
-			less = out[i].Description < out[j].Description
+			c = cmp.Compare(out[i].Description, out[j].Description)
 		default:
-			less = out[i].RunningTimeNs < out[j].RunningTimeNs
+			c = cmp.Compare(out[i].Node, out[j].Node)
 		}
-		if st.SortDesc {
-			return !less
+		if c == 0 {
+			c = cmp.Compare(out[i].TaskID, out[j].TaskID)
 		}
-		return less
+		if ts.SortDesc {
+			return c > 0
+		}
+		return c < 0
 	})
 	return out
 }
 
 func (m Model) filteredAliases() []client.AliasInfo {
 	f := m.filters[ViewAliases]
+	writeCounts := make(map[string]int)
+	for _, a := range m.aliases {
+		if a.IsWriteIndex {
+			writeCounts[a.Alias]++
+		}
+	}
+
 	out := make([]client.AliasInfo, 0, len(m.aliases))
 	for _, a := range m.aliases {
-		if !matchesFilter(f, a.Alias, a.Index, a.RoutingIndex, a.RoutingSearch) {
+		wTag := "read"
+		if a.IsWriteIndex {
+			if writeCounts[a.Alias] > 1 {
+				wTag = "write multi collision"
+			} else {
+				wTag = "write"
+			}
+		}
+		fltTag := ""
+		if a.HasFilter {
+			fltTag = "filtered"
+		}
+		if !matchesFilter(f, a.Alias, a.Index, wTag, fltTag, a.RoutingIndex, a.RoutingSearch) {
 			continue
 		}
 		out = append(out, a)
 	}
-	st := m.tableStates[ViewAliases]
+
+	aliasRank := func(a client.AliasInfo) int {
+		if a.IsWriteIndex && writeCounts[a.Alias] > 1 {
+			return 0 // multi-write collision first!
+		}
+		if a.IsWriteIndex {
+			return 1
+		}
+		return 2
+	}
+
+	ts := m.tableStates[ViewAliases]
 	sort.SliceStable(out, func(i, j int) bool {
-		var less bool
-		switch st.SortCol {
+		var c int
+		switch ts.SortCol {
 		case 1:
-			less = out[i].Index < out[j].Index
+			c = cmp.Compare(out[i].Index, out[j].Index)
 		case 2:
-			less = out[i].IsWriteIndex && !out[j].IsWriteIndex
-		case 3:
-			less = out[i].HasFilter && !out[j].HasFilter
-		case 4:
-			less = out[i].RoutingIndex < out[j].RoutingIndex
-		case 5:
-			less = out[i].RoutingSearch < out[j].RoutingSearch
+			c = cmp.Compare(aliasRank(out[i]), aliasRank(out[j]))
 		default:
-			if out[i].Alias != out[j].Alias {
-				less = out[i].Alias < out[j].Alias
-			} else {
-				less = out[i].Index < out[j].Index
+			c = cmp.Compare(out[i].Alias, out[j].Alias)
+		}
+		if c == 0 {
+			c = cmp.Compare(out[i].Alias, out[j].Alias)
+			if c == 0 {
+				c = cmp.Compare(out[i].Index, out[j].Index)
 			}
 		}
-		if st.SortDesc {
-			return !less
+		if ts.SortDesc {
+			return c > 0
 		}
-		return less
+		return c < 0
 	})
 	return out
 }
 
-func (m Model) getQueryField(idx int) string {
-	if !m.queryRestMode {
-		if idx == 0 {
-			return m.queryIndex
-		}
-		return m.queryInput
-	}
-	switch idx {
-	case 0:
-		return m.restMethod
-	case 1:
-		return m.restPath
+func severityRank(health string) int {
+	switch strings.ToLower(strings.TrimSpace(health)) {
+	case "red":
+		return 0
+	case "yellow":
+		return 1
+	case "green":
+		return 2
 	default:
-		return m.restBody
+		return 3
 	}
 }
 
-func (m *Model) setQueryField(idx int, val string) {
-	if !m.queryRestMode {
-		if idx == 0 {
-			m.queryIndex = val
-		} else {
-			m.queryInput = val
-		}
-		return
-	}
-	switch idx {
-	case 0:
-		m.restMethod = val
-	case 1:
-		m.restPath = val
-	default:
-		m.restBody = val
-	}
+func isSystemIndex(name string) bool {
+	return client.IsSystemIndex(name)
 }
 
-func trimLastRune(s string) string {
-	r := []rune(s)
-	if len(r) == 0 {
+func (m Model) selectedIndex() (client.IndexInfo, bool) {
+	rows := m.filteredIndices()
+	if len(rows) == 0 {
+		return client.IndexInfo{}, false
+	}
+	sel := min(max(0, m.tableStates[ViewIndices].Selected), len(rows)-1)
+	return rows[sel], true
+}
+
+func (m Model) selectedIndexName() string {
+	idx, ok := m.selectedIndex()
+	if !ok {
 		return ""
 	}
-	return string(r[:len(r)-1])
+	return idx.Index
+}
+
+func (m Model) selectedShard() (client.ShardInfo, bool) {
+	rows := m.filteredShards()
+	if len(rows) == 0 {
+		return client.ShardInfo{}, false
+	}
+	sel := min(max(0, m.tableStates[ViewShards].Selected), len(rows)-1)
+	return rows[sel], true
+}
+
+func (m Model) selectedNode() (client.NodeInfo, bool) {
+	rows := m.filteredNodes()
+	if len(rows) == 0 {
+		return client.NodeInfo{}, false
+	}
+	sel := min(max(0, m.tableStates[ViewNodes].Selected), len(rows)-1)
+	return rows[sel], true
+}
+
+func (m Model) selectedNodeName() string {
+	n, ok := m.selectedNode()
+	if !ok {
+		return ""
+	}
+	return n.Name
+}
+
+func (m Model) selectedTask() (client.TaskInfo, bool) {
+	rows := m.filteredTasks()
+	if len(rows) == 0 {
+		return client.TaskInfo{}, false
+	}
+	sel := min(max(0, m.tableStates[ViewTasks].Selected), len(rows)-1)
+	return rows[sel], true
+}
+
+func (m Model) selectedAlias() (client.AliasInfo, bool) {
+	rows := m.filteredAliases()
+	if len(rows) == 0 {
+		return client.AliasInfo{}, false
+	}
+	sel := min(max(0, m.tableStates[ViewAliases].Selected), len(rows)-1)
+	return rows[sel], true
 }

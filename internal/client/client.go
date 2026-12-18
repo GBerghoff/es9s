@@ -218,6 +218,11 @@ func (c *Client) applyAuth(req *http.Request) {
 	}
 }
 
+// Scrub redacts any configured password, API key, bearer token, or secret pattern from s.
+func (c *Client) Scrub(s string) string {
+	return c.scrub(s)
+}
+
 func (c *Client) scrub(s string) string {
 	if c == nil {
 		return redact.ScrubSecrets(s)
