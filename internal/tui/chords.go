@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -349,13 +350,39 @@ func (m Model) formatSafeCurl(method, reqPath, body string) string {
 		if cfg.Insecure {
 			flags = append(flags, "-k")
 		}
+		if cfg.Cert != "" && cfg.Key != "" {
+			flags = append(flags, "--cert "+shellQuoteSafe(cfg.Cert), "--key "+shellQuoteSafe(cfg.Key))
+		}
 		switch {
+		case cfg.AWSSigV4:
+			region := sanitizeCurlDoubleQuoted(cfg.AWSRegion)
+			if region == "" {
+				region = "$AWS_REGION"
+			}
+			service := sanitizeCurlDoubleQuoted(cfg.AWSService)
+			if service == "" {
+				service = "es"
+			}
+			flags = append(flags,
+				fmt.Sprintf(`--aws-sigv4 "aws:amz:%s:%s"`, region, service),
+				`--user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY"`,
+			)
 		case cfg.APIKey != "":
 			flags = append(flags, `-H "Authorization: ApiKey $ES_API_KEY"`)
 		case cfg.Bearer != "":
 			flags = append(flags, `-H "Authorization: Bearer $ES_BEARER_TOKEN"`)
 		case cfg.User != "" || cfg.Password != "":
 			flags = append(flags, `-u "$ES_USER:$ES_PASSWORD"`)
+		}
+		if len(cfg.Headers) > 0 {
+			hdrKeys := make([]string, 0, len(cfg.Headers))
+			for k := range cfg.Headers {
+				hdrKeys = append(hdrKeys, k)
+			}
+			sort.Strings(hdrKeys)
+			for _, k := range hdrKeys {
+				flags = append(flags, fmt.Sprintf(`-H "%s: $ES_HEADER_%s"`, sanitizeCurlDoubleQuoted(k), headerEnvVarSuffix(k)))
+			}
 		}
 	}
 	if mStr != "GET" {
@@ -367,6 +394,34 @@ func (m Model) formatSafeCurl(method, reqPath, body string) string {
 		flags = append(flags, "-d "+shellQuoteSafe(safeBody))
 	}
 	return fmt.Sprintf("curl %s %s", strings.Join(flags, " "), shellQuoteSafe(baseURL+pStr))
+}
+
+func sanitizeCurlDoubleQuoted(s string) string {
+	clean := redact.SanitizeInline(strings.TrimSpace(s))
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`")
+	return replacer.Replace(clean)
+}
+
+func headerEnvVarSuffix(name string) string {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	var b strings.Builder
+	b.Grow(len(upper))
+	prevUnderscore := true
+	for i := 0; i < len(upper); i++ {
+		c := upper[i]
+		if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			prevUnderscore = false
+		} else if !prevUnderscore {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	out := strings.TrimRight(b.String(), "_")
+	if out == "" {
+		return "CUSTOM"
+	}
+	return out
 }
 
 func shellQuoteSafe(s string) string {

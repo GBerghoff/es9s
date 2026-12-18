@@ -26,21 +26,32 @@ type cliRuntime struct {
 	env    func(string) string
 	isTTY  func(any) bool
 
-	url        string
-	user       string
-	password   string
-	apiKey     string
-	bearer     string
-	cacert     string
-	insecure   bool
-	timeout    string
-	profile    string
-	configPath string
-	jsonFlag   bool
-	textFlag   bool
-	shortFlag  bool
-	allowWrite bool
-	noColor    bool
+	url           string
+	cloudID       string
+	user          string
+	password      string
+	passwordStdin bool
+	apiKey        string
+	apiKeyStdin   bool
+	bearer        string
+	bearerStdin   bool
+	awsSigV4      bool
+	awsRegion     string
+	awsService    string
+	awsProfile    string
+	cacert        string
+	cert          string
+	key           string
+	headers       []string
+	insecure      bool
+	timeout       string
+	profile       string
+	configPath    string
+	jsonFlag      bool
+	textFlag      bool
+	shortFlag     bool
+	allowWrite    bool
+	noColor       bool
 }
 
 func defaultRuntime() *cliRuntime {
@@ -64,11 +75,22 @@ func isTerminal(v any) bool {
 func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf := cmd.PersistentFlags()
 	pf.StringVar(&rt.url, "url", "", "Cluster base URL (overrides ES_URL/ELASTICSEARCH_URL/OPENSEARCH_URL)")
+	pf.StringVar(&rt.cloudID, "cloud-id", "", "Elastic Cloud ID (<name>:<base64>, overrides ES9S_CLOUD_ID/ELASTIC_CLOUD_ID)")
 	pf.StringVarP(&rt.user, "user", "u", "", "Basic auth username")
 	pf.StringVarP(&rt.password, "password", "p", "", "Basic auth password")
+	pf.BoolVar(&rt.passwordStdin, "password-stdin", false, "Read basic auth password from stdin (cannot combine with -d -)")
 	pf.StringVar(&rt.apiKey, "api-key", "", "API key (id:api_key or base64)")
+	pf.BoolVar(&rt.apiKeyStdin, "api-key-stdin", false, "Read API key from stdin (cannot combine with -d -)")
 	pf.StringVar(&rt.bearer, "bearer", "", "Bearer token")
+	pf.BoolVar(&rt.bearerStdin, "bearer-stdin", false, "Read bearer token from stdin (cannot combine with -d -)")
+	pf.BoolVar(&rt.awsSigV4, "aws-sigv4", false, "Sign requests with AWS Signature Version 4 (es or aoss)")
+	pf.StringVar(&rt.awsRegion, "aws-region", "", "AWS region for SigV4 signing (auto-detected from *.amazonaws.com URLs)")
+	pf.StringVar(&rt.awsService, "aws-service", "", "AWS service for SigV4 signing (defaults to aoss or es)")
+	pf.StringVar(&rt.awsProfile, "aws-profile", "", "AWS shared credentials profile name")
 	pf.StringVar(&rt.cacert, "cacert", "", "Path to CA certificate PEM file")
+	pf.StringVar(&rt.cert, "cert", "", "Path to client certificate PEM file for mTLS")
+	pf.StringVar(&rt.key, "key", "", "Path to client private key PEM file for mTLS")
+	pf.StringArrayVarP(&rt.headers, "header", "H", nil, "Custom HTTP header 'Name: Value' (repeatable)")
 	pf.BoolVarP(&rt.insecure, "insecure", "k", false, "Skip TLS certificate verification")
 	pf.StringVar(&rt.timeout, "timeout", "", "HTTP request timeout (e.g. 15s)")
 	pf.StringVarP(&rt.profile, "profile", "P", "", "Profile name from config file")
@@ -80,12 +102,29 @@ func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf.BoolVar(&rt.noColor, "no-color", false, "Disable ANSI terminal colors")
 }
 
+func (rt *cliRuntime) stdinSecretFlagCount() int {
+	n := 0
+	if rt.passwordStdin {
+		n++
+	}
+	if rt.apiKeyStdin {
+		n++
+	}
+	if rt.bearerStdin {
+		n++
+	}
+	return n
+}
+
 func (rt *cliRuntime) validateOutputFlags() error {
 	if rt.jsonFlag && (rt.shortFlag || rt.textFlag) {
 		return exitcode.New(exitcode.BadRequest, "--json cannot be combined with --short or --text", nil)
 	}
 	if rt.shortFlag && rt.textFlag {
 		return exitcode.New(exitcode.BadRequest, "--short cannot be combined with --text", nil)
+	}
+	if rt.stdinSecretFlagCount() > 1 {
+		return exitcode.New(exitcode.BadRequest, "specify at most one of --password-stdin, --api-key-stdin, or --bearer-stdin", nil)
 	}
 	return nil
 }
@@ -119,6 +158,80 @@ func (rt *cliRuntime) effectiveConfigPath() (string, error) {
 	return config.DefaultPathFromEnv(rt.env)
 }
 
+type stdinResolvedAuth struct {
+	password    string
+	passwordSet bool
+	apiKey      string
+	apiKeySet   bool
+	bearer      string
+	bearerSet   bool
+}
+
+func (rt *cliRuntime) resolveAuthWithStdin(cmd *cobra.Command) (stdinResolvedAuth, error) {
+	flags := cmd.Flags()
+	out := stdinResolvedAuth{
+		password:    rt.password,
+		passwordSet: flags.Changed("password"),
+		apiKey:      rt.apiKey,
+		apiKeySet:   flags.Changed("api-key"),
+		bearer:      rt.bearer,
+		bearerSet:   flags.Changed("bearer"),
+	}
+
+	if rt.stdinSecretFlagCount() == 0 {
+		return out, nil
+	}
+	if rt.stdinSecretFlagCount() > 1 {
+		return stdinResolvedAuth{}, exitcode.New(exitcode.BadRequest, "specify at most one of --password-stdin, --api-key-stdin, or --bearer-stdin", nil)
+	}
+
+	if df := flags.Lookup("data"); df != nil {
+		dv := strings.TrimSpace(df.Value.String())
+		if dv == "-" || dv == "@-" {
+			return stdinResolvedAuth{}, exitcode.New(
+				exitcode.BadRequest,
+				"--password-stdin, --api-key-stdin, and --bearer-stdin cannot be combined with -d - (stdin can only be read once; use -d @file)",
+				nil,
+			)
+		}
+	}
+
+	in := cmd.InOrStdin()
+	switch {
+	case rt.passwordStdin:
+		if out.passwordSet {
+			return stdinResolvedAuth{}, exitcode.New(exitcode.BadRequest, "cannot combine --password and --password-stdin", nil)
+		}
+		sec, err := config.ReadStdinSecret(in, "password-stdin", false)
+		if err != nil {
+			return stdinResolvedAuth{}, err
+		}
+		out.password = sec
+		out.passwordSet = true
+	case rt.apiKeyStdin:
+		if out.apiKeySet {
+			return stdinResolvedAuth{}, exitcode.New(exitcode.BadRequest, "cannot combine --api-key and --api-key-stdin", nil)
+		}
+		sec, err := config.ReadStdinSecret(in, "api-key-stdin", true)
+		if err != nil {
+			return stdinResolvedAuth{}, err
+		}
+		out.apiKey = sec
+		out.apiKeySet = true
+	case rt.bearerStdin:
+		if out.bearerSet {
+			return stdinResolvedAuth{}, exitcode.New(exitcode.BadRequest, "cannot combine --bearer and --bearer-stdin", nil)
+		}
+		sec, err := config.ReadStdinSecret(in, "bearer-stdin", true)
+		if err != nil {
+			return stdinResolvedAuth{}, err
+		}
+		out.bearer = sec
+		out.bearerSet = true
+	}
+	return out, nil
+}
+
 func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Resolved, error) {
 	cfgPath, err := rt.effectiveConfigPath()
 	if err != nil {
@@ -129,19 +242,33 @@ func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Re
 		return nil, config.Resolved{}, err
 	}
 
+	authVals, err := rt.resolveAuthWithStdin(cmd)
+	if err != nil {
+		return nil, config.Resolved{}, err
+	}
+
 	flags := cmd.Flags()
 	resolved, err := config.Resolve(file, rt.env, config.Overrides{
 		Profile:       rt.profile,
 		URL:           rt.url,
+		CloudID:       rt.cloudID,
 		User:          rt.user,
 		UserSet:       flags.Changed("user"),
-		Password:      rt.password,
-		PasswordSet:   flags.Changed("password"),
-		APIKey:        rt.apiKey,
-		APIKeySet:     flags.Changed("api-key"),
-		Bearer:        rt.bearer,
-		BearerSet:     flags.Changed("bearer"),
+		Password:      authVals.password,
+		PasswordSet:   authVals.passwordSet,
+		APIKey:        authVals.apiKey,
+		APIKeySet:     authVals.apiKeySet,
+		Bearer:        authVals.bearer,
+		BearerSet:     authVals.bearerSet,
+		AWSSigV4:      rt.awsSigV4,
+		AWSSigV4Set:   flags.Changed("aws-sigv4"),
+		AWSRegion:     rt.awsRegion,
+		AWSService:    rt.awsService,
+		AWSProfile:    rt.awsProfile,
 		CACert:        rt.cacert,
+		Cert:          rt.cert,
+		Key:           rt.key,
+		Headers:       rt.headers,
 		Insecure:      rt.insecure,
 		InsecureSet:   flags.Changed("insecure"),
 		Timeout:       rt.timeout,
@@ -152,7 +279,7 @@ func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Re
 		return nil, config.Resolved{}, err
 	}
 
-	c, err := client.New(resolved)
+	c, err := client.NewWithEnv(resolved, rt.env)
 	if err != nil {
 		return nil, config.Resolved{}, err
 	}

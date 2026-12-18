@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,5 +252,370 @@ func TestSaveAtomicRegularFile(t *testing.T) {
 	}
 	if reloaded.ActiveProfile != "local" || reloaded.Profiles["local"].URL != "http://localhost:9200" {
 		t.Fatalf("unexpected reloaded config: %+v", reloaded)
+	}
+}
+
+func makeCloudID(name, payload string, urlSafe, padded bool) string {
+	var enc string
+	switch {
+	case urlSafe && padded:
+		enc = base64.URLEncoding.EncodeToString([]byte(payload))
+	case urlSafe && !padded:
+		enc = base64.RawURLEncoding.EncodeToString([]byte(payload))
+	case !urlSafe && padded:
+		enc = base64.StdEncoding.EncodeToString([]byte(payload))
+	default:
+		enc = base64.RawStdEncoding.EncodeToString([]byte(payload))
+	}
+	return name + ":" + enc
+}
+
+func TestCloudIDDecodingAndPrecedence(t *testing.T) {
+	cidStdPadded := makeCloudID("prod", "us-east-1.aws.found.io$4aaf36e15f90474394c1652ccb4bb7e5$41f18cddee104227b6ca4d413e5c900b", false, true)
+	cidStdUnpadded := makeCloudID("prod", "us-east-1.aws.found.io$4aaf36e15f90474394c1652ccb4bb7e5$41f18cddee104227b6ca4d413e5c900b", false, false)
+	cidURLPort := makeCloudID("custom", "us-central1.gcp.cloud.es.io:9243$esuuid999$kbuuid888", true, false)
+	cidEnv := makeCloudID("envc", "eu-west-1.aws.found.io$envuuid$kb", true, true)
+	cidCLI := makeCloudID("clic", "ap-Tokyo.aws.found.io:8443$cliuuid$kb", false, true)
+
+	for _, cid := range []string{cidStdPadded, cidStdUnpadded} {
+		u, err := ParseCloudID(cid)
+		if err != nil {
+			t.Fatalf("ParseCloudID(%q) failed: %v", cid, err)
+		}
+		want := "https://4aaf36e15f90474394c1652ccb4bb7e5.us-east-1.aws.found.io:443"
+		if u != want {
+			t.Fatalf("ParseCloudID = %q, want %q", u, want)
+		}
+	}
+
+	uPort, err := ParseCloudID(cidURLPort)
+	if err != nil || uPort != "https://esuuid999.us-central1.gcp.cloud.es.io:9243" {
+		t.Fatalf("ParseCloudID with port = %q, err=%v", uPort, err)
+	}
+
+	// Profile url takes precedence over profile cloud_id, else profile cloud_id is used.
+	file := &File{
+		ActiveProfile: "cloud-only",
+		Profiles: map[string]Profile{
+			"cloud-only": {
+				CloudID: cidStdPadded,
+				APIKey:  "cloud-prof-key",
+			},
+			"both": {
+				URL:     "https://explicit-profile.local:9200",
+				CloudID: cidStdPadded,
+			},
+		},
+	}
+
+	resProfCloud, err := Resolve(file, nil, Overrides{})
+	if err != nil || resProfCloud.URL != "https://4aaf36e15f90474394c1652ccb4bb7e5.us-east-1.aws.found.io:443" {
+		t.Fatalf("expected profile cloud_id URL, got=%+v err=%v", resProfCloud, err)
+	}
+
+	resProfBoth, err := Resolve(file, nil, Overrides{Profile: "both"})
+	if err != nil || resProfBoth.URL != "https://explicit-profile.local:9200" {
+		t.Fatalf("expected profile url to win over profile cloud_id, got=%+v err=%v", resProfBoth, err)
+	}
+
+	// Cross-origin protection: implicit active_profile ("cloud-only") must NOT leak APIKey when --url or --cloud-id targets elsewhere.
+	resCross, err := Resolve(file, nil, Overrides{CloudID: cidCLI})
+	if err != nil {
+		t.Fatalf("Resolve CLI cloud-id failed: %v", err)
+	}
+	if resCross.APIKey != "" || resCross.ProfileName != "" || resCross.URL != "https://cliuuid.ap-Tokyo.aws.found.io:8443" {
+		t.Fatalf("cross-origin cloud_id leaked implicit profile creds: %+v", resCross)
+	}
+
+	// Env ES*_URL overrides profile cloud_id.
+	resEnvURL, err := Resolve(file, func(k string) string {
+		if k == "ES_URL" {
+			return "https://env-override.local:9200"
+		}
+		return ""
+	}, Overrides{Profile: "cloud-only"})
+	if err != nil || resEnvURL.URL != "https://env-override.local:9200" {
+		t.Fatalf("expected ES_URL to override profile cloud_id: got=%+v err=%v", resEnvURL, err)
+	}
+
+	// Explicit --cloud-id overrides env ELASTIC_CLOUD_ID/ES9S_CLOUD_ID, and explicit --url overrides --cloud-id.
+	envWithCloud := func(k string) string {
+		if k == "ELASTIC_CLOUD_ID" {
+			return cidEnv
+		}
+		return ""
+	}
+	resEnvCID, err := Resolve(nil, envWithCloud, Overrides{})
+	if err != nil || resEnvCID.URL != "https://envuuid.eu-west-1.aws.found.io:443" {
+		t.Fatalf("expected ELASTIC_CLOUD_ID URL, got=%+v err=%v", resEnvCID, err)
+	}
+	resCLICID, err := Resolve(nil, envWithCloud, Overrides{CloudID: cidCLI})
+	if err != nil || resCLICID.URL != "https://cliuuid.ap-Tokyo.aws.found.io:8443" {
+		t.Fatalf("expected --cloud-id to override ELASTIC_CLOUD_ID, got=%+v err=%v", resCLICID, err)
+	}
+	resCLIURL, err := Resolve(nil, envWithCloud, Overrides{CloudID: cidCLI, URL: "https://flag-url.local:9200"})
+	if err != nil || resCLIURL.URL != "https://flag-url.local:9200" {
+		t.Fatalf("expected --url to override --cloud-id, got=%+v err=%v", resCLIURL, err)
+	}
+
+	// Invalid Cloud IDs must fail with exitcode.BadRequest.
+	for _, bad := range []string{
+		"",
+		"nocolon",
+		":dGVzdA==",
+		"prod:",
+		"prod:!!!notbase64!!!",
+		"prod:dGVzdA===",
+		makeCloudID("prod", "nodollarsign", false, true),
+		makeCloudID("prod", "$esuuid", false, true),
+		makeCloudID("prod", "found.io$", false, true),
+		makeCloudID("prod", "found.io:notaport$esuuid", false, true),
+		makeCloudID("prod", "found.io/evil$esuuid", false, true),
+		"prod:\x1b[31m" + base64.StdEncoding.EncodeToString([]byte("found.io$uuid")),
+	} {
+		if _, err := Resolve(nil, nil, Overrides{CloudID: bad}); bad != "" && exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected BadRequest for invalid cloud ID %q, got %v", bad, err)
+		}
+	}
+}
+
+func TestAWSSigV4ConfigResolution(t *testing.T) {
+	// Auto-detect service "es" and region from *.es.amazonaws.com.
+	gotES, err := Resolve(nil, nil, Overrides{
+		URL:         "https://search-logs-xyz.us-west-2.es.amazonaws.com",
+		AWSSigV4:    true,
+		AWSSigV4Set: true,
+	})
+	if err != nil {
+		t.Fatalf("Resolve AWS ES failed: %v", err)
+	}
+	if !gotES.AWSSigV4 || gotES.AWSService != "es" || gotES.AWSRegion != "us-west-2" {
+		t.Fatalf("unexpected AWS ES resolution: %+v", gotES)
+	}
+
+	// Auto-detect service "aoss" and region from *.aoss.amazonaws.com.
+	gotAOSS, err := Resolve(nil, nil, Overrides{
+		URL:         "https://abc123def.eu-central-1.aoss.amazonaws.com",
+		AWSSigV4:    true,
+		AWSSigV4Set: true,
+	})
+	if err != nil {
+		t.Fatalf("Resolve AOSS failed: %v", err)
+	}
+	if gotAOSS.AWSService != "aoss" || gotAOSS.AWSRegion != "eu-central-1" {
+		t.Fatalf("unexpected AOSS resolution: %+v", gotAOSS)
+	}
+
+	// China partition *.es.amazonaws.com.cn extraction.
+	gotCN, err := Resolve(nil, nil, Overrides{
+		URL:         "https://search-cn.cn-northwest-1.es.amazonaws.com.cn",
+		AWSSigV4:    true,
+		AWSSigV4Set: true,
+	})
+	if err != nil || gotCN.AWSRegion != "cn-northwest-1" || gotCN.AWSService != "es" {
+		t.Fatalf("unexpected CN AWS resolution: %+v err=%v", gotCN, err)
+	}
+
+	// Custom domain fallback to ~/.aws/config (via AWS_CONFIG_FILE) for named profile.
+	awsCfgPath := filepath.Join(t.TempDir(), "aws-config")
+	awsCfgContent := "[default]\nregion = us-east-1\n\n[profile analytics]\nregion = ap-southeast-2\n"
+	if err := os.WriteFile(awsCfgPath, []byte(awsCfgContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotCfgFallback, err := Resolve(nil, func(k string) string {
+		if k == "AWS_CONFIG_FILE" {
+			return awsCfgPath
+		}
+		return ""
+	}, Overrides{
+		URL:         "https://opensearch.internal.corp",
+		AWSSigV4:    true,
+		AWSSigV4Set: true,
+		AWSProfile:  "analytics",
+	})
+	if err != nil {
+		t.Fatalf("Resolve with ~/.aws/config fallback failed: %v", err)
+	}
+	if gotCfgFallback.AWSRegion != "ap-southeast-2" || gotCfgFallback.AWSService != "es" || !gotCfgFallback.AWSProfilePinned {
+		t.Fatalf("unexpected ~/.aws/config fallback result: %+v", gotCfgFallback)
+	}
+
+	// Custom domain with missing region everywhere -> clear BadRequest.
+	emptyCfg := filepath.Join(t.TempDir(), "missing-aws-config")
+	_, err = Resolve(nil, func(k string) string {
+		if k == "AWS_CONFIG_FILE" {
+			return emptyCfg
+		}
+		return ""
+	}, Overrides{
+		URL:         "https://opensearch.internal.corp",
+		AWSSigV4:    true,
+		AWSSigV4Set: true,
+	})
+	if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), "--aws-region") {
+		t.Fatalf("expected BadRequest asking for --aws-region, got %v", err)
+	}
+
+	// Conflicting CLI auth flags (--aws-sigv4 + --api-key) rejected.
+	_, err = Resolve(nil, nil, Overrides{
+		URL:         "https://search-logs.us-east-1.es.amazonaws.com",
+		AWSSigV4:    true,
+		AWSSigV4Set: true,
+		APIKey:      "id:secret",
+	})
+	if exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest on --aws-sigv4 + --api-key conflict, got %v", err)
+	}
+}
+
+func TestMTLSAndCustomHeadersConfig(t *testing.T) {
+	// Asymmetric --cert / --key must fail with BadRequest.
+	if _, err := Resolve(nil, nil, Overrides{URL: "https://es.local:9200", Cert: "/tmp/c.pem"}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for --cert without --key, got %v", err)
+	}
+	if _, err := Resolve(nil, nil, Overrides{URL: "https://es.local:9200", Key: "/tmp/k.pem"}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for --key without --cert, got %v", err)
+	}
+
+	file := &File{
+		ActiveProfile: "corp",
+		Profiles: map[string]Profile{
+			"corp": {
+				URL:  "https://es.corp:9200",
+				Cert: "/etc/es9s/client.crt",
+				Key:  "/etc/es9s/client.key",
+				Headers: map[string]string{
+					"x-tenant-id":    "tenant-old",
+					"CF-Access-Auth": "cf-super-secret",
+				},
+			},
+		},
+	}
+
+	got, err := Resolve(file, nil, Overrides{
+		Headers: []string{
+			"X-Tenant-ID: tenant-new",
+			"X-Request-Tag: ops, triage",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Resolve with mTLS and headers failed: %v", err)
+	}
+	if got.Cert != "/etc/es9s/client.crt" || got.Key != "/etc/es9s/client.key" {
+		t.Fatalf("unexpected mTLS paths: %+v", got)
+	}
+	if len(got.Headers) != 3 || got.Headers["X-Tenant-ID"] != "tenant-new" || got.Headers["CF-Access-Auth"] != "cf-super-secret" || got.Headers["X-Request-Tag"] != "ops, triage" {
+		t.Fatalf("unexpected merged headers (case-insensitive replacement failed): %+v", got.Headers)
+	}
+	if _, dup := got.Headers["x-tenant-id"]; dup {
+		t.Fatalf("expected lowercase x-tenant-id to be replaced by X-Tenant-ID: %+v", got.Headers)
+	}
+
+	// Redaction in Profile.Redacted() and Resolved.RedactedSummary() must replace header values without mutating originals.
+	redProf := file.Profiles["corp"].Redacted()
+	if redProf.Headers["CF-Access-Auth"] != redact.RedactedValue || file.Profiles["corp"].Headers["CF-Access-Auth"] != "cf-super-secret" {
+		t.Fatalf("Profile.Redacted() failed or mutated original map: red=%+v orig=%+v", redProf.Headers, file.Profiles["corp"].Headers)
+	}
+	redRes := got.RedactedSummary()
+	if redRes.Headers["X-Tenant-ID"] != redact.RedactedValue || redRes.Headers["CF-Access-Auth"] != redact.RedactedValue || got.Headers["CF-Access-Auth"] != "cf-super-secret" {
+		t.Fatalf("Resolved.RedactedSummary() failed or mutated original map: red=%+v orig=%+v", redRes.Headers, got.Headers)
+	}
+
+	// Invalid headers must return BadRequest and never leak raw values without colons.
+	for _, badHdr := range []string{
+		"raw-secret-without-colon",
+		": value",
+		"   : value",
+		"Host: evil.example.com",
+		"host: evil.example.com",
+		"Bad Name: value",
+		"X-Evil: line1\r\nX-Injected: line2",
+		"X-Ctrl: bad\x00byte",
+	} {
+		_, err := Resolve(nil, nil, Overrides{Headers: []string{badHdr}})
+		if exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected BadRequest for header %q, got %v", badHdr, err)
+		}
+		if strings.Contains(err.Error(), "raw-secret-without-colon") {
+			t.Fatalf("header parse error leaked raw unsplit value: %v", err)
+		}
+	}
+}
+
+func TestProfileEnvSecretsAndStdinReader(t *testing.T) {
+	file := &File{
+		Profiles: map[string]Profile{
+			"p-apikey": {
+				URL:       "https://es1.internal:9200",
+				APIKeyEnv: "TEST_ES_API_KEY",
+			},
+			"p-pass": {
+				URL:         "https://es2.internal:9200",
+				User:        "elastic",
+				PasswordEnv: "TEST_ES_PASS",
+			},
+			"p-bearer": {
+				URL:       "https://es3.internal:9200",
+				BearerEnv: "TEST_ES_BEARER",
+			},
+		},
+	}
+
+	// Unset env var returns BadRequest naming the profile and required env var.
+	_, err := Resolve(file, nil, Overrides{Profile: "p-apikey"})
+	if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), `profile "p-apikey" requires environment variable TEST_ES_API_KEY to be set`) {
+		t.Fatalf("expected descriptive missing env error, got %v", err)
+	}
+
+	// Set env var resolves cleanly.
+	envMap := map[string]string{
+		"TEST_ES_API_KEY": "id:from-env",
+		"TEST_ES_PASS":    "pass-from-env",
+		"TEST_ES_BEARER":  "tok-from-env",
+	}
+	envFn := func(k string) string { return envMap[k] }
+
+	r1, err := Resolve(file, envFn, Overrides{Profile: "p-apikey"})
+	if err != nil || r1.APIKey != "id:from-env" {
+		t.Fatalf("expected APIKey from APIKeyEnv, got=%+v err=%v", r1, err)
+	}
+	r2, err := Resolve(file, envFn, Overrides{Profile: "p-pass"})
+	if err != nil || r2.User != "elastic" || r2.Password != "pass-from-env" {
+		t.Fatalf("expected Password from PasswordEnv, got=%+v err=%v", r2, err)
+	}
+	r3, err := Resolve(file, envFn, Overrides{Profile: "p-bearer"})
+	if err != nil || r3.Bearer != "tok-from-env" {
+		t.Fatalf("expected Bearer from BearerEnv, got=%+v err=%v", r3, err)
+	}
+
+	// Missing profile *_env var is NOT an error if overridden by CLI auth flag or higher-precedence ES_* env!
+	rOverrideFlag, err := Resolve(file, nil, Overrides{Profile: "p-apikey", Bearer: "cli-tok", BearerSet: true})
+	if err != nil || rOverrideFlag.Bearer != "cli-tok" || rOverrideFlag.APIKey != "" {
+		t.Fatalf("expected CLI --bearer to override missing APIKeyEnv cleanly: got=%+v err=%v", rOverrideFlag, err)
+	}
+	rOverrideEnv, err := Resolve(file, func(k string) string {
+		if k == "ES_API_KEY" {
+			return "ambient-override-key"
+		}
+		return ""
+	}, Overrides{Profile: "p-apikey"})
+	if err != nil || rOverrideEnv.APIKey != "ambient-override-key" {
+		t.Fatalf("expected ES_API_KEY to override missing APIKeyEnv cleanly: got=%+v err=%v", rOverrideEnv, err)
+	}
+
+	// ReadStdinSecret handles BOM + CRLF, rejects empty and multi-line secrets.
+	sec, err := ReadStdinSecret(strings.NewReader("\xef\xbb\xbfmy-stdin-key\r\n"), "api-key-stdin", true)
+	if err != nil || sec != "my-stdin-key" {
+		t.Fatalf("ReadStdinSecret BOM+CRLF = %q, err=%v", sec, err)
+	}
+	passWithSpace, err := ReadStdinSecret(strings.NewReader("  spaced pass  \n"), "password-stdin", false)
+	if err != nil || passWithSpace != "  spaced pass  " {
+		t.Fatalf("ReadStdinSecret password spaces = %q, err=%v", passWithSpace, err)
+	}
+	if _, err := ReadStdinSecret(strings.NewReader("   \r\n"), "api-key-stdin", true); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for empty stdin secret, got %v", err)
+	}
+	if _, err := ReadStdinSecret(strings.NewReader("line1\nline2\n"), "api-key-stdin", true); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for multi-line stdin secret, got %v", err)
 	}
 }

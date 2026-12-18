@@ -2,11 +2,17 @@
 package config
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +30,8 @@ const (
 	DefaultTimeout = 15 * time.Second
 	// MaxTimeout bounds per-request timeout so duration arithmetic never overflows.
 	MaxTimeout = 24 * time.Hour
+	// MaxStdinSecretBytes bounds secret payloads read via --password-stdin, --api-key-stdin, or --bearer-stdin.
+	MaxStdinSecretBytes = 64 << 10
 
 	maxSymlinkHops = 40
 )
@@ -36,14 +44,25 @@ type File struct {
 
 // Profile stores connection settings for one cluster.
 type Profile struct {
-	URL      string `yaml:"url" json:"url"`
-	User     string `yaml:"user,omitempty" json:"user,omitempty"`
-	Password string `yaml:"password,omitempty" json:"password,omitempty"`
-	APIKey   string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
-	Bearer   string `yaml:"bearer,omitempty" json:"bearer,omitempty"`
-	CACert   string `yaml:"cacert,omitempty" json:"cacert,omitempty"`
-	Insecure bool   `yaml:"insecure,omitempty" json:"insecure,omitempty"`
-	Timeout  string `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	URL         string            `yaml:"url,omitempty" json:"url,omitempty"`
+	CloudID     string            `yaml:"cloud_id,omitempty" json:"cloud_id,omitempty"`
+	User        string            `yaml:"user,omitempty" json:"user,omitempty"`
+	Password    string            `yaml:"password,omitempty" json:"password,omitempty"`
+	PasswordEnv string            `yaml:"password_env,omitempty" json:"password_env,omitempty"`
+	APIKey      string            `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+	APIKeyEnv   string            `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
+	Bearer      string            `yaml:"bearer,omitempty" json:"bearer,omitempty"`
+	BearerEnv   string            `yaml:"bearer_env,omitempty" json:"bearer_env,omitempty"`
+	AWSSigV4    bool              `yaml:"aws_sigv4,omitempty" json:"aws_sigv4,omitempty"`
+	AWSRegion   string            `yaml:"aws_region,omitempty" json:"aws_region,omitempty"`
+	AWSService  string            `yaml:"aws_service,omitempty" json:"aws_service,omitempty"`
+	AWSProfile  string            `yaml:"aws_profile,omitempty" json:"aws_profile,omitempty"`
+	CACert      string            `yaml:"cacert,omitempty" json:"cacert,omitempty"`
+	Cert        string            `yaml:"cert,omitempty" json:"cert,omitempty"`
+	Key         string            `yaml:"key,omitempty" json:"key,omitempty"`
+	Headers     map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
+	Insecure    bool              `yaml:"insecure,omitempty" json:"insecure,omitempty"`
+	Timeout     string            `yaml:"timeout,omitempty" json:"timeout,omitempty"`
 }
 
 // Redacted returns a copy of p safe for displaying to terminals or logs.
@@ -53,6 +72,7 @@ func (p Profile) Redacted() Profile {
 	out.Password = redact.Secret(p.Password)
 	out.APIKey = redact.Secret(p.APIKey)
 	out.Bearer = redact.Secret(p.Bearer)
+	out.Headers = redactHeadersMap(p.Headers)
 	return out
 }
 
@@ -60,6 +80,7 @@ func (p Profile) Redacted() Profile {
 type Overrides struct {
 	Profile       string
 	URL           string
+	CloudID       string
 	User          string
 	UserSet       bool
 	Password      string
@@ -68,7 +89,15 @@ type Overrides struct {
 	APIKeySet     bool
 	Bearer        string
 	BearerSet     bool
+	AWSSigV4      bool
+	AWSSigV4Set   bool
+	AWSRegion     string
+	AWSService    string
+	AWSProfile    string
 	CACert        string
+	Cert          string
+	Key           string
+	Headers       []string
 	Insecure      bool
 	InsecureSet   bool
 	Timeout       string
@@ -78,16 +107,25 @@ type Overrides struct {
 
 // Resolved holds the final connection configuration after applying precedence rules.
 type Resolved struct {
-	ProfileName string
-	URL         string
-	User        string
-	Password    string
-	APIKey      string
-	Bearer      string
-	CACert      string
-	Insecure    bool
-	Timeout     time.Duration
-	AllowWrite  bool
+	ProfileName      string
+	URL              string
+	CloudID          string
+	User             string
+	Password         string
+	APIKey           string
+	Bearer           string
+	AWSSigV4         bool
+	AWSRegion        string
+	AWSService       string
+	AWSProfile       string
+	AWSProfilePinned bool
+	CACert           string
+	Cert             string
+	Key              string
+	Headers          map[string]string
+	Insecure         bool
+	Timeout          time.Duration
+	AllowWrite       bool
 }
 
 // RedactedSummary returns a safe display representation with secrets scrubbed.
@@ -97,6 +135,18 @@ func (r Resolved) RedactedSummary() Resolved {
 	out.Password = redact.Secret(r.Password)
 	out.APIKey = redact.Secret(r.APIKey)
 	out.Bearer = redact.Secret(r.Bearer)
+	out.Headers = redactHeadersMap(r.Headers)
+	return out
+}
+
+func redactHeadersMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k := range in {
+		out[k] = redact.RedactedValue
+	}
 	return out
 }
 
@@ -230,10 +280,209 @@ func Save(path string, f *File) error {
 	return nil
 }
 
+// ParseCloudID decodes an Elastic Cloud ID (<name>:<base64>) into an https://<es_uuid>.<domain>:443 URL.
+func ParseCloudID(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || hasControlBytes(trimmed) {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: empty or contains control characters", nil)
+	}
+	name, encoded, ok := strings.Cut(trimmed, ":")
+	if !ok || name == "" || encoded == "" || strings.ContainsAny(name, " \t") || strings.ContainsAny(encoded, " \t") {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: expected '<name>:<base64>' format", nil)
+	}
+
+	stripped := strings.TrimRight(encoded, "=")
+	if stripped == "" || len(encoded)-len(stripped) > 2 {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed base64 padding", nil)
+	}
+
+	var decoded []byte
+	var err error
+	if strings.ContainsAny(stripped, "-_") {
+		decoded, err = base64.RawURLEncoding.DecodeString(stripped)
+	} else {
+		decoded, err = base64.RawStdEncoding.DecodeString(stripped)
+	}
+	if err != nil {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed base64 payload", nil)
+	}
+
+	parts := strings.Split(string(decoded), "$")
+	if len(parts) < 2 {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: missing Elasticsearch endpoint segment", nil)
+	}
+	domain := strings.TrimSpace(parts[0])
+	esUUID := strings.TrimSpace(parts[1])
+	if domain == "" || esUUID == "" || hasInvalidCloudHostChars(domain) || hasInvalidCloudHostChars(esUUID) || strings.Contains(esUUID, ":") {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed domain or Elasticsearch UUID", nil)
+	}
+
+	hostPort := esUUID + "." + domain + ":443"
+	if strings.Contains(domain, ":") {
+		h, p, serr := net.SplitHostPort(domain)
+		if serr != nil || h == "" || p == "" {
+			return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: malformed domain host:port", nil)
+		}
+		portNum, perr := strconv.Atoi(p)
+		if perr != nil || portNum < 1 || portNum > 65535 {
+			return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: invalid port in domain", nil)
+		}
+		hostPort = esUUID + "." + h + ":" + p
+	}
+
+	constructed := "https://" + hostPort
+	u, uerr := url.Parse(constructed)
+	if uerr != nil || u.Hostname() == "" {
+		return "", exitcode.New(exitcode.BadRequest, "invalid cloud ID: constructed URL is invalid", nil)
+	}
+	return constructed, nil
+}
+
+func hasInvalidCloudHostChars(s string) bool {
+	if hasControlBytes(s) {
+		return true
+	}
+	return strings.ContainsAny(s, " \t/?#@\\")
+}
+
+func hasControlBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseHeaderLine parses and validates one "Name: Value" custom HTTP header flag.
+func ParseHeaderLine(raw string) (string, string, error) {
+	if hasControlBytes(raw) {
+		return "", "", exitcode.New(exitcode.BadRequest, "invalid HTTP header: CR, LF, and control bytes are not allowed", nil)
+	}
+	namePart, valPart, ok := strings.Cut(raw, ":")
+	if !ok {
+		return "", "", exitcode.New(exitcode.BadRequest, "invalid HTTP header: expected 'Name: Value'", nil)
+	}
+	name := strings.TrimSpace(namePart)
+	val := strings.TrimSpace(valPart)
+	if err := ValidateHeader(name, val); err != nil {
+		return "", "", err
+	}
+	return name, val, nil
+}
+
+// ParseHeaders parses multiple "-H Name: Value" entries with case-insensitive key replacement.
+func ParseHeaders(lines []string) (map[string]string, error) {
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(lines))
+	for _, line := range lines {
+		name, val, err := ParseHeaderLine(line)
+		if err != nil {
+			return nil, err
+		}
+		mergeHeaderCaseInsensitive(out, name, val)
+	}
+	return out, nil
+}
+
+// ValidateHeader checks that an HTTP header name and value are safe and do not override Host.
+func ValidateHeader(name, val string) error {
+	if name == "" {
+		return exitcode.New(exitcode.BadRequest, "invalid HTTP header: header name cannot be empty", nil)
+	}
+	if hasControlBytes(name) || hasControlBytes(val) {
+		return exitcode.New(exitcode.BadRequest, "invalid HTTP header: CR, LF, and control bytes are not allowed", nil)
+	}
+	if !isValidHTTPHeaderToken(name) {
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid HTTP header name %q", redact.SanitizeInline(name)), nil)
+	}
+	if strings.EqualFold(name, "Host") {
+		return exitcode.New(exitcode.BadRequest, "custom HTTP header cannot override Host", nil)
+	}
+	return nil
+}
+
+func isValidHTTPHeaderToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func mergeHeaderCaseInsensitive(dst map[string]string, name, val string) {
+	for k := range dst {
+		if strings.EqualFold(k, name) && k != name {
+			delete(dst, k)
+		}
+	}
+	dst[name] = val
+}
+
+// ValidateEnvVarName checks that an environment variable reference in a profile is syntactically valid.
+func ValidateEnvVarName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || hasControlBytes(trimmed) || strings.ContainsAny(trimmed, "= \t") {
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid environment variable name %q", redact.SanitizeInline(name)), nil)
+	}
+	return nil
+}
+
+// ReadStdinSecret reads a single-line secret from in, stripping an optional UTF-8 BOM and trailing CR/LF.
+func ReadStdinSecret(in io.Reader, flagName string, trimSpaces bool) (string, error) {
+	if in == nil {
+		return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("cannot read --%s: stdin is nil", flagName), nil)
+	}
+	b, err := io.ReadAll(io.LimitReader(in, MaxStdinSecretBytes+1))
+	if err != nil {
+		return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("read --%s from stdin", flagName), err)
+	}
+	if len(b) > MaxStdinSecretBytes {
+		return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("--%s input exceeded %d KiB limit", flagName, MaxStdinSecretBytes>>10), nil)
+	}
+	b = bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))
+	val := strings.TrimRight(string(b), "\r\n")
+	if trimSpaces {
+		val = strings.TrimSpace(val)
+	}
+	if val == "" {
+		return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("--%s received empty secret from stdin", flagName), nil)
+	}
+	if strings.ContainsAny(val, "\r\n") {
+		return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("--%s secret must be a single line", flagName), nil)
+	}
+	return val, nil
+}
+
+type missingAuthKind int
+
+const (
+	missingNone missingAuthKind = iota
+	missingPassword
+	missingAPIKey
+	missingBearer
+)
+
+type missingProfileEnv struct {
+	kind missingAuthKind
+	msg  string
+}
+
 // Resolve computes effective connection settings using precedence:
 // CLI flags > environment variables > selected/active profile > defaults.
-// When no profile is explicitly requested (-P / ES9S_PROFILE) and --url or ES*_URL
-// targets a different origin than active_profile, active_profile credentials are not inherited.
+// When no profile is explicitly requested (-P / ES9S_PROFILE) and --url, --cloud-id,
+// ES*_URL, or *_CLOUD_ID targets a different origin than active_profile,
+// active_profile credentials are not inherited.
 func Resolve(file *File, env func(string) string, ov Overrides) (Resolved, error) {
 	if env == nil {
 		env = func(string) string { return "" }
@@ -250,29 +499,34 @@ func Resolve(file *File, env func(string) string, ov Overrides) (Resolved, error
 	explicitProfile := firstNonEmpty(ov.Profile, env("ES9S_PROFILE"))
 	profileName := explicitProfile
 	if profileName == "" && file.ActiveProfile != "" {
-		overrideURL := firstNonEmpty(
-			ov.URL,
-			env("ES9S_URL"),
-			env("ES_URL"),
-			env("ELASTICSEARCH_URL"),
-			env("OPENSEARCH_URL"),
-		)
-		if shouldApplyImplicitProfile(file, file.ActiveProfile, overrideURL) {
+		if shouldApplyImplicitProfile(file, file.ActiveProfile, env, ov) {
 			profileName = file.ActiveProfile
 		}
 	}
 
-	if err := applyProfileConfig(&res, file, profileName); err != nil {
+	missingEnv, err := applyProfileConfig(&res, file, profileName, env)
+	if err != nil {
 		return Resolved{}, err
 	}
-	if err := applyEnvOverrides(&res, env); err != nil {
+	if err := applyEnvOverrides(&res, env, &missingEnv); err != nil {
 		return Resolved{}, err
 	}
-	if err := applyFlagOverrides(&res, ov); err != nil {
+	if err := applyFlagOverrides(&res, ov, &missingEnv); err != nil {
 		return Resolved{}, err
+	}
+	if missingEnv.kind != missingNone {
+		return Resolved{}, exitcode.New(exitcode.BadRequest, missingEnv.msg, nil)
+	}
+	if (res.Cert != "") != (res.Key != "") {
+		return Resolved{}, exitcode.New(exitcode.BadRequest, "mTLS requires both --cert and --key to be set", nil)
 	}
 	if err := validateResolvedURL(&res); err != nil {
 		return Resolved{}, err
+	}
+	if res.AWSSigV4 {
+		if err := ResolveAWSTarget(&res, env); err != nil {
+			return Resolved{}, err
+		}
 	}
 	if res.Timeout <= 0 {
 		return Resolved{}, exitcode.New(exitcode.BadRequest, "timeout must be positive", nil)
@@ -283,20 +537,56 @@ func Resolve(file *File, env func(string) string, ov Overrides) (Resolved, error
 	return res, nil
 }
 
-func shouldApplyImplicitProfile(file *File, activeName, overrideURL string) bool {
-	if strings.TrimSpace(overrideURL) == "" {
+func shouldApplyImplicitProfile(file *File, activeName string, env func(string) string, ov Overrides) bool {
+	overrideURL, hasOverride := effectiveOverrideTargetURL(env, ov)
+	if !hasOverride {
 		return true
+	}
+	if overrideURL == "" {
+		return false
 	}
 	prof, ok := file.Profiles[activeName]
 	if !ok {
 		return true
 	}
-	profOrigin, ok1 := parseOrigin(prof.URL)
+	profURL := strings.TrimSpace(prof.URL)
+	if profURL == "" && strings.TrimSpace(prof.CloudID) != "" {
+		parsed, err := ParseCloudID(prof.CloudID)
+		if err != nil {
+			return false
+		}
+		profURL = parsed
+	}
+	profOrigin, ok1 := parseOrigin(profURL)
 	ovOrigin, ok2 := parseOrigin(overrideURL)
 	if !ok1 || !ok2 {
 		return false
 	}
 	return strings.EqualFold(profOrigin, ovOrigin)
+}
+
+func effectiveOverrideTargetURL(env func(string) string, ov Overrides) (string, bool) {
+	if strings.TrimSpace(ov.URL) != "" {
+		return strings.TrimSpace(ov.URL), true
+	}
+	if strings.TrimSpace(ov.CloudID) != "" {
+		parsed, err := ParseCloudID(ov.CloudID)
+		if err != nil {
+			return "", true
+		}
+		return parsed, true
+	}
+	if envURL := firstNonEmpty(env("ES9S_URL"), env("ES_URL"), env("ELASTICSEARCH_URL"), env("OPENSEARCH_URL")); envURL != "" {
+		return envURL, true
+	}
+	if envCID := firstNonEmpty(env("ES9S_CLOUD_ID"), env("ELASTIC_CLOUD_ID")); envCID != "" {
+		parsed, err := ParseCloudID(envCID)
+		if err != nil {
+			return "", true
+		}
+		return parsed, true
+	}
+	return "", false
 }
 
 func parseOrigin(raw string) (string, bool) {
@@ -307,47 +597,155 @@ func parseOrigin(raw string) (string, bool) {
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), true
 }
 
-func applyProfileConfig(res *Resolved, file *File, profileName string) error {
+func applyProfileConfig(res *Resolved, file *File, profileName string, env func(string) string) (missingProfileEnv, error) {
 	if profileName == "" {
-		return nil
+		return missingProfileEnv{}, nil
 	}
 	prof, ok := file.Profiles[profileName]
 	if !ok {
-		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("profile %q not found", profileName), nil)
+		return missingProfileEnv{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("profile %q not found", profileName), nil)
 	}
 	res.ProfileName = profileName
-	if prof.URL != "" {
+
+	if err := applyProfileEndpoint(res, prof); err != nil {
+		return missingProfileEnv{}, err
+	}
+	missing, err := applyProfileAuth(res, profileName, prof, env)
+	if err != nil {
+		return missingProfileEnv{}, err
+	}
+
+	res.AWSSigV4 = prof.AWSSigV4
+	res.AWSRegion = strings.TrimSpace(prof.AWSRegion)
+	res.AWSService = strings.TrimSpace(prof.AWSService)
+	if ap := strings.TrimSpace(prof.AWSProfile); ap != "" {
+		res.AWSProfile = ap
+		res.AWSProfilePinned = true
+	}
+	res.CACert = prof.CACert
+	res.Cert = strings.TrimSpace(prof.Cert)
+	res.Key = strings.TrimSpace(prof.Key)
+	res.Insecure = prof.Insecure
+
+	if len(prof.Headers) > 0 {
+		keys := make([]string, 0, len(prof.Headers))
+		for k := range prof.Headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		res.Headers = make(map[string]string, len(prof.Headers))
+		for _, k := range keys {
+			name := strings.TrimSpace(k)
+			val := strings.TrimSpace(prof.Headers[k])
+			if err := ValidateHeader(name, val); err != nil {
+				return missingProfileEnv{}, err
+			}
+			mergeHeaderCaseInsensitive(res.Headers, name, val)
+		}
+	}
+
+	if prof.Timeout != "" {
+		d, err := time.ParseDuration(prof.Timeout)
+		if err != nil {
+			return missingProfileEnv{}, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid timeout %q in profile %q", prof.Timeout, profileName), err)
+		}
+		res.Timeout = d
+	}
+	return missing, nil
+}
+
+func applyProfileEndpoint(res *Resolved, prof Profile) error {
+	if strings.TrimSpace(prof.CloudID) != "" {
+		cloudURL, err := ParseCloudID(prof.CloudID)
+		if err != nil {
+			return err
+		}
+		res.CloudID = strings.TrimSpace(prof.CloudID)
+		res.URL = cloudURL
+	}
+	if strings.TrimSpace(prof.URL) != "" {
 		cleanURL, uUser, uPass, hasUser, err := extractURLUserinfo(prof.URL)
 		if err != nil {
 			return err
 		}
 		res.URL = cleanURL
+		res.CloudID = ""
 		if hasUser {
 			res.User = uUser
 			res.Password = uPass
 		}
 	}
+	return nil
+}
+
+func applyProfileAuth(res *Resolved, profileName string, prof Profile, env func(string) string) (missingProfileEnv, error) {
+	var missing missingProfileEnv
 	if prof.User != "" {
 		res.User = prof.User
 	}
 	if prof.Password != "" {
 		res.Password = prof.Password
-	}
-	res.APIKey = prof.APIKey
-	res.Bearer = prof.Bearer
-	res.CACert = prof.CACert
-	res.Insecure = prof.Insecure
-	if prof.Timeout != "" {
-		d, err := time.ParseDuration(prof.Timeout)
-		if err != nil {
-			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid timeout %q in profile %q", prof.Timeout, profileName), err)
+	} else if prof.PasswordEnv != "" {
+		if err := ValidateEnvVarName(prof.PasswordEnv); err != nil {
+			return missingProfileEnv{}, err
 		}
-		res.Timeout = d
+		envKey := strings.TrimSpace(prof.PasswordEnv)
+		if v := env(envKey); v != "" {
+			res.Password = v
+		} else {
+			missing = missingProfileEnv{
+				kind: missingPassword,
+				msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+			}
+		}
 	}
-	return nil
+
+	if prof.APIKey != "" {
+		res.APIKey = prof.APIKey
+	} else if prof.APIKeyEnv != "" {
+		if err := ValidateEnvVarName(prof.APIKeyEnv); err != nil {
+			return missingProfileEnv{}, err
+		}
+		envKey := strings.TrimSpace(prof.APIKeyEnv)
+		if v := strings.TrimSpace(env(envKey)); v != "" {
+			res.APIKey = v
+		} else {
+			missing = missingProfileEnv{
+				kind: missingAPIKey,
+				msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+			}
+		}
+	}
+
+	if prof.Bearer != "" {
+		res.Bearer = prof.Bearer
+	} else if prof.BearerEnv != "" {
+		if err := ValidateEnvVarName(prof.BearerEnv); err != nil {
+			return missingProfileEnv{}, err
+		}
+		envKey := strings.TrimSpace(prof.BearerEnv)
+		if v := strings.TrimSpace(env(envKey)); v != "" {
+			res.Bearer = v
+		} else {
+			missing = missingProfileEnv{
+				kind: missingBearer,
+				msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+			}
+		}
+	}
+	return missing, nil
 }
 
-func applyEnvOverrides(res *Resolved, env func(string) string) error {
+func applyEnvOverrides(res *Resolved, env func(string) string, missing *missingProfileEnv) error {
+	if cid := firstNonEmpty(env("ES9S_CLOUD_ID"), env("ELASTIC_CLOUD_ID")); cid != "" {
+		cloudURL, err := ParseCloudID(cid)
+		if err != nil {
+			return err
+		}
+		res.URL = cloudURL
+		res.CloudID = cid
+	}
+
 	var urlUser, urlPass string
 	var urlHasUser bool
 	if v := firstNonEmpty(env("ES9S_URL"), env("ES_URL"), env("ELASTICSEARCH_URL"), env("OPENSEARCH_URL")); v != "" {
@@ -356,7 +754,17 @@ func applyEnvOverrides(res *Resolved, env func(string) string) error {
 			return err
 		}
 		res.URL = cleanURL
+		res.CloudID = ""
 		urlUser, urlPass, urlHasUser = uUser, uPass, hasUser
+	}
+
+	var envSigV4Set, envSigV4 bool
+	if v := strings.TrimSpace(env("ES9S_AWS_SIGV4")); v != "" {
+		parsed, err := parseBoolEnv(v)
+		if err != nil {
+			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid ES9S_AWS_SIGV4 value %q", v), err)
+		}
+		envSigV4Set, envSigV4 = true, parsed
 	}
 
 	envUser := firstNonEmpty(env("ES9S_USER"), env("ES_USER"), env("ELASTICSEARCH_USER"), env("OPENSEARCH_USER"))
@@ -365,12 +773,18 @@ func applyEnvOverrides(res *Resolved, env func(string) string) error {
 	envBearer := firstNonEmpty(env("ES9S_BEARER_TOKEN"), env("ES_BEARER_TOKEN"), env("ELASTICSEARCH_BEARER_TOKEN"), env("OPENSEARCH_BEARER_TOKEN"))
 
 	switch {
+	case envSigV4Set && envSigV4:
+		clearAuth(res)
+		res.AWSSigV4 = true
+		*missing = missingProfileEnv{}
 	case envAPIKey != "":
 		clearAuth(res)
 		res.APIKey = envAPIKey
+		*missing = missingProfileEnv{}
 	case envBearer != "":
 		clearAuth(res)
 		res.Bearer = envBearer
+		*missing = missingProfileEnv{}
 	case envUser != "" || envPass != "" || urlHasUser:
 		prevUser, prevPass := res.User, res.Password
 		clearAuth(res)
@@ -390,11 +804,16 @@ func applyEnvOverrides(res *Resolved, env func(string) string) error {
 		if envPass != "" {
 			res.Password = envPass
 		}
+		if missing.kind != missingPassword || envPass != "" || urlHasUser || (envUser != "" && envUser != prevUser) {
+			*missing = missingProfileEnv{}
+		}
+	}
+	if envSigV4Set && !envSigV4 {
+		res.AWSSigV4 = false
 	}
 
-	if v := firstNonEmpty(env("ES9S_CACERT"), env("ES_CACERT"), env("ELASTICSEARCH_CACERT"), env("OPENSEARCH_CACERT")); v != "" {
-		res.CACert = v
-	}
+	applyEnvAWSAndTLS(res, env)
+
 	if v := firstNonEmpty(env("ES9S_INSECURE"), env("ES_INSECURE"), env("ELASTICSEARCH_INSECURE"), env("OPENSEARCH_INSECURE")); v != "" {
 		parsed, err := parseBoolEnv(v)
 		if err != nil {
@@ -412,23 +831,53 @@ func applyEnvOverrides(res *Resolved, env func(string) string) error {
 	return nil
 }
 
-func applyFlagOverrides(res *Resolved, ov Overrides) error {
+func applyEnvAWSAndTLS(res *Resolved, env func(string) string) {
+	if v := firstNonEmpty(env("ES9S_AWS_REGION"), env("AWS_REGION"), env("AWS_DEFAULT_REGION")); v != "" {
+		res.AWSRegion = v
+	}
+	if v := strings.TrimSpace(env("ES9S_AWS_SERVICE")); v != "" {
+		res.AWSService = v
+	}
+	if v := strings.TrimSpace(env("ES9S_AWS_PROFILE")); v != "" {
+		res.AWSProfile = v
+		res.AWSProfilePinned = true
+	} else if v := strings.TrimSpace(env("AWS_PROFILE")); v != "" && !res.AWSProfilePinned {
+		res.AWSProfile = v
+	}
+	if v := firstNonEmpty(env("ES9S_CACERT"), env("ES_CACERT"), env("ELASTICSEARCH_CACERT"), env("OPENSEARCH_CACERT")); v != "" {
+		res.CACert = v
+	}
+	if v := strings.TrimSpace(env("ES9S_CERT")); v != "" {
+		res.Cert = v
+	}
+	if v := strings.TrimSpace(env("ES9S_KEY")); v != "" {
+		res.Key = v
+	}
+}
+
+func applyFlagOverrides(res *Resolved, ov Overrides, missing *missingProfileEnv) error {
 	hasBasicFlag := ov.UserSet || ov.PasswordSet || ov.User != "" || ov.Password != ""
 	hasAPIKeyFlag := ov.APIKeySet || ov.APIKey != ""
 	hasBearerFlag := ov.BearerSet || ov.Bearer != ""
+	hasSigV4Flag := ov.AWSSigV4Set && ov.AWSSigV4
 
 	authWays := 0
-	if hasBasicFlag {
-		authWays++
-	}
-	if hasAPIKeyFlag {
-		authWays++
-	}
-	if hasBearerFlag {
-		authWays++
+	for _, set := range []bool{hasBasicFlag, hasAPIKeyFlag, hasBearerFlag, hasSigV4Flag} {
+		if set {
+			authWays++
+		}
 	}
 	if authWays > 1 {
-		return exitcode.New(exitcode.BadRequest, "conflicting authentication flags: specify only one of --api-key, --bearer, or --user/--password", nil)
+		return exitcode.New(exitcode.BadRequest, "conflicting authentication flags: specify only one of --api-key, --bearer, --user/--password, or --aws-sigv4", nil)
+	}
+
+	if strings.TrimSpace(ov.CloudID) != "" {
+		cloudURL, err := ParseCloudID(ov.CloudID)
+		if err != nil {
+			return err
+		}
+		res.URL = cloudURL
+		res.CloudID = strings.TrimSpace(ov.CloudID)
 	}
 
 	var urlUser, urlPass string
@@ -439,16 +888,23 @@ func applyFlagOverrides(res *Resolved, ov Overrides) error {
 			return err
 		}
 		res.URL = cleanURL
+		res.CloudID = ""
 		urlUser, urlPass, urlHasUser = uUser, uPass, hasUser
 	}
 
 	switch {
+	case hasSigV4Flag:
+		clearAuth(res)
+		res.AWSSigV4 = true
+		*missing = missingProfileEnv{}
 	case hasAPIKeyFlag:
 		clearAuth(res)
 		res.APIKey = ov.APIKey
+		*missing = missingProfileEnv{}
 	case hasBearerFlag:
 		clearAuth(res)
 		res.Bearer = ov.Bearer
+		*missing = missingProfileEnv{}
 	case hasBasicFlag || urlHasUser:
 		prevUser, prevPass := res.User, res.Password
 		clearAuth(res)
@@ -468,10 +924,48 @@ func applyFlagOverrides(res *Resolved, ov Overrides) error {
 		if ov.PasswordSet || ov.Password != "" {
 			res.Password = ov.Password
 		}
+		if missing.kind != missingPassword || ov.PasswordSet || ov.Password != "" || urlHasUser || ((ov.UserSet || ov.User != "") && ov.User != prevUser) {
+			*missing = missingProfileEnv{}
+		}
+	}
+	if ov.AWSSigV4Set && !ov.AWSSigV4 {
+		res.AWSSigV4 = false
 	}
 
+	return applyNonAuthFlagOverrides(res, ov)
+}
+
+func applyNonAuthFlagOverrides(res *Resolved, ov Overrides) error {
+	if v := strings.TrimSpace(ov.AWSRegion); v != "" {
+		res.AWSRegion = v
+	}
+	if v := strings.TrimSpace(ov.AWSService); v != "" {
+		res.AWSService = v
+	}
+	if v := strings.TrimSpace(ov.AWSProfile); v != "" {
+		res.AWSProfile = v
+		res.AWSProfilePinned = true
+	}
 	if ov.CACert != "" {
 		res.CACert = ov.CACert
+	}
+	if v := strings.TrimSpace(ov.Cert); v != "" {
+		res.Cert = v
+	}
+	if v := strings.TrimSpace(ov.Key); v != "" {
+		res.Key = v
+	}
+	if len(ov.Headers) > 0 {
+		if res.Headers == nil {
+			res.Headers = make(map[string]string, len(ov.Headers))
+		}
+		for _, line := range ov.Headers {
+			name, val, err := ParseHeaderLine(line)
+			if err != nil {
+				return err
+			}
+			mergeHeaderCaseInsensitive(res.Headers, name, val)
+		}
 	}
 	if ov.InsecureSet {
 		res.Insecure = ov.Insecure
@@ -489,11 +983,138 @@ func applyFlagOverrides(res *Resolved, ov Overrides) error {
 	return nil
 }
 
+// InferAWSServiceAndRegion derives default AWS SigV4 service ("aoss" or "es") and
+// extracts region from *.es.amazonaws.com / *.aoss.amazonaws.com(.cn) URLs.
+func InferAWSServiceAndRegion(rawURL string) (service string, region string) {
+	service = "es"
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return service, ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(host, ".aoss.amazonaws.com") || strings.HasSuffix(host, ".aoss.amazonaws.com.cn") {
+		service = "aoss"
+	}
+	for _, suffix := range []string{
+		".es.amazonaws.com",
+		".aoss.amazonaws.com",
+		".es.amazonaws.com.cn",
+		".aoss.amazonaws.com.cn",
+	} {
+		if strings.HasSuffix(host, suffix) {
+			prefix := strings.TrimSuffix(host, suffix)
+			if dot := strings.LastIndexByte(prefix, '.'); dot > 0 && dot < len(prefix)-1 {
+				region = prefix[dot+1:]
+			}
+			break
+		}
+	}
+	return service, region
+}
+
+// ResolveAWSTarget populates missing AWSService and AWSRegion on res when AWSSigV4 is active.
+func ResolveAWSTarget(res *Resolved, env func(string) string) error {
+	if env == nil {
+		env = os.Getenv
+	}
+	inferredSvc, inferredReg := InferAWSServiceAndRegion(res.URL)
+	if strings.TrimSpace(res.AWSService) == "" {
+		res.AWSService = inferredSvc
+	}
+	if strings.TrimSpace(res.AWSRegion) == "" {
+		res.AWSRegion = firstNonEmpty(env("ES9S_AWS_REGION"), env("AWS_REGION"), env("AWS_DEFAULT_REGION"))
+	}
+	if strings.TrimSpace(res.AWSRegion) == "" {
+		res.AWSRegion = inferredReg
+	}
+	if strings.TrimSpace(res.AWSRegion) == "" {
+		cfgPath := strings.TrimSpace(env("AWS_CONFIG_FILE"))
+		if cfgPath == "" {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				cfgPath = filepath.Join(home, ".aws", "config")
+			}
+		}
+		profName := strings.TrimSpace(res.AWSProfile)
+		if profName == "" {
+			profName = strings.TrimSpace(env("AWS_PROFILE"))
+		}
+		if profName == "" {
+			profName = "default"
+		}
+		if cfgPath != "" {
+			res.AWSRegion = LookupAWSConfigRegion(cfgPath, profName)
+		}
+	}
+	if strings.TrimSpace(res.AWSRegion) == "" {
+		return exitcode.New(exitcode.BadRequest, "AWS SigV4 requires a region: specify --aws-region or set AWS_REGION", nil)
+	}
+	return nil
+}
+
+// LookupAWSConfigRegion reads the region setting for profileName from an ~/.aws/config INI file.
+func LookupAWSConfigRegion(configPath, profileName string) string {
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return ""
+	}
+	if profileName == "" {
+		profileName = "default"
+	}
+	inTarget := false
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			sec := strings.TrimSpace(line[1 : len(line)-1])
+			inTarget = matchesAWSConfigSection(sec, profileName)
+			continue
+		}
+		if !inTarget {
+			continue
+		}
+		k, v, ok := splitINIKV(line)
+		if ok && strings.EqualFold(k, "region") && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func matchesAWSConfigSection(sec, profileName string) bool {
+	if sec == profileName {
+		return true
+	}
+	fields := strings.Fields(sec)
+	return len(fields) == 2 && fields[0] == "profile" && fields[1] == profileName
+}
+
+func splitINIKV(line string) (string, string, bool) {
+	eq := strings.IndexByte(line, '=')
+	col := strings.IndexByte(line, ':')
+	sep := eq
+	if sep < 0 || (col >= 0 && col < sep) {
+		sep = col
+	}
+	if sep <= 0 {
+		return "", "", false
+	}
+	k := strings.TrimSpace(line[:sep])
+	v := strings.TrimSpace(line[sep+1:])
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		v = v[1 : len(v)-1]
+	}
+	return k, v, true
+}
+
 func clearAuth(res *Resolved) {
 	res.User = ""
 	res.Password = ""
 	res.APIKey = ""
 	res.Bearer = ""
+	res.AWSSigV4 = false
 }
 
 func unwrapURLError(err error) error {

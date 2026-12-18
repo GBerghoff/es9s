@@ -39,20 +39,78 @@ var forbiddenBaseSuffixes = []string{
 type Client struct {
 	baseURL           *url.URL
 	cfg               config.Resolved
+	awsCreds          *AWSCredentials
+	nowFunc           func() time.Time
 	httpClient        *http.Client
 	useClusterManager atomic.Bool
 }
 
-// New constructs a Client from resolved configuration.
-// TLS certificates are only read when the scheme is https and Insecure is false.
+// New constructs a Client from resolved configuration using os.Getenv for AWS SigV4 credential lookups.
+// TLS CA certificates are read when the scheme is https and Insecure is false;
+// mTLS client certificates are loaded whenever scheme is https.
 func New(cfg config.Resolved) (*Client, error) {
+	return NewWithEnv(cfg, os.Getenv)
+}
+
+// NewWithEnv constructs a Client using a custom environment lookup function for AWS SigV4 resolution.
+func NewWithEnv(cfg config.Resolved, env func(string) string) (*Client, error) {
+	if env == nil {
+		env = os.Getenv
+	}
 	if cfg.URL == "" {
 		cfg.URL = config.DefaultURL
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = config.DefaultTimeout
 	}
+	if (strings.TrimSpace(cfg.Cert) != "") != (strings.TrimSpace(cfg.Key) != "") {
+		return nil, exitcode.New(exitcode.BadRequest, "mTLS requires both --cert and --key to be set", nil)
+	}
+	for k, v := range cfg.Headers {
+		if err := config.ValidateHeader(strings.TrimSpace(k), strings.TrimSpace(v)); err != nil {
+			return nil, err
+		}
+	}
 
+	u, err := parseAndValidateBaseURL(&cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	var awsCreds *AWSCredentials
+	if cfg.AWSSigV4 {
+		if err := config.ResolveAWSTarget(&cfg, env); err != nil {
+			return nil, err
+		}
+		creds, cerr := resolveAWSCredentials(cfg, env)
+		if cerr != nil {
+			return nil, cerr
+		}
+		awsCreds = &creds
+	}
+
+	tr, err := buildHTTPTransport(u.Scheme, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	httpClient := &http.Client{
+		Timeout:   cfg.Timeout,
+		Transport: tr,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	return &Client{
+		baseURL:    u,
+		cfg:        cfg,
+		awsCreds:   awsCreds,
+		httpClient: httpClient,
+	}, nil
+}
+
+func parseAndValidateBaseURL(cfg *config.Resolved) (*url.URL, error) {
 	trimmedURL := strings.TrimSpace(cfg.URL)
 	if strings.ContainsAny(trimmedURL, "?#") {
 		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q: query parameters and # fragments are not allowed", redact.URL(trimmedURL)), nil)
@@ -75,7 +133,10 @@ func New(cfg config.Resolved) (*Client, error) {
 			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL path %q: cannot end with %q", redact.SanitizeInline(u.Path), suf), nil)
 		}
 	}
+	return u, nil
+}
 
+func buildHTTPTransport(scheme string, cfg config.Resolved) (*http.Transport, error) {
 	dialer := &net.Dialer{
 		Timeout:   min(5*time.Second, cfg.Timeout),
 		KeepAlive: 30 * time.Second,
@@ -91,7 +152,7 @@ func New(cfg config.Resolved) (*Client, error) {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
-	if strings.EqualFold(u.Scheme, "https") {
+	if strings.EqualFold(scheme, "https") {
 		//nolint:gosec // InsecureSkipVerify is explicitly controlled by user flag --insecure / ES_INSECURE.
 		tlsCfg := &tls.Config{
 			MinVersion:         tls.VersionTLS12,
@@ -108,22 +169,16 @@ func New(cfg config.Resolved) (*Client, error) {
 			}
 			tlsCfg.RootCAs = pool
 		}
+		if strings.TrimSpace(cfg.Cert) != "" && strings.TrimSpace(cfg.Key) != "" {
+			pair, kerr := tls.LoadX509KeyPair(strings.TrimSpace(cfg.Cert), strings.TrimSpace(cfg.Key))
+			if kerr != nil {
+				return nil, exitcode.New(exitcode.Connection, fmt.Sprintf("load client certificate (%s, %s)", cfg.Cert, cfg.Key), kerr)
+			}
+			tlsCfg.Certificates = []tls.Certificate{pair}
+		}
 		tr.TLSClientConfig = tlsCfg
 	}
-
-	httpClient := &http.Client{
-		Timeout:   cfg.Timeout,
-		Transport: tr,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-
-	return &Client{
-		baseURL:    u,
-		cfg:        cfg,
-		httpClient: httpClient,
-	}, nil
+	return tr, nil
 }
 
 // Close releases idle HTTP keep-alive connections held by this client.
@@ -149,7 +204,15 @@ func (c *Client) Timeout() time.Duration {
 }
 
 func (c *Client) hasConfiguredAuth() bool {
-	return c.cfg.APIKey != "" || c.cfg.Bearer != "" || c.cfg.User != "" || c.cfg.Password != ""
+	if c.cfg.AWSSigV4 || c.cfg.APIKey != "" || c.cfg.Bearer != "" || c.cfg.User != "" || c.cfg.Password != "" {
+		return true
+	}
+	for k := range c.cfg.Headers {
+		if strings.EqualFold(strings.TrimSpace(k), "Authorization") {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) buildURL(rawPath string) string {
@@ -203,8 +266,24 @@ func (c *Client) buildURL(rawPath string) string {
 	return u.String()
 }
 
-func (c *Client) applyAuth(req *http.Request) {
+func (c *Client) applyCustomHeaders(req *http.Request) {
+	for k, v := range c.cfg.Headers {
+		name := strings.TrimSpace(k)
+		if name == "" || strings.EqualFold(name, "Host") {
+			continue
+		}
+		req.Header.Set(name, strings.TrimSpace(v))
+	}
+}
+
+func (c *Client) applyAuth(req *http.Request, body []byte) {
 	switch {
+	case c.cfg.AWSSigV4 && c.awsCreds != nil:
+		now := time.Now()
+		if c.nowFunc != nil {
+			now = c.nowFunc()
+		}
+		signRequestSigV4(req, body, *c.awsCreds, c.cfg.AWSRegion, c.cfg.AWSService, now)
 	case c.cfg.APIKey != "":
 		key := strings.TrimSpace(c.cfg.APIKey)
 		if strings.Contains(key, ":") {
@@ -218,7 +297,8 @@ func (c *Client) applyAuth(req *http.Request) {
 	}
 }
 
-// Scrub redacts any configured password, API key, bearer token, or secret pattern from s.
+// Scrub redacts any configured password, API key, bearer token, AWS secret/token,
+// custom header value, or secret pattern from s.
 func (c *Client) Scrub(s string) string {
 	return c.scrub(s)
 }
@@ -227,7 +307,7 @@ func (c *Client) scrub(s string) string {
 	if c == nil {
 		return redact.ScrubSecrets(s)
 	}
-	secrets := make([]string, 0, 7)
+	secrets := make([]string, 0, 9+len(c.cfg.Headers)*2)
 	secrets = append(secrets, c.cfg.Password, c.cfg.APIKey, c.cfg.Bearer)
 	if trimmedKey := strings.TrimSpace(c.cfg.APIKey); trimmedKey != "" {
 		secrets = append(secrets, trimmedKey)
@@ -240,6 +320,12 @@ func (c *Client) scrub(s string) string {
 	}
 	if c.cfg.User != "" || c.cfg.Password != "" {
 		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(c.cfg.User+":"+c.cfg.Password)))
+	}
+	if c.awsCreds != nil {
+		secrets = append(secrets, c.awsCreds.SecretAccessKey, c.awsCreds.SessionToken)
+	}
+	for _, hv := range c.cfg.Headers {
+		secrets = append(secrets, hv, strings.TrimSpace(hv))
 	}
 	return redact.ScrubSecrets(s, secrets...)
 }
@@ -277,7 +363,8 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, b
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	c.applyAuth(req)
+	c.applyCustomHeaders(req)
+	c.applyAuth(req, body)
 
 	start := time.Now()
 	resp, err := c.httpClient.Do(req)
@@ -352,7 +439,7 @@ func (c *Client) mapHTTPError(status int, body []byte, rawPath string) error {
 	case status == http.StatusUnauthorized:
 		hint := ""
 		if !c.hasConfiguredAuth() {
-			hint = " (hint: pass -u/-p, --api-key, --bearer, or -P <profile>)"
+			hint = " (hint: pass -u/-p, --api-key, --bearer, --aws-sigv4, or -P <profile>)"
 		}
 		return exitcode.New(exitcode.Auth, fmt.Sprintf("authentication failed on %s (HTTP %d)%s%s", safePath, status, suffix, hint), nil)
 	case status == http.StatusForbidden:
