@@ -20,7 +20,49 @@ import (
 var (
 	breakerCacheMu sync.Mutex
 	breakerCache   = make(map[*client.Client][]client.CircuitBreakerStat)
+
+	lifecycleCacheMu sync.Mutex
+	lifecycleCache   = make(map[*client.Client][]client.LifecycleError)
 )
+
+func loadCachedLifecycle(c *client.Client) ([]client.LifecycleError, bool) {
+	lifecycleCacheMu.Lock()
+	defer lifecycleCacheMu.Unlock()
+	errs, ok := lifecycleCache[c]
+	if !ok {
+		return nil, false
+	}
+	cp := make([]client.LifecycleError, len(errs))
+	copy(cp, errs)
+	return cp, true
+}
+
+func storeCachedLifecycle(c *client.Client, errs []client.LifecycleError) {
+	lifecycleCacheMu.Lock()
+	defer lifecycleCacheMu.Unlock()
+	if len(lifecycleCache) >= 16 {
+		clear(lifecycleCache)
+	}
+	cp := make([]client.LifecycleError, len(errs))
+	copy(cp, errs)
+	lifecycleCache[c] = cp
+}
+
+func isUnsupportedOrForbiddenEndpointErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if client.IsHTTPForbidden(err) {
+		return true
+	}
+	msg := err.Error()
+	for _, code := range []string{"(HTTP 403)", "(HTTP 404)", "(HTTP 405)", "(HTTP 410)", "(HTTP 501)"} {
+		if strings.Contains(msg, code) {
+			return true
+		}
+	}
+	return false
+}
 
 func loadCachedBreakers(c *client.Client) ([]client.CircuitBreakerStat, bool) {
 	breakerCacheMu.Lock()
@@ -135,6 +177,42 @@ func (m Model) fetchClusterWithOptsCmd(opts fetchOptions) tea.Cmd {
 	}
 }
 
+func resolveClusterInfoForPoll(ctx context.Context, c *client.Client, cached *client.ClusterInfo) (*client.ClusterInfo, error) {
+	if cached != nil && cached.Flavor != "" {
+		return cached, nil
+	}
+	fetchedInfo, err := c.Info(ctx)
+	if err != nil {
+		if isUnsupportedOrForbiddenEndpointErr(err) {
+			return &client.ClusterInfo{Flavor: client.FlavorUnknown}, nil
+		}
+		return nil, err
+	}
+	return fetchedInfo, nil
+}
+
+func resolveClusterHealthForPoll(
+	ctx context.Context,
+	c *client.Client,
+	info *client.ClusterInfo,
+) (health *client.ClusterHealth, local bool, degraded bool, err error) {
+	h, hLocal, hErr := c.HealthResilient(ctx)
+	if hErr == nil {
+		return h, hLocal, false, nil
+	}
+	if isUnsupportedOrForbiddenEndpointErr(hErr) {
+		cName := ""
+		if info != nil {
+			cName = info.ClusterName
+		}
+		return &client.ClusterHealth{
+			ClusterName: cName,
+			Status:      "unknown",
+		}, false, true, nil
+	}
+	return nil, false, false, hErr
+}
+
 func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg {
 	start := time.Now()
 	if c == nil {
@@ -143,28 +221,19 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
 	defer cancel()
 
-	info := opts.cachedInfo
-	if info == nil || info.Flavor == "" {
-		fetchedInfo, err := c.Info(ctx)
-		if err != nil {
-			if client.IsHTTPForbidden(err) {
-				info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
-			} else {
-				return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), err: err}
-			}
-		} else {
-			info = fetchedInfo
-		}
+	info, err := resolveClusterInfoForPoll(ctx, c, opts.cachedInfo)
+	if err != nil {
+		return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), err: err}
 	}
 
-	health, healthLocal, err := c.HealthResilient(ctx)
+	health, healthLocal, healthUnavailable, err := resolveClusterHealthForPoll(ctx, c, info)
 	if err != nil {
 		return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), info: info, err: err}
 	}
 
 	// Always fetch shards if unassigned count changed from what prevShards reflected.
 	skipShards := opts.skipShards
-	if skipShards && countUnassignedInSlice(opts.prevShards) != health.UnassignedShards {
+	if skipShards && !healthUnavailable && countUnassignedInSlice(opts.prevShards) != health.UnassignedShards {
 		skipShards = false
 	}
 
@@ -191,23 +260,38 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 	cachedBreakers, haveCachedBreakers := loadCachedBreakers(c)
 	refreshBreakers := opts.forceFull || opts.seq <= 1 || opts.seq%3 == 0 || !haveCachedBreakers
 
-	wg.Add(6)
+	cachedLifecycle, haveCachedLifecycle := loadCachedLifecycle(c)
+	refreshLifecycle := opts.forceFull || opts.seq <= 1 || opts.seq%3 == 0 || !haveCachedLifecycle
+
+	wg.Add(5)
 	go func() { defer wg.Done(); indices, indicesLocal, indicesErr = c.CatIndicesResilient(ctx, "") }()
 	go func() { defer wg.Done(); nodes, nodesErr = c.CatNodes(ctx) }()
 	go func() { defer wg.Done(); tasks, tasksErr = c.CatTasks(ctx) }()
 	go func() { defer wg.Done(); aliases, aliasesErr = c.CatAliases(ctx, "") }()
 	go func() { defer wg.Done(); threadPools, threadPoolsErr = c.CatThreadPool(ctx, "") }()
-	go func() {
-		defer wg.Done()
-		lifecycleErrs, _ = c.LifecycleErrorsForFlavor(ctx, info.Flavor)
-	}()
+
+	if refreshLifecycle {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fetchedLC, lcErr := c.LifecycleErrorsForFlavor(ctx, info.Flavor)
+			if lcErr == nil || isIgnorableBreakerErr(lcErr) || isUnsupportedOrForbiddenEndpointErr(lcErr) {
+				storeCachedLifecycle(c, fetchedLC)
+				lifecycleErrs = fetchedLC
+			} else if haveCachedLifecycle {
+				lifecycleErrs = cachedLifecycle
+			}
+		}()
+	} else {
+		lifecycleErrs = cachedLifecycle
+	}
 
 	if refreshBreakers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			fetched, bErr := c.NodeBreakers(ctx)
-			if bErr == nil || isIgnorableBreakerErr(bErr) {
+			if bErr == nil || isIgnorableBreakerErr(bErr) || isUnsupportedOrForbiddenEndpointErr(bErr) {
 				storeCachedBreakers(c, fetched)
 				breakers = fetched
 			} else if haveCachedBreakers {
@@ -225,6 +309,10 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		go func() { defer wg.Done(); shards, shardsLocal, shardsErr = c.CatShardsResilient(ctx, "") }()
 	}
 	wg.Wait()
+
+	if healthUnavailable {
+		backfillDegradedHealth(health, nodes, nodesErr, shards, shardsErr)
+	}
 
 	if nodesErr == nil && shardsErr == nil {
 		shardCounts := client.CountShardsByNode(shards)
@@ -248,8 +336,9 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 
 	var rep *doctor.Report
 	var derr error
-	if usedLocalCache || (!opts.forceFull && opts.prevDoctor != nil && fp == opts.prevExplainFP && shardsErr == nil) {
-		// Master unreachable or unassigned topology unchanged: refresh diagnostics without firing 5 POST /_cluster/allocation/explain calls.
+	if healthUnavailable || usedLocalCache || (!opts.forceFull && opts.prevDoctor != nil && fp == opts.prevExplainFP && shardsErr == nil) {
+		// Master unreachable, serverless health unavailable, or unassigned topology unchanged:
+		// refresh diagnostics without firing 5 POST /_cluster/allocation/explain calls.
 		rep, derr = doctor.DiagnoseSnapshot(ctx, nil, snap)
 		if rep != nil && opts.prevDoctor != nil && fp == opts.prevExplainFP {
 			rep.Findings = mergeCachedExplainFindings(rep.Findings, opts.prevDoctor.Findings)
@@ -258,7 +347,11 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		rep, derr = doctor.DiagnoseSnapshot(ctx, c, snap)
 	}
 
-	partials := collectPartialWarnings(indicesErr, shardsErr, nodesErr, tasksErr, aliasesErr, threadPoolsErr)
+	var partials []string
+	if healthUnavailable {
+		partials = append(partials, "health unavailable")
+	}
+	partials = append(partials, collectPartialWarnings(indicesErr, shardsErr, nodesErr, tasksErr, aliasesErr, threadPoolsErr)...)
 	if usedLocalCache {
 		partials = append(partials, "local node state (master unreachable)")
 	}
@@ -289,10 +382,48 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 	}
 }
 
+func backfillDegradedHealth(
+	health *client.ClusterHealth,
+	nodes []client.NodeInfo,
+	nodesErr error,
+	shards []client.ShardInfo,
+	shardsErr error,
+) {
+	if health == nil {
+		return
+	}
+	if nodesErr == nil && len(nodes) > 0 {
+		health.NumberOfNodes = len(nodes)
+		dataCount := 0
+		for _, n := range nodes {
+			if isDataNodeRole(n.Role) {
+				dataCount++
+			}
+		}
+		health.NumberOfDataNodes = dataCount
+	}
+	if shardsErr == nil && len(shards) > 0 {
+		active, activePri, unassign := 0, 0, 0
+		for _, sh := range shards {
+			if isStartedShardState(sh.State) || sh.State == "RELOCATING" || strings.EqualFold(sh.State, "RELOCATING") {
+				active++
+				if sh.Primary {
+					activePri++
+				}
+			} else if isUnassignedShardState(sh.State) {
+				unassign++
+			}
+		}
+		health.ActiveShards = active
+		health.ActivePrimaryShards = activePri
+		health.UnassignedShards = unassign
+	}
+}
+
 func countUnassignedInSlice(shards []client.ShardInfo) int {
 	n := 0
 	for _, s := range shards {
-		if !strings.EqualFold(s.State, "STARTED") && !strings.EqualFold(s.State, "RELOCATING") {
+		if !isStartedShardState(s.State) && s.State != "RELOCATING" && !strings.EqualFold(s.State, "RELOCATING") {
 			n++
 		}
 	}

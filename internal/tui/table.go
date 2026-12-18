@@ -82,36 +82,59 @@ func (t *TableState) Clamp(rowCount, visibleRows int) {
 	}
 }
 
-// SyncRows locks selection onto SelectedKey if present after a sort or background refresh,
-// then clamps scroll offset cleanly.
-func (t *TableState) SyncRows(rows []TableRow, visibleRows int) {
-	if len(rows) == 0 {
+// SyncVirtual locks selection onto SelectedKey if present without allocating full TableRow slices.
+func (t *TableState) SyncVirtual(total, visibleRows int, keyAt func(int) string, findKey func(string) int) {
+	if total <= 0 {
 		t.Selected = 0
 		t.Offset = 0
 		return
 	}
 	if t.SelectedKey != "" {
-		for i, r := range rows {
-			if r.Key == t.SelectedKey {
-				t.Selected = i
-				t.Clamp(len(rows), visibleRows)
-				return
+		if t.Selected >= 0 && t.Selected < total && keyAt(t.Selected) == t.SelectedKey {
+			t.Clamp(total, visibleRows)
+			return
+		}
+		found := -1
+		if findKey != nil {
+			found = findKey(t.SelectedKey)
+		} else {
+			for i := 0; i < total; i++ {
+				if keyAt(i) == t.SelectedKey {
+					found = i
+					break
+				}
 			}
 		}
+		if found >= 0 && found < total {
+			t.Selected = found
+			t.Clamp(total, visibleRows)
+			return
+		}
 	}
-	t.Clamp(len(rows), visibleRows)
-	t.SelectedKey = rows[t.Selected].Key
+	t.Clamp(total, visibleRows)
+	t.SelectedKey = keyAt(t.Selected)
+}
+
+// MoveCount shifts selection by delta across total virtual rows without constructing TableRow stubs.
+func (t *TableState) MoveCount(delta, total, visibleRows int, keyAt func(int) string, findKey func(string) int) {
+	t.SyncVirtual(total, visibleRows, keyAt, findKey)
+	if total <= 0 {
+		return
+	}
+	t.Selected += delta
+	t.Clamp(total, visibleRows)
+	t.SelectedKey = keyAt(t.Selected)
+}
+
+// SyncRows locks selection onto SelectedKey if present after a sort or background refresh,
+// then clamps scroll offset cleanly.
+func (t *TableState) SyncRows(rows []TableRow, visibleRows int) {
+	t.SyncVirtual(len(rows), visibleRows, func(i int) string { return rows[i].Key }, nil)
 }
 
 // Move shifts selection by delta, updates SelectedKey, and keeps the selected row visible.
 func (t *TableState) Move(delta int, rows []TableRow, visibleRows int) {
-	t.SyncRows(rows, visibleRows)
-	if len(rows) == 0 {
-		return
-	}
-	t.Selected += delta
-	t.Clamp(len(rows), visibleRows)
-	t.SelectedKey = rows[t.Selected].Key
+	t.MoveCount(delta, len(rows), visibleRows, func(i int) string { return rows[i].Key }, nil)
 }
 
 func renderStyledTable(
@@ -122,12 +145,37 @@ func renderStyledTable(
 	emptyHint string,
 	st ui.Styles,
 ) []string {
+	return renderVirtualStyledTable(
+		cols,
+		len(rows),
+		func(i int) string { return rows[i].Key },
+		nil,
+		func(i int) TableRow { return rows[i] },
+		state,
+		width,
+		height,
+		emptyHint,
+		st,
+	)
+}
+
+func renderVirtualStyledTable(
+	cols []Column,
+	totalRows int,
+	keyAt func(int) string,
+	findKey func(string) int,
+	buildRow func(int) TableRow,
+	state *TableState,
+	width, height int,
+	emptyHint string,
+	st ui.Styles,
+) []string {
 	if width <= 0 || height <= 0 || len(cols) == 0 {
 		return nil
 	}
 
 	bodyHeight := max(1, height-1)
-	state.SyncRows(rows, bodyHeight)
+	state.SyncVirtual(totalRows, bodyHeight, keyAt, findKey)
 
 	// In color mode, use 1-space calm left margin (no "> " clutter polluting copy-paste);
 	// in NO_COLOR mode, reserve 2 cols so "> " marks the active row accessibly.
@@ -162,7 +210,7 @@ func renderStyledTable(
 		return out
 	}
 
-	if len(rows) == 0 {
+	if totalRows <= 0 {
 		msg := emptyHint
 		if msg == "" {
 			msg = "(no matching items)"
@@ -174,12 +222,10 @@ func renderStyledTable(
 		return out
 	}
 
-	end := min(len(rows), state.Offset+bodyHeight)
+	end := min(totalRows, state.Offset+bodyHeight)
 	for rIdx := state.Offset; rIdx < end; rIdx++ {
-		row := rows[rIdx]
-		selected := rIdx == state.Selected
-
-		if selected {
+		row := buildRow(rIdx)
+		if rIdx == state.Selected {
 			out = append(out, renderSelectedTableRow(cols, row, widths, width, marginW, st))
 		} else {
 			out = append(out, renderRestingTableRow(cols, row, widths, width, marginW, st))
@@ -350,43 +396,113 @@ func padPlainCell(val string, width int, rightAlign, truncMid bool) string {
 	return clipped + strings.Repeat(" ", pad)
 }
 
-// matchesFilter performs search-engineer friendly multi-token AND + !negation matching across fields.
-// For example, "/yellow checkout !kibana" requires both "yellow" AND "checkout" somewhere across the row's
-// fields while excluding any row containing "kibana".
-func matchesFilter(query string, fields ...string) bool {
+type compiledFilter struct {
+	empty bool
+	pos   []string
+	neg   []string
+}
+
+func compileFilter(query string) compiledFilter {
 	q := strings.TrimSpace(query)
 	if q == "" {
-		return true
+		return compiledFilter{empty: true}
 	}
 	tokens := strings.Fields(strings.ToLower(q))
 	if len(tokens) == 0 {
+		return compiledFilter{empty: true}
+	}
+	var cf compiledFilter
+	for _, tok := range tokens {
+		if (tok[0] == '!' || tok[0] == '-') && len(tok) > 1 {
+			cf.neg = append(cf.neg, tok[1:])
+		} else {
+			cf.pos = append(cf.pos, tok)
+		}
+	}
+	return cf
+}
+
+func (cf compiledFilter) matches(fields ...string) bool {
+	if cf.empty {
 		return true
 	}
-
-	lowerFields := make([]string, len(fields))
-	for i, f := range fields {
-		lowerFields[i] = strings.ToLower(f)
-	}
-
-	for _, tok := range tokens {
-		neg := false
-		if (strings.HasPrefix(tok, "!") || strings.HasPrefix(tok, "-")) && len(tok) > 1 {
-			neg = true
-			tok = tok[1:]
-		}
-		found := false
-		for _, lf := range lowerFields {
-			if strings.Contains(lf, tok) {
-				found = true
-				break
-			}
-		}
-		if neg && found {
+	for _, tok := range cf.neg {
+		if anyFieldContainsFold(fields, tok) {
 			return false
 		}
-		if !neg && !found {
+	}
+	for _, tok := range cf.pos {
+		if !anyFieldContainsFold(fields, tok) {
 			return false
 		}
 	}
 	return true
+}
+
+func anyFieldContainsFold(fields []string, lowerNeedle string) bool {
+	for _, f := range fields {
+		if containsFold(f, lowerNeedle) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// containsFold reports whether haystack contains lowerNeedle case-insensitively,
+// using a zero-allocation ASCII fast path when both strings are pure ASCII.
+func containsFold(haystack, lowerNeedle string) bool {
+	if lowerNeedle == "" {
+		return true
+	}
+	if len(haystack) < len(lowerNeedle) {
+		return false
+	}
+	if hasNonASCII(lowerNeedle) || hasNonASCII(haystack) {
+		return strings.Contains(strings.ToLower(haystack), lowerNeedle)
+	}
+	n0 := lowerNeedle[0]
+	nLen := len(lowerNeedle)
+	limit := len(haystack) - nLen
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != n0 {
+			continue
+		}
+		if equalFoldASCIIPrefix(haystack[i+1:], lowerNeedle[1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func equalFoldASCIIPrefix(hay, lowerNeedle string) bool {
+	for j := 0; j < len(lowerNeedle); j++ {
+		hc := hay[j]
+		if hc >= 'A' && hc <= 'Z' {
+			hc += 'a' - 'A'
+		}
+		if hc != lowerNeedle[j] {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesFilter performs search-engineer friendly multi-token AND + !negation matching across fields.
+// For example, "/yellow checkout !kibana" requires both "yellow" AND "checkout" somewhere across the row's
+// fields while excluding any row containing "kibana".
+func matchesFilter(query string, fields ...string) bool {
+	return compileFilter(query).matches(fields...)
 }
