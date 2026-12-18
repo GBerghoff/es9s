@@ -935,7 +935,7 @@ func testCompatServerlessPollingLifecycleThrottleAndNodeRoles(t *testing.T) {
 			_, _ = w.Write([]byte(`{"name":"n1","cluster_name":"lc","version":{"number":"8.17.0"}}`))
 		case "/_cluster/health":
 			_, _ = w.Write([]byte(`{"cluster_name":"lc","status":"green","number_of_nodes":1,"number_of_data_nodes":1}`))
-		case "/_ilm/explain":
+		case "/_all/_ilm/explain", "/_ilm/explain":
 			ilmHits.Add(1)
 			_, _ = w.Write([]byte(`{"indices":{}}`))
 		default:

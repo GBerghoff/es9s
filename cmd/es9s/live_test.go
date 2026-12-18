@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
 )
@@ -154,6 +155,7 @@ func verifyLiveSnapshotsDiffAndPipe(t *testing.T, cfgPath, liveURL, wantFlavor s
 		if code != 0 || !strings.Contains(out, "payments-api") {
 			t.Fatalf("query --esql failed (code=%d):\n%s", code, out)
 		}
+		assertLiveILMErrorDetected(t, cfgPath, liveURL)
 	case "opensearch":
 		out, _, code = runTestCLI(cfgPath, false, "query", "--url", liveURL, "--ppl", "source=payments-2026 | stats count() by service", "--json")
 		if code != 0 || !strings.Contains(out, "payments-api") {
@@ -163,4 +165,18 @@ func verifyLiveSnapshotsDiffAndPipe(t *testing.T, cfgPath, liveURL, wantFlavor s
 			t.Fatalf("expected OpenSearch --esql error to suggest --ppl, got code=%d err=%q", esqlCode, errOut)
 		}
 	}
+}
+
+func assertLiveILMErrorDetected(t *testing.T, cfgPath, liveURL string) {
+	t.Helper()
+	var lastOut string
+	for range 8 {
+		out, _, _ := runTestCLI(cfgPath, false, "doctor", "--url", liveURL, "--json")
+		lastOut = out
+		if strings.Contains(out, "ILM_POLICY_ERROR") && strings.Contains(out, "ilm-broken-2026") {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("expected live es9s doctor to report ILM_POLICY_ERROR on ilm-broken-2026:\n%s", lastOut)
 }
