@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -226,39 +227,49 @@ func (m Model) filteredSchemaFields() []render.FieldMapping {
 }
 
 func (m *Model) insertSchemaFieldIntoQuery(f render.FieldMapping, asClause bool) {
+	rawPath := redact.SanitizeInline(f.Path)
+	cleanType := strings.TrimSpace(redact.SanitizeInline(f.Type))
 	if !asClause {
 		// Bare Enter inserts the exact selected field path without rewriting text -> .keyword!
 		if m.queryMode == QueryModeREST {
-			m.restBodyBuf.InsertText(f.Path)
+			m.restBodyBuf.InsertText(rawPath)
 		} else {
-			m.queryBuf.InsertText(f.Path)
+			m.queryBuf.InsertText(rawPath)
 		}
 		m.queryPane = QPaneEditor
 		m.queryEditing = true
 		return
 	}
 
-	// Filter clause ('f') prefers exact .keyword subfield on text+keyword fields.
-	path := f.Path
-	for _, sf := range f.Subfields {
-		if strings.HasPrefix(sf, "keyword:") && f.Type == "text" {
-			path = f.Path + ".keyword"
-			break
+	// Filter clause ('f') prefers exact .keyword subfield on text / match_only_text fields.
+	path := rawPath
+	if cleanType == "text" || cleanType == "match_only_text" {
+		for _, sf := range f.Subfields {
+			if strings.HasPrefix(sf, "keyword:") {
+				path = rawPath + ".keyword"
+				break
+			}
 		}
 	}
 
 	switch m.queryMode {
 	case QueryModeDSL:
+		var leaf map[string]any
+		if cleanType == "semantic_text" {
+			leaf = map[string]any{"semantic": map[string]any{"field": path, "query": ""}}
+		} else {
+			leaf = map[string]any{"term": map[string]any{path: ""}}
+		}
 		var inner map[string]any
 		if f.NestedParent != "" {
 			inner = map[string]any{
 				"nested": map[string]any{
-					"path":  f.NestedParent,
-					"query": map[string]any{"term": map[string]any{path: ""}},
+					"path":  redact.SanitizeInline(f.NestedParent),
+					"query": leaf,
 				},
 			}
 		} else {
-			inner = map[string]any{"term": map[string]any{path: ""}}
+			inner = leaf
 		}
 		cur := strings.TrimSpace(m.queryBuf.Text())
 		if cur == "" || cur == strings.TrimSpace(defaultDSLTemplate) {
@@ -339,18 +350,25 @@ func (m Model) launchExternalEditorCmd() tea.Cmd {
 		}
 	}
 
-	f, err := os.CreateTemp("", "es9s-query-*"+ext)
+	tmpDir, err := os.MkdirTemp("", "es9s-edit-*")
 	if err != nil {
+		return func() tea.Msg {
+			return editorFinishedMsg{err: fmt.Errorf("create private editor temp dir: %w", err)}
+		}
+	}
+	tmpPath := filepath.Join(tmpDir, "query"+ext)
+	//nolint:gosec // tmpPath is inside our newly created 0700 private directory.
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
 		return func() tea.Msg {
 			return editorFinishedMsg{err: fmt.Errorf("create temp query file: %w", err)}
 		}
 	}
-	tmpPath := f.Name()
-	_ = os.Chmod(tmpPath, 0o600)
 	_, werr := f.WriteString(content)
 	_ = f.Close()
 	if werr != nil {
-		_ = os.Remove(tmpPath)
+		_ = os.RemoveAll(tmpDir)
 		return func() tea.Msg {
 			return editorFinishedMsg{err: fmt.Errorf("write temp query file: %w", werr)}
 		}
@@ -529,10 +547,142 @@ func (m Model) runSearchWorkbenchCmd(index, input string, mode QueryMode) tea.Cm
 	}
 }
 
+func isMissingPipeEndpoint(res *client.RawResponse) bool {
+	if res == nil {
+		return false
+	}
+	switch res.StatusCode {
+	case 404, 405, 501:
+		return true
+	case 400:
+		lower := strings.ToLower(string(res.Body))
+		return strings.Contains(lower, "no handler found") ||
+			strings.Contains(lower, "incorrect http method") ||
+			strings.Contains(lower, "unrecognized") ||
+			strings.Contains(lower, "invalid action")
+	default:
+		return false
+	}
+}
+
+func executePipeRequestWithFallback(
+	ctx context.Context,
+	c *client.Client,
+	flavor client.Flavor,
+	payload []byte,
+) (*client.RawResponse, string, error) {
+	pplPaths := []string{"/_plugins/_ppl", "/_opendistro/_ppl", "/_ppl"}
+
+	if flavor == client.FlavorElasticsearch {
+		reqPath := "/_query?format=json"
+		res, err := c.RawRequest(ctx, "POST", reqPath, payload)
+		return res, reqPath, err
+	}
+
+	if flavor == client.FlavorUnknown {
+		esPath := "/_query?format=json"
+		firstRes, firstErr := c.RawRequest(ctx, "POST", esPath, payload)
+		if firstErr == nil || firstRes == nil ||
+			(firstRes.StatusCode != 400 && firstRes.StatusCode != 404 && firstRes.StatusCode != 405 && firstRes.StatusCode != 501) {
+			return firstRes, esPath, firstErr
+		}
+		for _, pPath := range pplPaths {
+			res, err := c.RawRequest(ctx, "POST", pPath, payload)
+			if err == nil || !isMissingPipeEndpoint(res) {
+				return res, pPath, err
+			}
+		}
+		return firstRes, esPath, firstErr
+	}
+
+	// OpenSearch PPL endpoint evolution: /_plugins/_ppl -> /_opendistro/_ppl -> /_ppl
+	var firstRes *client.RawResponse
+	var firstPath string
+	var firstErr error
+	for i, pPath := range pplPaths {
+		res, err := c.RawRequest(ctx, "POST", pPath, payload)
+		if i == 0 {
+			firstRes, firstPath, firstErr = res, pPath, err
+		}
+		if err == nil || !isMissingPipeEndpoint(res) {
+			return res, pPath, err
+		}
+	}
+	return firstRes, firstPath, firstErr
+}
+
+func extractEmbeddedPipeError(errVal any) string {
+	switch v := errVal.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(v)
+	case bool:
+		if v {
+			return "pipe query error"
+		}
+		return ""
+	case map[string]any:
+		reason, _ := v["reason"].(string)
+		details, _ := v["details"].(string)
+		message, _ := v["message"].(string)
+		typ, _ := v["type"].(string)
+		reason = strings.TrimSpace(reason)
+		details = strings.TrimSpace(details)
+		message = strings.TrimSpace(message)
+		typ = strings.TrimSpace(typ)
+		switch {
+		case reason != "" && details != "" && !strings.Contains(reason, details):
+			return reason + " (" + details + ")"
+		case reason != "":
+			return reason
+		case details != "":
+			return details
+		case message != "":
+			return message
+		case typ != "":
+			return typ
+		default:
+			if len(v) > 0 {
+				b, _ := json.Marshal(v)
+				return string(b)
+			}
+		}
+	}
+	return ""
+}
+
+func inspectPipeResponseMeta(raw []byte) (embeddedStatus int, embeddedErr string, isPartial bool, shardsFailed int) {
+	var meta struct {
+		Status    int  `json:"status"`
+		Error     any  `json:"error"`
+		IsPartial bool `json:"is_partial"`
+		TimedOut  bool `json:"timed_out"`
+		Shards    *struct {
+			Total  int `json:"total"`
+			Failed int `json:"failed"`
+		} `json:"_shards"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(raw)))
+	dec.UseNumber()
+	if err := dec.Decode(&meta); err != nil {
+		return 0, "", false, 0
+	}
+	failed := 0
+	if meta.Shards != nil && meta.Shards.Failed > 0 {
+		failed = meta.Shards.Failed
+	}
+	return meta.Status, extractEmbeddedPipeError(meta.Error), meta.IsPartial || meta.TimedOut, failed
+}
+
 func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 	c := m.client
 	gen := m.profileGen
-	isOS := m.isOpenSearch()
+	flavor := client.FlavorUnknown
+	if m.info != nil && m.info.Flavor != "" {
+		flavor = m.info.Flavor
+	}
+	dialect := m.pipeDialectName()
 
 	return func() tea.Msg {
 		if c == nil {
@@ -541,12 +691,8 @@ func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
 		defer cancel()
 
-		reqPath := "/_query?format=json"
-		if isOS {
-			reqPath = "/_plugins/_ppl"
-		}
 		payload, _ := json.Marshal(map[string]string{"query": pipeQuery})
-		res, err := c.RawRequest(ctx, "POST", reqPath, payload)
+		res, reqPath, err := executePipeRequestWithFallback(ctx, c, flavor, payload)
 		if err != nil {
 			var errBody []byte
 			status := 0
@@ -568,13 +714,56 @@ func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 			}
 		}
 
-		cols, rows := parseTabularPipeResponse(res.Body)
-		env := fmt.Sprintf("HTTP %d · %dms · %d rows × %d cols", res.StatusCode, res.DurationMs, len(rows), len(cols))
+		embStatus, embErr, isPartial, shardsFailed := inspectPipeResponseMeta(res.Body)
+		if embErr != "" || embStatus >= 400 {
+			if embErr == "" {
+				embErr = fmt.Sprintf("pipe query failed with embedded status %d", embStatus)
+			}
+			statusTag := res.StatusCode
+			if embStatus >= 400 {
+				statusTag = embStatus
+			}
+			safeBody := []byte(c.Scrub(string(res.Body)))
+			return queryResultMsg{
+				profileGen:   gen,
+				mode:         QueryModePipe,
+				envelope:     fmt.Sprintf("PIPE ERROR (%d) · %dms · %s", statusTag, res.DurationMs, reqPath),
+				envelopeTone: ToneFail,
+				errBody:      safeBody,
+				err:          errors.New(redact.SanitizeInline(c.Scrub(embErr))),
+			}
+		}
+
+		tabRes, tabErr := render.ParseTabularResult(dialect, res.Body, false, 0)
+		if tabErr != nil {
+			safeBody := []byte(c.Scrub(string(res.Body)))
+			return queryResultMsg{
+				profileGen:   gen,
+				mode:         QueryModePipe,
+				envelope:     fmt.Sprintf("PIPE ERROR · %dms · %s", res.DurationMs, reqPath),
+				envelopeTone: ToneFail,
+				errBody:      safeBody,
+				err:          errors.New(redact.SanitizeInline(c.Scrub(tabErr.Error()))),
+			}
+		}
+
+		cols, rows := tabularResultToPipeStrings(tabRes)
+		tone := TonePass
+		flags := ""
+		if shardsFailed > 0 {
+			tone = ToneWarn
+			flags += fmt.Sprintf(" · ▲ %d SHARD FAILURES", shardsFailed)
+		}
+		if isPartial {
+			tone = ToneWarn
+			flags += " · ▲ PARTIAL"
+		}
+		env := fmt.Sprintf("HTTP %d · %dms · %d rows × %d cols%s", res.StatusCode, res.DurationMs, len(rows), len(cols), flags)
 		return queryResultMsg{
 			profileGen:   gen,
 			mode:         QueryModePipe,
 			envelope:     env,
-			envelopeTone: TonePass,
+			envelopeTone: tone,
 			rawBytes:     res.Body,
 			pipeCols:     cols,
 			pipeRows:     rows,
@@ -631,40 +820,16 @@ func (m Model) runRestWorkbenchCmd(method, reqPath, body string, wasWrite bool) 
 	}
 }
 
-func parseTabularPipeResponse(raw []byte) ([]string, [][]string) {
-	var payload struct {
-		Columns []struct {
-			Name string `json:"name"`
-			Type string `json:"type"`
-		} `json:"columns"`
-		Values [][]any `json:"values"`
-		Schema []struct {
-			Name string `json:"name"`
-			Type string `json:"type"`
-		} `json:"schema"`
-		Datarows [][]any `json:"datarows"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&payload); err != nil {
+func tabularResultToPipeStrings(tr *render.TabularResult) ([]string, [][]string) {
+	if tr == nil || len(tr.Columns) == 0 {
 		return nil, nil
 	}
-
-	colDefs := payload.Columns
-	rowVals := payload.Values
-	if len(colDefs) == 0 && len(payload.Schema) > 0 {
-		colDefs = payload.Schema
-		rowVals = payload.Datarows
-	}
-	if len(colDefs) == 0 {
-		return nil, nil
-	}
-	cols := make([]string, len(colDefs))
-	for i, c := range colDefs {
+	cols := make([]string, len(tr.Columns))
+	for i, c := range tr.Columns {
 		cols[i] = redact.SanitizeInline(c.Name)
 	}
-	rows := make([][]string, len(rowVals))
-	for rIdx, rv := range rowVals {
+	rows := make([][]string, len(tr.Rows))
+	for rIdx, rv := range tr.Rows {
 		cells := make([]string, len(cols))
 		for cIdx := range cols {
 			if cIdx < len(rv) {
@@ -1380,30 +1545,40 @@ func (m Model) renderQuerySchemaRail(width, height int) []string {
 }
 
 func compactSchemaTypeBadge(f render.FieldMapping) string {
-	if f.NestedParent != "" || f.Type == "nested" {
+	t := strings.TrimSpace(redact.SanitizeInline(f.Type))
+	if f.NestedParent != "" || t == "nested" {
 		return "nest!"
 	}
-	t := f.Type
 	switch {
 	case t == "keyword":
 		return "kw"
-	case t == "text":
+	case t == "constant_keyword":
+		return "ckw"
+	case t == "text" || t == "match_only_text":
 		for _, sf := range f.Subfields {
 			if strings.HasPrefix(sf, "keyword:") {
 				return "txt+kw"
 			}
 		}
 		return "txt"
-	case t == "integer" || t == "long" || t == "short":
+	case t == "semantic_text":
+		return "sem"
+	case t == "flattened" || t == "flat_object":
+		return "flat"
+	case t == "rank_feature" || t == "rank_features":
+		return "rank"
+	case t == "integer" || t == "long" || t == "short" || t == "byte" || t == "unsigned_long":
 		return "int"
-	case t == "float" || t == "double" || t == "half_float":
+	case t == "float" || t == "double" || t == "half_float" || t == "scaled_float":
 		return "flt"
 	case strings.HasPrefix(t, "dense_vector[") || strings.HasPrefix(t, "knn_vector["):
 		start := strings.IndexByte(t, '[')
 		end := strings.IndexByte(t, ']')
-		if start > 0 && end > start {
+		if start > 0 && end > start+1 {
 			return "v" + t[start+1:end]
 		}
+		return "vec"
+	case t == "dense_vector" || t == "knn_vector" || t == "sparse_vector":
 		return "vec"
 	default:
 		return render.Truncate(t, 6)
@@ -1579,8 +1754,7 @@ func (m Model) renderQueryResultsBody(width, height int) []string {
 			out = append(out, render.Truncate(hdr, width))
 			return padLinesToHeight(out, height)
 		}
-		clamped := wrapOrClampLines(m.queryHitDetailLines, width, activeMatch, st)
-		body := sliceLinesFixed(clamped, m.queryRespScroll, remH-1)
+		body := sliceAndClampLines(m.queryHitDetailLines, m.queryRespScroll, remH-1, width, activeMatch, st)
 		out = append(out, render.Truncate(hdr, width))
 		out = append(out, body...)
 		return padLinesToHeight(out, height)
@@ -1598,14 +1772,12 @@ func (m Model) renderQueryResultsBody(width, height int) []string {
 	case ResultViewAggs:
 		if m.querySearchResp != nil && len(m.querySearchResp.Aggregations) > 0 {
 			lines := m.activeQueryTextLines()
-			clamped := wrapOrClampLines(lines, width, activeMatch, st)
-			out = append(out, sliceLinesFixed(clamped, m.queryRespScroll, remH)...)
+			out = append(out, sliceAndClampLines(lines, m.queryRespScroll, remH, width, activeMatch, st)...)
 			return padLinesToHeight(out, height)
 		}
 	}
 
-	clamped := wrapOrClampLines(m.queryOutput, width, activeMatch, st)
-	out = append(out, sliceLinesFixed(clamped, m.queryRespScroll, remH)...)
+	out = append(out, sliceAndClampLines(m.queryOutput, m.queryRespScroll, remH, width, activeMatch, st)...)
 	return padLinesToHeight(out, height)
 }
 

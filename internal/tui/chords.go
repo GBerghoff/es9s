@@ -66,9 +66,13 @@ func appendYankOpt(opts *[]YankOption, k rune, label, payload string) {
 	}
 }
 
+func safeTaskPathID(taskID string) string {
+	return url.PathEscape(strings.TrimSpace(redact.SanitizeInline(taskID)))
+}
+
 func (m Model) inspectorOrFallbackJSON(fallback any) string {
 	if m.inspectorOpen && m.inspectorRawJSON != "" {
-		return m.inspectorRawJSON
+		return redact.SanitizeTerminal(m.inspectorRawJSON)
 	}
 	if fallback == nil {
 		return ""
@@ -99,17 +103,19 @@ func (m Model) buildYankOptions() []YankOption {
 
 func (m Model) buildTriageYankOptions() []YankOption {
 	var opts []YankOption
+	s := redact.SanitizeInline
 	items := m.buildTriageItems()
 	if len(items) > 0 {
 		ts := m.tableStates[ViewTriage]
 		sel := min(max(0, ts.Selected), len(items)-1)
 		it := items[sel]
-		appendYankOpt(&opts, 'y', "finding subject ("+render.TruncateMiddle(it.Subject, 20)+")", it.Subject)
-		appendYankOpt(&opts, 'f', "recommended fix command", it.Fix)
-		appendYankOpt(&opts, 's', "1-line incident summary", fmt.Sprintf("[%s %s] %s — %s (%s)", m.clusterLabelPlain(), m.healthStatusUpper(), it.Subject, it.Summary, it.Impact))
+		cleanSubj := s(it.Subject)
+		appendYankOpt(&opts, 'y', "finding subject ("+render.TruncateMiddle(cleanSubj, 20)+")", cleanSubj)
+		appendYankOpt(&opts, 'f', "recommended fix command", s(it.Fix))
+		appendYankOpt(&opts, 's', "1-line incident summary", fmt.Sprintf("[%s %s] %s — %s (%s)", m.clusterLabelPlain(), m.healthStatusUpper(), cleanSubj, s(it.Summary), s(it.Impact)))
 	}
 	if m.inspectorOpen && m.inspectorRawJSON != "" {
-		appendYankOpt(&opts, 'j', "open inspector payload", m.inspectorRawJSON)
+		appendYankOpt(&opts, 'j', "open inspector payload", redact.SanitizeTerminal(m.inspectorRawJSON))
 	} else if m.doctorRep != nil {
 		appendYankOpt(&opts, 'j', "full triage report JSON", marshalPrettySafe(m.doctorRep))
 	}
@@ -125,16 +131,22 @@ func (m Model) buildNodeYankOptions() []YankOption {
 	}
 	s := redact.SanitizeInline
 	np := m.nodePressure[n.Name]
-	appendYankOpt(&opts, 'y', "node name ("+render.TruncateMiddle(s(n.Name), 22)+")", n.Name)
-	appendYankOpt(&opts, 'i', "node IP ("+s(n.IP)+")", n.IP)
+	cleanName := s(n.Name)
+	cleanIP := s(n.IP)
+	appendYankOpt(&opts, 'y', "node name ("+render.TruncateMiddle(cleanName, 22)+")", cleanName)
+	appendYankOpt(&opts, 'i', "node IP ("+cleanIP+")", cleanIP)
 	lbl := "node telemetry JSON"
 	if m.inspectorOpen && m.inspectorRawJSON != "" {
 		lbl = "open inspector payload"
 	}
 	appendYankOpt(&opts, 'j', lbl, m.inspectorOrFallbackJSON(n))
-	appendYankOpt(&opts, 'e', "es9s nodes CLI command", fmt.Sprintf("es9s nodes --node %s --thread-pools --hot-threads", shellQuoteSafe(n.Name)))
+	nodeFlag := "--node " + shellQuoteSafe(n.Name)
+	if strings.HasPrefix(cleanName, "-") {
+		nodeFlag = "--node=" + shellQuoteSafe(n.Name)
+	}
+	appendYankOpt(&opts, 'e', "es9s nodes CLI command", fmt.Sprintf("es9s nodes %s --thread-pools --hot-threads", nodeFlag))
 	appendYankOpt(&opts, 's', "1-line node pressure summary", fmt.Sprintf("[%s] %s (%s) heap %.0f%% disk %.1f%% cpu %.0f%% rej +%.0f/s",
-		m.clusterLabelPlain(), s(n.Name), s(n.IP), n.HeapPercent, n.DiskUsedPercent, n.CPUPercent, np.TotalRejPerSec))
+		m.clusterLabelPlain(), cleanName, cleanIP, n.HeapPercent, n.DiskUsedPercent, n.CPUPercent, np.TotalRejPerSec))
 	return opts
 }
 
@@ -145,9 +157,11 @@ func (m Model) buildIndexYankOptions() []YankOption {
 		return nil
 	}
 	s := redact.SanitizeInline
-	appendYankOpt(&opts, 'y', "index name ("+render.TruncateMiddle(s(idx.Index), 22)+")", idx.Index)
+	cleanIdx := s(idx.Index)
+	appendYankOpt(&opts, 'y', "index name ("+render.TruncateMiddle(cleanIdx, 22)+")", cleanIdx)
 	if al := m.primaryAliasForIndex(idx.Index); al != "" {
-		appendYankOpt(&opts, 'a', "alias ("+s(al)+")", al)
+		cleanAl := s(al)
+		appendYankOpt(&opts, 'a', "alias ("+cleanAl+")", cleanAl)
 	}
 	lbl := "index metadata JSON"
 	if m.inspectorOpen && m.inspectorRawJSON != "" {
@@ -156,7 +170,11 @@ func (m Model) buildIndexYankOptions() []YankOption {
 	appendYankOpt(&opts, 'j', lbl, m.inspectorOrFallbackJSON(idx))
 	seg, _ := doctor.SafeIndexTarget(idx.Index)
 	appendYankOpt(&opts, 'c', "redacted curl _mapping", m.formatSafeCurl("GET", "/"+seg+"/_mapping", ""))
-	appendYankOpt(&opts, 'e', "es9s inspect CLI command", fmt.Sprintf("es9s inspect %s --mappings", shellQuoteSafe(idx.Index)))
+	inspectCLI := fmt.Sprintf("es9s inspect %s --mappings", shellQuoteSafe(idx.Index))
+	if strings.HasPrefix(cleanIdx, "-") {
+		inspectCLI = fmt.Sprintf("es9s inspect --mappings -- %s", shellQuoteSafe(idx.Index))
+	}
+	appendYankOpt(&opts, 'e', "es9s inspect CLI command", inspectCLI)
 	return opts
 }
 
@@ -167,8 +185,10 @@ func (m Model) buildAliasYankOptions() []YankOption {
 		return nil
 	}
 	s := redact.SanitizeInline
-	appendYankOpt(&opts, 'y', "alias name ("+render.TruncateMiddle(s(al.Alias), 22)+")", al.Alias)
-	appendYankOpt(&opts, 'i', "target index ("+render.TruncateMiddle(s(al.Index), 20)+")", al.Index)
+	cleanAlias := s(al.Alias)
+	cleanIndex := s(al.Index)
+	appendYankOpt(&opts, 'y', "alias name ("+render.TruncateMiddle(cleanAlias, 22)+")", cleanAlias)
+	appendYankOpt(&opts, 'i', "target index ("+render.TruncateMiddle(cleanIndex, 20)+")", cleanIndex)
 	lbl := "alias entry JSON"
 	if m.inspectorOpen && m.inspectorRawJSON != "" {
 		lbl = "open inspector JSON"
@@ -176,7 +196,11 @@ func (m Model) buildAliasYankOptions() []YankOption {
 	appendYankOpt(&opts, 'j', lbl, m.inspectorOrFallbackJSON(al))
 	seg, _ := doctor.SafeIndexTarget(al.Alias)
 	appendYankOpt(&opts, 'c', "redacted curl _alias", m.formatSafeCurl("GET", "/_alias/"+seg, ""))
-	appendYankOpt(&opts, 'e', "es9s aliases CLI command", fmt.Sprintf("es9s aliases %s", shellQuoteSafe(al.Alias)))
+	aliasCLI := fmt.Sprintf("es9s aliases %s", shellQuoteSafe(al.Alias))
+	if strings.HasPrefix(cleanAlias, "-") {
+		aliasCLI = fmt.Sprintf("es9s aliases -- %s", shellQuoteSafe(al.Alias))
+	}
+	appendYankOpt(&opts, 'e', "es9s aliases CLI command", aliasCLI)
 	return opts
 }
 
@@ -187,9 +211,10 @@ func (m Model) buildShardYankOptions() []YankOption {
 		return nil
 	}
 	s := redact.SanitizeInline
-	id := fmt.Sprintf("%s[%d%s]", sh.Index, sh.Shard, sh.PriRep)
-	appendYankOpt(&opts, 'y', "shard ID ("+render.TruncateMiddle(s(id), 22)+")", id)
-	appendYankOpt(&opts, 'i', "index name", sh.Index)
+	cleanIdx := s(sh.Index)
+	id := s(fmt.Sprintf("%s[%d%s]", cleanIdx, sh.Shard, s(sh.PriRep)))
+	appendYankOpt(&opts, 'y', "shard ID ("+render.TruncateMiddle(id, 22)+")", id)
+	appendYankOpt(&opts, 'i', "index name", cleanIdx)
 	lbl := "shard entry JSON"
 	if m.inspectorOpen && m.inspectorRawJSON != "" {
 		lbl = "allocation explain JSON"
@@ -201,7 +226,11 @@ func (m Model) buildShardYankOptions() []YankOption {
 	if sh.Primary {
 		priFlag = " --primary"
 	}
-	appendYankOpt(&opts, 'e', "es9s explain CLI command", fmt.Sprintf("es9s explain --index %s --shard %d%s", shellQuoteSafe(sh.Index), sh.Shard, priFlag))
+	idxFlag := "--index " + shellQuoteSafe(sh.Index)
+	if strings.HasPrefix(cleanIdx, "-") {
+		idxFlag = "--index=" + shellQuoteSafe(sh.Index)
+	}
+	appendYankOpt(&opts, 'e', "es9s explain CLI command", fmt.Sprintf("es9s explain %s --shard %d%s", idxFlag, sh.Shard, priFlag))
 	return opts
 }
 
@@ -212,13 +241,16 @@ func (m Model) buildTaskYankOptions() []YankOption {
 		return nil
 	}
 	s := redact.SanitizeInline
-	appendYankOpt(&opts, 'y', "full task ID ("+render.TruncateMiddle(s(tk.TaskID), 22)+")", tk.TaskID)
-	appendYankOpt(&opts, 'n', "node name ("+s(tk.Node)+")", tk.Node)
+	cleanTaskID := s(tk.TaskID)
+	cleanNode := s(tk.Node)
+	escapedTaskID := safeTaskPathID(tk.TaskID)
+	appendYankOpt(&opts, 'y', "full task ID ("+render.TruncateMiddle(cleanTaskID, 22)+")", cleanTaskID)
+	appendYankOpt(&opts, 'n', "node name ("+cleanNode+")", cleanNode)
 	appendYankOpt(&opts, 'j', "task detail JSON", marshalPrettySafe(tk))
-	appendYankOpt(&opts, 'c', "redacted curl _cancel task", m.formatSafeCurl("POST", "/_tasks/"+tk.TaskID+"/_cancel", ""))
-	appendYankOpt(&opts, 'e', "es9s cancel task CLI command", fmt.Sprintf("es9s req POST '/_tasks/%s/_cancel' --allow-write", s(tk.TaskID)))
+	appendYankOpt(&opts, 'c', "redacted curl _cancel task", m.formatSafeCurl("POST", "/_tasks/"+escapedTaskID+"/_cancel", ""))
+	appendYankOpt(&opts, 'e', "es9s cancel task CLI command", fmt.Sprintf("es9s req POST '/_tasks/%s/_cancel' --allow-write", escapedTaskID))
 	appendYankOpt(&opts, 's', "1-line runaway task summary", fmt.Sprintf("[%s] task %s on %s running %s (%s)",
-		m.clusterLabelPlain(), s(tk.TaskID), s(tk.Node), s(tk.RunningTime), s(tk.Action)))
+		m.clusterLabelPlain(), cleanTaskID, cleanNode, s(tk.RunningTime), s(tk.Action)))
 	return opts
 }
 
@@ -237,16 +269,66 @@ func (m Model) buildQueryYankOptions() []YankOption {
 	return opts
 }
 
-func (m Model) appendQueryRESTYankOptions(opts *[]YankOption) {
-	method := strings.ToUpper(strings.TrimSpace(m.methodInput.Text()))
-	if method == "" {
-		method = "GET"
+func normalizeHTTPMethod(method string) string {
+	mStr := strings.ToUpper(strings.TrimSpace(redact.SanitizeInline(method)))
+	if mStr == "" || !isASCIIUpperAlpha(mStr) {
+		return "GET"
 	}
-	rawPath := strings.TrimSpace(m.pathInput.Text())
-	safePath := m.scrubForDisk(redact.URL(rawPath))
-	safeBody := m.scrubForDisk(strings.TrimSpace(m.restBodyBuf.Text()))
+	return mStr
+}
 
-	appendYankOpt(opts, 'y', "REST path ("+redact.SanitizeInline(safePath)+")", safePath)
+func isASCIIUpperAlpha(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeAWSToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func sanitizeCurlHeaderName(name string) string {
+	clean := redact.SanitizeInline(strings.TrimSpace(name))
+	var b strings.Builder
+	b.Grow(len(clean))
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' {
+			b.WriteByte(c)
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return "X-Custom-Header"
+	}
+	return out
+}
+
+func (m Model) appendQueryRESTYankOptions(opts *[]YankOption) {
+	method := normalizeHTTPMethod(m.methodInput.Text())
+	rawPath := strings.TrimSpace(m.pathInput.Text())
+	safePath := redact.SanitizeInline(m.scrubForDisk(redact.URL(rawPath)))
+	safeBody := redact.SanitizeTerminal(m.scrubForDisk(strings.TrimSpace(m.restBodyBuf.Text())))
+
+	appendYankOpt(opts, 'y', "REST path ("+safePath+")", safePath)
 	if safeBody != "" {
 		appendYankOpt(opts, 'q', "request body", safeBody)
 		if mini := minifyJSONString(safeBody); mini != "" {
@@ -254,19 +336,34 @@ func (m Model) appendQueryRESTYankOptions(opts *[]YankOption) {
 		}
 	}
 	appendYankOpt(opts, 'c', "redacted curl command", m.formatSafeCurl(method, safePath, safeBody))
-	cli := fmt.Sprintf("es9s req %s %s", method, shellQuoteSafe(safePath))
+	var cliFlags []string
 	if client.CheckWriteGuard(method, rawPath, false) != nil {
-		cli += " --allow-write"
+		cliFlags = append(cliFlags, "--allow-write")
 	}
 	if safeBody != "" {
-		cli += " -d " + shellQuoteSafe(minifyOrRaw(safeBody))
+		cliFlags = append(cliFlags, "-d "+shellQuoteSafe(minifyOrRaw(safeBody)))
+	}
+	var cli string
+	if strings.HasPrefix(safePath, "-") {
+		prefix := "es9s req"
+		if len(cliFlags) > 0 {
+			prefix += " " + strings.Join(cliFlags, " ")
+		}
+		cli = fmt.Sprintf("%s -- %s %s", prefix, method, shellQuoteSafe(safePath))
+	} else {
+		cli = fmt.Sprintf("es9s req %s %s", method, shellQuoteSafe(safePath))
+		if len(cliFlags) > 0 {
+			cli += " " + strings.Join(cliFlags, " ")
+		}
 	}
 	appendYankOpt(opts, 'e', "es9s req CLI command", cli)
-	appendYankOpt(opts, 's', "1-line request summary", fmt.Sprintf("[%s] %s %s", m.clusterLabelPlain(), method, redact.SanitizeInline(safePath)))
+	appendYankOpt(opts, 's', "1-line request summary", fmt.Sprintf("[%s] %s %s", m.clusterLabelPlain(), method, safePath))
 }
 
 func (m Model) appendQuerySearchYankOptions(opts *[]YankOption, target string) {
-	qText := m.scrubForDisk(strings.TrimSpace(m.queryBuf.Text()))
+	s := redact.SanitizeInline
+	cleanTarget := s(target)
+	qText := redact.SanitizeTerminal(m.scrubForDisk(strings.TrimSpace(m.queryBuf.Text())))
 	appendYankOpt(opts, 'y', "query text", qText)
 	if strings.HasPrefix(qText, "{") {
 		if mini := minifyJSONString(qText); mini != "" {
@@ -277,7 +374,8 @@ func (m Model) appendQuerySearchYankOptions(opts *[]YankOption, target string) {
 	origIdx := m.selectedFilteredHitIndex()
 	if m.querySearchResp != nil && origIdx >= 0 && origIdx < len(m.querySearchResp.Hits) {
 		hit := m.querySearchResp.Hits[origIdx]
-		appendYankOpt(opts, 'i', "selected hit _id ("+redact.SanitizeInline(hit.ID)+")", hit.ID)
+		cleanHitID := s(hit.ID)
+		appendYankOpt(opts, 'i', "selected hit _id ("+cleanHitID+")", cleanHitID)
 		appendYankOpt(opts, 's', "selected hit _source JSON", marshalPrettySafe(render.CompactSearchHits([]client.SearchHit{hit})[0].Source))
 	}
 
@@ -287,57 +385,78 @@ func (m Model) appendQuerySearchYankOptions(opts *[]YankOption, target string) {
 			reqPath = "/_plugins/_ppl"
 		}
 		wrapped, _ := json.Marshal(map[string]string{"query": qText})
-		appendYankOpt(opts, 'c', "redacted curl "+m.pipeDialectName(), m.formatSafeCurl("POST", reqPath, string(wrapped)))
-		appendYankOpt(opts, 'e', "es9s req "+m.pipeDialectName()+" CLI command", fmt.Sprintf("es9s req POST %s -d %s", reqPath, shellQuoteSafe(string(wrapped))))
+		safeWrapped := string(redact.EscapeJSONControls(wrapped))
+		appendYankOpt(opts, 'c', "redacted curl "+m.pipeDialectName(), m.formatSafeCurl("POST", reqPath, safeWrapped))
+		appendYankOpt(opts, 'e', "es9s req "+m.pipeDialectName()+" CLI command", fmt.Sprintf("es9s req POST %s -d %s", reqPath, shellQuoteSafe(safeWrapped)))
 		return
 	}
 
 	seg, _ := doctor.SafeIndexTarget(target)
 	if strings.HasPrefix(qText, "{") {
 		appendYankOpt(opts, 'c', "redacted curl _search", m.formatSafeCurl("POST", "/"+seg+"/_search", minifyOrRaw(qText)))
-		appendYankOpt(opts, 'e', "es9s query CLI command", fmt.Sprintf("es9s query %s -d %s", shellQuoteSafe(target), shellQuoteSafe(minifyOrRaw(qText))))
+		dArg := shellQuoteSafe(minifyOrRaw(qText))
+		queryCLI := fmt.Sprintf("es9s query %s -d %s", shellQuoteSafe(target), dArg)
+		if strings.HasPrefix(cleanTarget, "-") {
+			queryCLI = fmt.Sprintf("es9s query -d %s -- %s", dArg, shellQuoteSafe(target))
+		}
+		appendYankOpt(opts, 'e', "es9s query CLI command", queryCLI)
 	} else {
 		escapedQ := url.QueryEscape(qText)
 		appendYankOpt(opts, 'c', "redacted curl _search?q=", m.formatSafeCurl("GET", fmt.Sprintf("/%s/_search?q=%s", seg, escapedQ), ""))
-		appendYankOpt(opts, 'e', "es9s query CLI command", fmt.Sprintf("es9s query %s -q %s", shellQuoteSafe(target), shellQuoteSafe(qText)))
+		qFlag := "-q " + shellQuoteSafe(qText)
+		if strings.HasPrefix(s(qText), "-") {
+			qFlag = "-q=" + shellQuoteSafe(qText)
+		}
+		queryCLI := fmt.Sprintf("es9s query %s %s", shellQuoteSafe(target), qFlag)
+		if strings.HasPrefix(cleanTarget, "-") {
+			queryCLI = fmt.Sprintf("es9s query %s -- %s", qFlag, shellQuoteSafe(target))
+		}
+		appendYankOpt(opts, 'e', "es9s query CLI command", queryCLI)
 	}
+}
+
+func formatSafeYankRawBytes(raw []byte) (string, bool) {
+	var pretty bytes.Buffer
+	if json.Indent(&pretty, raw, "", "  ") == nil {
+		escaped := redact.EscapeJSONControls(pretty.Bytes())
+		return redact.SanitizeTerminal(string(escaped)), true
+	}
+	escaped := redact.EscapeJSONControls(raw)
+	return redact.SanitizeTerminal(string(escaped)), false
 }
 
 func (m Model) appendQueryResultYankOptions(opts *[]YankOption) {
 	if m.inspectorOpen && m.inspectorTab == InspCustom && m.inspectorRawJSON != "" {
-		appendYankOpt(opts, 'j', "open inspector JSON", m.inspectorRawJSON)
+		appendYankOpt(opts, 'j', "open inspector JSON", redact.SanitizeTerminal(m.inspectorRawJSON))
 		return
 	}
 	if m.queryHitDetailOpen && m.queryHitDetailIdx >= 0 {
 		appendYankOpt(opts, 'j', "selected single hit JSON", m.singleHitJSONForIndex(m.queryHitDetailIdx))
 		if len(m.queryRawBytes) > 0 {
-			var pretty bytes.Buffer
-			if json.Indent(&pretty, m.queryRawBytes, "", "  ") == nil {
-				appendYankOpt(opts, 'r', "full multi-hit response JSON", pretty.String())
+			if formatted, isJSON := formatSafeYankRawBytes(m.queryRawBytes); isJSON {
+				appendYankOpt(opts, 'r', "full multi-hit response JSON", formatted)
 			}
 		}
 		return
 	}
 	if len(m.queryRawBytes) > 0 {
-		var pretty bytes.Buffer
-		if json.Indent(&pretty, m.queryRawBytes, "", "  ") == nil {
-			appendYankOpt(opts, 'j', "full response JSON", pretty.String())
+		formatted, isJSON := formatSafeYankRawBytes(m.queryRawBytes)
+		if isJSON {
+			appendYankOpt(opts, 'j', "full response JSON", formatted)
 		} else {
-			appendYankOpt(opts, 'j', "full response body", string(m.queryRawBytes))
+			appendYankOpt(opts, 'j', "full response body", formatted)
 		}
 	}
 }
 
 func (m Model) formatSafeCurl(method, reqPath, body string) string {
-	mStr := strings.ToUpper(strings.TrimSpace(method))
-	if mStr == "" {
-		mStr = "GET"
-	}
+	mStr := normalizeHTTPMethod(method)
 	pStr := strings.TrimSpace(reqPath)
 	if !strings.HasPrefix(pStr, "/") {
 		pStr = "/" + pStr
 	}
-	pStr = m.scrubForDisk(redact.URL(pStr))
+	pStr = redact.SanitizeInline(m.scrubForDisk(redact.URL(pStr)))
+	pStr = strings.ReplaceAll(pStr, "'", "%27")
 
 	baseURL := "$ES_URL"
 	var flags []string
@@ -345,7 +464,8 @@ func (m Model) formatSafeCurl(method, reqPath, body string) string {
 	if m.client != nil {
 		cfg := m.client.Config()
 		if cfg.URL != "" {
-			baseURL = strings.TrimRight(redact.URL(cfg.URL), "/")
+			baseURL = redact.SanitizeInline(strings.TrimRight(redact.URL(cfg.URL), "/"))
+			baseURL = strings.ReplaceAll(baseURL, "'", "%27")
 		}
 		if cfg.Insecure {
 			flags = append(flags, "-k")
@@ -355,13 +475,15 @@ func (m Model) formatSafeCurl(method, reqPath, body string) string {
 		}
 		switch {
 		case cfg.AWSSigV4:
-			region := sanitizeCurlDoubleQuoted(cfg.AWSRegion)
-			if region == "" {
-				region = "$AWS_REGION"
+			rawRegion := strings.TrimSpace(redact.SanitizeInline(cfg.AWSRegion))
+			region := "$AWS_REGION"
+			if rawRegion != "" && isSafeAWSToken(rawRegion) {
+				region = rawRegion
 			}
-			service := sanitizeCurlDoubleQuoted(cfg.AWSService)
-			if service == "" {
-				service = "es"
+			rawService := strings.TrimSpace(redact.SanitizeInline(cfg.AWSService))
+			service := "es"
+			if rawService != "" && isSafeAWSToken(rawService) {
+				service = rawService
 			}
 			flags = append(flags,
 				fmt.Sprintf(`--aws-sigv4 "aws:amz:%s:%s"`, region, service),
@@ -381,25 +503,20 @@ func (m Model) formatSafeCurl(method, reqPath, body string) string {
 			}
 			sort.Strings(hdrKeys)
 			for _, k := range hdrKeys {
-				flags = append(flags, fmt.Sprintf(`-H "%s: $ES_HEADER_%s"`, sanitizeCurlDoubleQuoted(k), headerEnvVarSuffix(k)))
+				safeHdrName := sanitizeCurlHeaderName(k)
+				flags = append(flags, fmt.Sprintf(`-H "%s: $ES_HEADER_%s"`, safeHdrName, headerEnvVarSuffix(safeHdrName)))
 			}
 		}
 	}
 	if mStr != "GET" {
 		flags = append(flags, "-X "+mStr)
 	}
-	safeBody := m.scrubForDisk(strings.TrimSpace(body))
+	safeBody := redact.SanitizeTerminal(m.scrubForDisk(strings.TrimSpace(body)))
 	if safeBody != "" {
 		flags = append(flags, "-H 'Content-Type: application/json'")
 		flags = append(flags, "-d "+shellQuoteSafe(safeBody))
 	}
 	return fmt.Sprintf("curl %s %s", strings.Join(flags, " "), shellQuoteSafe(baseURL+pStr))
-}
-
-func sanitizeCurlDoubleQuoted(s string) string {
-	clean := redact.SanitizeInline(strings.TrimSpace(s))
-	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`")
-	return replacer.Replace(clean)
 }
 
 func headerEnvVarSuffix(name string) string {
@@ -425,22 +542,31 @@ func headerEnvVarSuffix(name string) string {
 }
 
 func shellQuoteSafe(s string) string {
+	return shellQuoteSafeForOS(s, runtime.GOOS)
+}
+
+func shellQuoteSafeForOS(s, goos string) string {
 	clean := redact.SanitizeInline(s)
 	if clean == "" {
 		return "''"
 	}
-	safe := true
-	for i := 0; i < len(clean); i++ {
-		c := clean[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '.' || c == '-' || c == '/' || c == ':' {
-			continue
+	safe := clean[0] != '-'
+	if safe {
+		for i := 0; i < len(clean); i++ {
+			c := clean[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+				c == '_' || c == '.' || c == '-' || c == '/' || c == ':' {
+				continue
+			}
+			safe = false
+			break
 		}
-		safe = false
-		break
 	}
 	if safe {
 		return clean
+	}
+	if goos == "windows" {
+		return "'" + strings.ReplaceAll(clean, "'", "''") + "'"
 	}
 	return "'" + strings.ReplaceAll(clean, "'", `'\''`) + "'"
 }
@@ -450,7 +576,7 @@ func minifyJSONString(s string) string {
 	if err := json.Compact(&buf, []byte(s)); err != nil {
 		return ""
 	}
-	return buf.String()
+	return redact.SanitizeTerminal(string(redact.EscapeJSONControls(buf.Bytes())))
 }
 
 func minifyOrRaw(s string) string {
@@ -581,8 +707,8 @@ func (m Model) filteredPaletteItems() []PaletteItem {
 	items = append(items, basePaletteItems...)
 	for _, p := range m.profileList {
 		items = append(items, PaletteItem{
-			Command: "ctx " + p.Name,
-			Desc:    "Switch profile to " + p.URL + " ([RO])",
+			Command: "ctx " + redact.SanitizeInline(p.Name),
+			Desc:    "Switch profile to " + redact.SanitizeInline(p.URL) + " ([RO])",
 			Hotkey:  "",
 		})
 	}
