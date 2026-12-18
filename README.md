@@ -75,16 +75,16 @@ fix:     Set replicas to 0 for single-node clusters: es9s req PUT /payments-2026
 | `es9s inspect <index>` | Show summary, flattened `--mappings`, `--settings`, and `--sample N` docs (`0` skips search; `--raw` keeps vectors) |
 | `es9s query [index]` | Search via Lucene (`-q`), JSON DSL (`-d`, `@file`, `-`), ES\|QL (`--esql`), or OpenSearch PPL (`--ppl`), with `--size`, `--sort`, `--fields`, `--raw` |
 | `es9s req <METHOD> <PATH>` | Send a REST request (`-d`, `--compact` to collapse vector arrays); mutating requests blocked unless `--allow-write` is set |
-| `es9s diff <left> <right>` | Compare field mappings, analyzers, vector dims, and settings across indices or profiles (`staging:idx prod:idx`) |
+| `es9s diff <left> <right>` | Compare field mappings, analyzers, vector dims, and settings across indices, profiles (`staging:idx prod:idx`), or cluster URLs (`--mappings-only`, `--settings-only`, `--left-profile`/`--right-profile`, `--left-url`/`--right-url`, `--ccs`, `--exit-zero`) |
 | `es9s snapshots [repo]` | List snapshot repositories and recent/failed snapshots (`--failed`, `--limit`) |
-| `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add --use`, `use`, `rm`; supports zero-plaintext `--api-key-env` / `--password-env`) |
+| `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add --use`, `use`, `rm`; supports env-backed `--api-key-env`, `--password-env`, and `--bearer-env`) |
 | `es9s completion <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`) with dynamic `-P` profile completion |
 
 Global flags: `-P`/`--profile`, `--url`, `--cloud-id`, `-u`/`--user`, `-p`/`--password` (`--password-stdin`), `--api-key` (`--api-key-stdin`), `--bearer` (`--bearer-stdin`), `--aws-sigv4` (`--aws-region`, `--aws-service`, `--aws-profile`), `--cacert`, `--cert`/`--key`, `-H`/`--header`, `-k`/`--insecure`, `--timeout`, `--config`, `--allow-write`, `--short` (`-s`), `--json`, `--text`, `--no-color`. Stdout switches to JSON automatically when piped unless `--text` or `--short` is passed.
 
 ### Connection Precedence & Exit Codes
 
-Precedence: `CLI flags > environment variables > selected/active profile > http://localhost:9200`. Overriding `--url` or `ES*_URL` to a different host without `-P` does not inherit credentials from `active_profile`.
+Precedence: `CLI flags > environment variables > selected/active profile > http://localhost:9200`. Overriding `--url`, `--cloud-id`, `ES*_URL`, or `*_CLOUD_ID` to a different origin without `-P` does not inherit credentials from `active_profile`.
 
 Supported environment variables:
 - `ES9S_URL`, `ES_URL`, `ELASTICSEARCH_URL`, `OPENSEARCH_URL`
@@ -94,14 +94,14 @@ Supported environment variables:
 - `ES9S_BEARER_TOKEN`, `ES_BEARER_TOKEN`, `ELASTICSEARCH_BEARER_TOKEN`, `OPENSEARCH_BEARER_TOKEN`
 - `ES9S_CACERT`, `ES_CACERT`, `ELASTICSEARCH_CACERT`, `OPENSEARCH_CACERT`, `ES9S_CERT`, `ES9S_KEY`
 - `ES9S_CLOUD_ID`, `ELASTIC_CLOUD_ID`
-- `ES9S_AWS_SIGV4`, `ES9S_AWS_REGION`, `ES9S_AWS_SERVICE`, `ES9S_AWS_PROFILE` (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`)
+- `ES9S_AWS_SIGV4`, `ES9S_AWS_REGION`, `ES9S_AWS_SERVICE`, `ES9S_AWS_PROFILE` (`AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`)
 - `ES9S_INSECURE`, `ES_INSECURE`, `ELASTICSEARCH_INSECURE`, `OPENSEARCH_INSECURE`
 - `ES9S_PROFILE`, `ES9S_CONFIG`, `ES9S_TIMEOUT`, `XDG_CONFIG_HOME`, `NO_COLOR`
 
 | Code | Meaning |
 |------|---------|
 | `0` | Green cluster (`doctor`) or command succeeded |
-| `1` | Yellow cluster or warning threshold (`doctor`) |
+| `1` | Yellow cluster or warning finding (`doctor`), or schema/setting differences detected (`diff` without `--exit-zero`) |
 | `2` | Red cluster, critical finding (`doctor`), or HTTP 5xx |
 | `3` | Connection, timeout, TLS, redirect (3xx), or 32 MiB response limit |
 | `4` | Authentication or authorization failure (HTTP 401 or 403) |

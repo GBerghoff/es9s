@@ -6,24 +6,27 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write # For cosign keyless signing
+  contents: read
 
 jobs:
   goreleaser:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write # For Cosign keyless OIDC signing
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@v4
 
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@v0

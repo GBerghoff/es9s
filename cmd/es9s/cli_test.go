@@ -753,3 +753,181 @@ func TestCLIShellCompletionsAndDynamicProfiles(t *testing.T) {
 		t.Fatalf("unexpected 'profile use' arg completion output (code=%d):\n%s", code, subCompOut)
 	}
 }
+
+func TestCLIStdinCollisionsAndPowerShellHints(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	srv := newCLIMockServer(mockCLIServerOpts{flavor: "elasticsearch", status: "green"})
+	defer srv.Close()
+
+	// Stdin secret flags combined with '-', '@-' on --esql, --ppl, or -d fail immediately without draining stdin.
+	collisionCases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"query", "--esql", "-", "--api-key-stdin", "--url", srv.URL}, "cannot combine --api-key-stdin with stdin query/body ('-')"},
+		{[]string{"query", "--esql", "@-", "--api-key-stdin", "--url", srv.URL}, "cannot combine --api-key-stdin with stdin query/body ('-')"},
+		{[]string{"query", "--ppl", "-", "--bearer-stdin", "--url", srv.URL}, "cannot combine --bearer-stdin with stdin query/body ('-')"},
+		{[]string{"query", "app-logs", "-d", "-", "--password-stdin", "--url", srv.URL}, "cannot combine --password-stdin with stdin query/body ('-')"},
+		{[]string{"req", "POST", "/_query", "-d", "@-", "--api-key-stdin", "--url", srv.URL}, "cannot combine --api-key-stdin with stdin query/body ('-')"},
+	}
+	for _, tc := range collisionCases {
+		inReader := strings.NewReader("FROM logs-* | LIMIT 5\n")
+		var outBuf, errBuf bytes.Buffer
+		rt := &cliRuntime{
+			stdin:  inReader,
+			stdout: &outBuf,
+			stderr: &errBuf,
+			env:    func(string) string { return "" },
+			isTTY:  func(any) bool { return false },
+		}
+		err := executeCLI(rt, append([]string{"--config", cfgPath}, tc.args...))
+		if exitcode.CodeOf(err) != exitcode.BadRequest || err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("args=%v: expected exit 5 containing %q, got err=%v", tc.args, tc.want, err)
+		}
+		if inReader.Len() != len("FROM logs-* | LIMIT 5\n") {
+			t.Fatalf("args=%v: stdin was drained before collision check (%d bytes remaining)", tc.args, inReader.Len())
+		}
+	}
+
+	// Windows PowerShell 5.1 quote-stripped -d hint on both query and req.
+	_, errOut, code := runTestCLI(cfgPath, false, "query", "app-logs", "-d", "{query:{match_all:{}}}", "--url", srv.URL)
+	if code != exitcode.BadRequest || !strings.Contains(errOut, "Windows PowerShell 5.1 strips double quotes") {
+		t.Fatalf("expected PowerShell quote hint on query -d, got code=%d err=%q", code, errOut)
+	}
+	_, errOut, code = runTestCLI(cfgPath, false, "req", "POST", "/_query", "-d", "{query:FROM app-logs}", "--url", srv.URL)
+	if code != exitcode.BadRequest || !strings.Contains(errOut, "Windows PowerShell 5.1 strips double quotes") {
+		t.Fatalf("expected PowerShell quote hint on req -d, got code=%d err=%q", code, errOut)
+	}
+	// Read-only guard still takes precedence over quote-stripped body on disallowed DELETE.
+	_, errOut, code = runTestCLI(cfgPath, false, "req", "DELETE", "/app-logs", "-d", "{query:1}", "--url", srv.URL)
+	if code != exitcode.BadRequest || !strings.Contains(errOut, "read-only mode blocked") {
+		t.Fatalf("expected read-only guard error on DELETE, got code=%d err=%q", code, errOut)
+	}
+}
+
+func TestCLIESQLVersionHintAndPPLEmbeddedStatus(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	t.Run("ESQL unsupported cluster appends version hint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"invalid_index_name_exception","reason":"Invalid index name [_query], must not start with '_'"}}`))
+		}))
+		defer srv.Close()
+
+		_, errOut, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--esql", "FROM logs-* | LIMIT 5")
+		if code != exitcode.BadRequest || !strings.Contains(errOut, "ES|QL requires Elasticsearch 8.11+; on OpenSearch use --ppl") {
+			t.Fatalf("expected ES|QL version hint, got code=%d err=%q", code, errOut)
+		}
+	})
+
+	t.Run("PPL embedded 500 exits 2 with query failed prefix", func(t *testing.T) {
+		statusToSend := 500
+		reasonToSend := "There was internal problem at backend"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"type":   "RuntimeException",
+					"reason": reasonToSend,
+				},
+				"status": statusToSend,
+			})
+		}))
+		defer srv.Close()
+
+		_, errOut, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-*")
+		if code != exitcode.Critical || !strings.Contains(errOut, "ppl query failed:") || !strings.Contains(errOut, reasonToSend) {
+			t.Fatalf("expected exit 2 with 'ppl query failed', got code=%d err=%q", code, errOut)
+		}
+
+		statusToSend = 400
+		reasonToSend = "field [foo] not found"
+		_, errOut, code = runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-* | fields foo")
+		if code != exitcode.BadRequest || !strings.Contains(errOut, "ppl query failed:") || !strings.Contains(errOut, reasonToSend) {
+			t.Fatalf("expected exit 5 with 'ppl query failed', got code=%d err=%q", code, errOut)
+		}
+	})
+}
+
+func TestCLIServerlessUnhealthyAndMultiIndexInspect(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/_cat/indices/payments-*"):
+			_, _ = w.Write([]byte(`[
+				{"health":"green","status":"open","index":"payments-2025","pri":"1","rep":"1","docs.count":"100","docs.deleted":"2","store.size":"4096","pri.store.size":"2048"},
+				{"health":"yellow","status":"open","index":"payments-2026","pri":"2","rep":"1","docs.count":"250","docs.deleted":"5","store.size":"8192","pri.store.size":"4096"}
+			]`))
+		case strings.HasPrefix(r.URL.Path, "/_cat/indices"):
+			_, _ = w.Write([]byte(`[
+				{"health":"","status":"open","index":"serverless-events","pri":"1","rep":"0","docs.count":"42","docs.deleted":"0","store.size":"2048"},
+				{"health":"","status":"open","index":".serverless-system","pri":"1","rep":"0","docs.count":"5","docs.deleted":"0","store.size":"512"},
+				{"health":"green","status":"open","index":"healthy-idx","pri":"1","rep":"0","docs.count":"10","docs.deleted":"0","store.size":"1024"},
+				{"health":"","status":"close","index":"closed-idx","pri":"1","rep":"0","docs.count":"0","docs.deleted":"0","store.size":"0"}
+			]`))
+		case r.URL.Path == "/payments-*/_mapping":
+			_, _ = w.Write([]byte(`{
+				"payments-2025":{"mappings":{"properties":{"items":{"type":"nested","properties":{"sku":{"type":"keyword"}}}}}},
+				"payments-2026":{"mappings":{"properties":{"items":{"type":"nested","properties":{"sku":{"type":"keyword"}}}}}}
+			}`))
+		case r.URL.Path == "/payments-*/_settings":
+			_, _ = w.Write([]byte(`{
+				"payments-2025":{"settings":{"index":{"number_of_shards":"1"}}},
+				"payments-2026":{"settings":{"index":{"number_of_shards":"2"}}}
+			}`))
+		case strings.HasSuffix(r.URL.Path, "/_search"):
+			_, _ = w.Write([]byte(`{"took":1,"hits":{"total":{"value":350,"relation":"eq"},"hits":[{"_index":"payments-2026","_id":"1","_source":{"items":[{"sku":"ABC"}]}}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Serverless indices with empty health are NOT treated as unhealthy, nor trigger hidden .system warnings.
+	out, errOut, code := runTestCLI(cfgPath, false, "indices", "--unhealthy", "--url", srv.URL)
+	if code != exitcode.OK || errOut != "" || strings.TrimSpace(out) != "[]" {
+		t.Fatalf("expected 0 unhealthy indices and empty stderr on Serverless indices, got code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// Multi-index inspect aggregates summary across matched backing indices and keeps warnings empty on clean nested schema.
+	inspOut, _, code := runTestCLI(cfgPath, false, "inspect", "payments-*", "--sample", "1", "--url", srv.URL)
+	if code != exitcode.OK {
+		t.Fatalf("multi-index inspect failed: code=%d out=%s", code, inspOut)
+	}
+	var parsed struct {
+		Summary *struct {
+			Index         string `json:"index"`
+			Health        string `json:"health"`
+			Status        string `json:"status"`
+			Pri           int    `json:"pri"`
+			Rep           int    `json:"rep"`
+			DocsCount     int64  `json:"docs_count"`
+			DocsDeleted   int64  `json:"docs_deleted"`
+			StoreBytes    int64  `json:"store_bytes"`
+			PriStoreBytes int64  `json:"pri_store_bytes"`
+		} `json:"summary"`
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal([]byte(inspOut), &parsed); err != nil {
+		t.Fatalf("unmarshal multi-index inspect JSON: %v\n%s", err, inspOut)
+	}
+	if parsed.Summary == nil ||
+		parsed.Summary.Index != "payments-* (2 indices)" ||
+		parsed.Summary.Health != "yellow" ||
+		parsed.Summary.Status != "open" ||
+		parsed.Summary.Pri != 3 ||
+		parsed.Summary.Rep != 2 ||
+		parsed.Summary.DocsCount != 350 ||
+		parsed.Summary.DocsDeleted != 7 ||
+		parsed.Summary.StoreBytes != 12288 ||
+		parsed.Summary.PriStoreBytes != 6144 {
+		t.Fatalf("unexpected aggregated summary: %+v", parsed.Summary)
+	}
+	if len(parsed.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings on clean nested schema, got %+v", parsed.Warnings)
+	}
+}

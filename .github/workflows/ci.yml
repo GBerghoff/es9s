@@ -23,9 +23,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: Check install.ps1 syntax
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errs); if ($errs) { throw ($errs -join "`n") }
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -53,6 +59,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -76,6 +84,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -138,9 +148,23 @@ jobs:
               vec_mapping='{"type":"knn_vector","dimension":64}'
             fi
 
-            curl -fsS -X PUT "${base}/_cluster/settings" \
-              -H 'Content-Type: application/json' \
-              -d '{"persistent":{"cluster.routing.allocation.disk.threshold_enabled":false}}' >/dev/null
+            if [ "${flavor}" = "elasticsearch" ]; then
+              curl -fsS -X PUT "${base}/_cluster/settings" \
+                -H 'Content-Type: application/json' \
+                -d '{"persistent":{"cluster.routing.allocation.disk.threshold_enabled":false,"indices.lifecycle.poll_interval":"1s"}}' >/dev/null
+
+              curl -fsS -X PUT "${base}/_ilm/policy/es9s-broken-ilm" \
+                -H 'Content-Type: application/json' \
+                -d '{"policy":{"phases":{"hot":{"actions":{"rollover":{"max_age":"1d"}}}}}}' >/dev/null
+
+              curl -fsS -X PUT "${base}/ilm-broken-2026" \
+                -H 'Content-Type: application/json' \
+                -d '{"settings":{"number_of_shards":1,"number_of_replicas":0,"index.lifecycle.name":"es9s-broken-ilm","index.lifecycle.rollover_alias":"missing-ilm-alias"}}' >/dev/null
+            else
+              curl -fsS -X PUT "${base}/_cluster/settings" \
+                -H 'Content-Type: application/json' \
+                -d '{"persistent":{"cluster.routing.allocation.disk.threshold_enabled":false}}' >/dev/null
+            fi
 
             curl -fsS -X PUT "${base}/payments-2026" \
               -H 'Content-Type: application/json' \
@@ -163,6 +187,15 @@ jobs:
 
             curl -fsS "${base}/_cluster/health?wait_for_status=yellow&timeout=15s" >/dev/null
 
+            if [ "${flavor}" = "elasticsearch" ]; then
+              for i in $(seq 1 15); do
+                if curl -fsS "${base}/ilm-broken-2026/_ilm/explain" | grep -q '"ERROR"'; then
+                  break
+                fi
+                sleep 1
+              done
+            fi
+
             for i in $(seq 1 15); do
               if curl -fsS "${base}/_cluster/allocation/explain" | grep -q "same_shard"; then
                 echo "Seeded ${flavor} on port ${port}"
@@ -181,11 +214,15 @@ jobs:
         env:
           ES9S_LIVE_URL: http://127.0.0.1:9200
           ES9S_LIVE_FLAVOR: elasticsearch
+          ES9S_LIVE_ES_URL: http://127.0.0.1:9200
+          ES9S_LIVE_OS_URL: http://127.0.0.1:9201
         run: go test -v -p 1 -count=1 -tags=live -run '^TestLive' ./cmd/es9s ./internal/tui
       - name: Run live tests against OpenSearch 2.19.0
         env:
           ES9S_LIVE_URL: http://127.0.0.1:9201
           ES9S_LIVE_FLAVOR: opensearch
+          ES9S_LIVE_ES_URL: http://127.0.0.1:9200
+          ES9S_LIVE_OS_URL: http://127.0.0.1:9201
         run: go test -v -p 1 -count=1 -tags=live -run '^TestLive' ./cmd/es9s ./internal/tui
       - name: Clean up containers
         if: always()

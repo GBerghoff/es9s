@@ -15,9 +15,9 @@ license: MIT
    - Linux / macOS (rootless shell): `curl -fsSL https://raw.githubusercontent.com/GBerghoff/es9s/main/install.sh | INSTALL_DIR="$HOME/.local/bin" sh`
    - Windows PowerShell: `irm https://raw.githubusercontent.com/GBerghoff/es9s/main/install.ps1 | iex`
    - Go (`1.26+`): `CGO_ENABLED=0 go install github.com/GBerghoff/es9s/cmd/es9s@latest`
-2. Inspect saved clusters with `es9s profile list --json`, then switch targets with `-P <profile>` (`--profile`). Connection flags (`--url`, `--cloud-id`, `-u`/`--user`, `-p`/`--password`, `--password-stdin`, `--api-key`, `--api-key-stdin`, `--bearer`, `--bearer-stdin`, `--aws-sigv4`, `--aws-region`, `--aws-service`, `--aws-profile`, `--cacert`, `--cert`, `--key`, `-H`/`--header`, `-k`/`--insecure`, `--timeout`, `--config`) and env vars (`ES9S_URL`, `ES_URL`, `ELASTICSEARCH_URL`, `OPENSEARCH_URL`, `ELASTIC_CLOUD_ID`, `ES_API_KEY`, `OPENSEARCH_API_KEY`, `ES_BEARER_TOKEN`, `ES9S_AWS_SIGV4`, `ES_CACERT`, `ES9S_CERT`, `ES9S_KEY`, `ES_INSECURE`) override profiles. Overriding `--url` to a different host without `-P` does not inherit `active_profile` credentials.
+2. Inspect saved clusters with `es9s profile list --json`, then switch targets with `-P <profile>` (`--profile`). Connection flags (`--url`, `--cloud-id`, `-u`/`--user`, `-p`/`--password`, `--password-stdin`, `--api-key`, `--api-key-stdin`, `--bearer`, `--bearer-stdin`, `--aws-sigv4`, `--aws-region`, `--aws-service`, `--aws-profile`, `--cacert`, `--cert`, `--key`, `-H`/`--header`, `-k`/`--insecure`, `--timeout`, `--config`) and env vars (`ES9S_PROFILE`, `ES9S_URL`, `ES_URL`, `ELASTICSEARCH_URL`, `OPENSEARCH_URL`, `ES9S_CLOUD_ID`, `ELASTIC_CLOUD_ID`, `ES9S_API_KEY`, `ES_API_KEY`, `OPENSEARCH_API_KEY`, `ES9S_BEARER_TOKEN`, `ES_BEARER_TOKEN`, `ES9S_AWS_SIGV4`, `ES_CACERT`, `ES9S_CERT`, `ES9S_KEY`, `ES_INSECURE`) override profiles. Overriding `--url` or `--cloud-id` to a different origin without `-P` does not inherit `active_profile` credentials.
 3. Always pass `--json` explicitly when parsing JSON (protects against PTY-backed agent runners; `--short` emits plain text, so never pipe `--short` to `jq`). Keep JSON stdout separate from stderr (never `2>&1`). Never run bare `es9s` without a subcommand in a non-interactive shell.
-4. `es9s doctor` exits `1` on yellow/warning clusters and `2` on red/critical clusters while still writing valid JSON to stdout; handle non-zero exit codes in `&&` or `set -e` pipelines.
+4. `es9s doctor` exits `1` on yellow/warning clusters (including `ILM_POLICY_ERROR`, `ISM_POLICY_ERROR`, `CIRCUIT_BREAKER_TRIPPED`) and `2` on red/critical clusters, and `es9s diff` exits `1` when drift is detected (unless `--exit-zero` is passed), while still writing valid JSON to stdout; handle non-zero exit codes in `&&` or `set -e` pipelines.
 5. On Windows PowerShell or complex JSON payloads, pipe stdin with `-d -` (`'{"query":...}' | es9s ... -d -`) or pass `-d @file.json` (UTF-8 BOM is stripped automatically).
 
 ## Common Commands
@@ -38,31 +38,31 @@ license: MIT
 | Run a bounded Lucene or Query DSL search (`--size 0` for pure `aggs`) | `es9s query [idx] -q 'status:500' --size 10 --sort '@timestamp:desc' --json` |
 | Run Elasticsearch ES\|QL query (tabular or JSON, no quote-escaping) | `es9s query --esql 'FROM idx \| STATS c=COUNT(*) BY status' --json` |
 | Run OpenSearch PPL query (tabular or JSON) | `es9s query --ppl 'source=idx \| stats count() by status' --json` |
-| Compare mappings, analyzers, vector dims, and settings across indices or profiles | `es9s diff staging:idx prod:idx --json` |
+| Compare mappings, analyzers, vector dims, and settings across indices, profiles, or URLs | `es9s diff staging:idx prod:idx [--mappings-only\|--settings-only] [--left-url U1 --right-url U2] [--ccs] [--exit-zero] --json` |
 | List snapshot repositories and recent or failed backups | `es9s snapshots [--failed] --json` |
 | Send arbitrary read-safe REST call with vector compaction | `es9s req GET /_nodes/stats --compact --json` |
 
 ## --json Shapes by Command
 
 - **Errors (`doctor`, `query`, `inspect`, etc.):** `{error: true, exit_code, message}` on stdout plus message on stderr.
-- **`profile list`:** `{active_profile?, profiles: {<name>: {url, user?, password?, api_key?, bearer?, cacert?, insecure?, timeout?}}}` (secrets redacted as `"[REDACTED]"`).
+- **`profile list`:** `{active_profile, profiles: {<name>: {url?, cloud_id?, user?, password?, password_env?, api_key?, api_key_env?, bearer?, bearer_env?, aws_sigv4?, aws_region?, aws_service?, aws_profile?, cacert?, cert?, key?, headers?, insecure?, timeout?}}}` (inline secrets and header values redacted as `"[REDACTED]"`).
 - **`doctor`:** `{cluster_name, flavor, version, status, exit_code, summary: {nodes, data_nodes, active_primary_shards, active_shards, relocating_shards, initializing_shards, unassigned_shards, delayed_shards, pending_tasks, max_heap_percent, max_disk_used_percent}, findings: [{code, severity, title, explanation, fix?, indices?, nodes?, shard_count?, raw_decider?}], warnings?}`.
-- **`indices`:** `[{index, health, status, primary, replica, docs_count, docs_deleted, store_bytes, pri_store_bytes}]` (`status` is `"close"` when closed).
+- **`indices`:** `[{index, health, status, pri, rep, docs_count, docs_deleted, store_bytes, pri_store_bytes}]` (`status` is `"close"` when closed).
 - **`shards`:** `[{index, shard, primary, prirep, state, docs, store_bytes, node?, unassigned_reason?}]`.
 - **`aliases`:** `[{alias, index, is_write_index, has_filter, routing_index?, routing_search?}]`.
 - **`tasks`:** `[{node, task_id, parent_task_id?, action, type, start_time?, running_time, running_time_ns, description?}]`.
-- **`nodes`:** `[{name, ip, role, master, cpu_percent, load_1m, heap_percent, ram_percent, disk_used_percent, disk_avail_bytes, disk_total_bytes, shard_count}]`. With `--thread-pools`: `[{node_name, name, active, queue, rejected, completed, size}]` (`--active` keeps pools where `active > 0 || queue > 0 || rejected > 0`). With `--hot-threads`: `{sections: [{node?, header, body}]}`. Combining `--thread-pools --hot-threads`: `{nodes, thread_pools, hot_threads}`.
-- **`explain`:** `{flavor, raw, diagnosis}` (`diagnosis` uses `findings[]` schema; `SHARD_ASSIGNED` if shard is already started).
+- **`nodes`:** `[{name, ip, role, master, cpu_percent, load_1m, heap_percent, ram_percent, disk_used_percent, disk_avail_bytes, disk_total_bytes, shard_count}]`. With `--thread-pools`: `[{node_name, name, active, queue, rejected, completed, size}]` (`--active` keeps pools where `active > 0 || queue > 0 || rejected > 0`). With `--hot-threads`: `{sections: [{node, header, body}]}`. Combining `--thread-pools --hot-threads`: `{nodes, thread_pools, hot_threads}`.
+- **`explain`:** `{flavor, raw, diagnosis}` (`diagnosis` is a single `Finding` object or `null` using the `findings[]` item shape; `SHARD_ASSIGNED` is returned when `--shard N` targets an already-started shard).
 - **`inspect`:** `{index, summary?, mappings?: [{path, type, subfields?}], settings?, sample_docs?, total_hits?, warnings?, sample_warning?}`.
-- **`query`:** `{took, timed_out, total_hits, total_relation, hits: [{_index, _id, _score?, _source?, fields?}], aggregations?, shards?: {total, successful, skipped?, failed, failures}}` (`shards` included when `failed > 0`). With `--esql` or `--ppl`: `{dialect, took?, columns: [{name, type}], rows: [[...]], row_count, total_rows?, truncated?}`.
+- **`query`:** `{took, timed_out, total_hits, total_relation?, hits: [{_index, _id, _score?, _source?, fields?}], aggregations?, shards?: {total, successful, skipped?, failed, failures?}}` (`shards` included when `failed > 0`). With `--esql` or `--ppl`: `{dialect, took?, columns: [{name, type}], rows: [[...]], row_count, total_rows?, truncated?}`.
 - **`req`:** Valid JSON response bodies (2xx or 4xx/5xx) pass through verbatim with 64-bit integer precision preserved (`--compact` / `-c` collapses `>32`-element numeric vectors to `"[<numeric_array len=N>]"` while preserving valid JSON); non-JSON text bodies emit `{status_code, body}`; empty 2xx bodies (`HEAD`) emit `{method, path, status_code, duration_ms, headers}`.
-- **`diff`:** `{left: {label, profile?, index, field_count}, right: {...}, identical, exit_code, summary: {breaking, warning, info, mapping_changes, setting_changes}, mapping_diffs: [{path, change, severity, left_type?, right_type?, detail?}], setting_diffs: [{key, change, severity, left?, right?}], warnings?}` (exits `0` if identical, `1` if drift detected unless `--exit-zero`).
+- **`diff`:** `{left: {label, profile?, index, field_count}, right: {...}, identical, exit_code, summary: {breaking, warning, info, mapping_changes, setting_changes}, mapping_diffs: [{path, kind, severity, left_type?, right_type?, left_subfields?, right_subfields?, left_meta?, right_meta?, left_nested_parent?, right_nested_parent?, detail?}], setting_diffs: [{key, kind, severity, left_value?, right_value?}], warnings?}` (exits `0` if identical, `1` if drift detected unless `--exit-zero`).
 - **`snapshots`:** `{repositories: [{name, type, location?}], snapshots: [{repository, id, status, start_epoch, start_time?, end_time?, duration?, indices, successful_shards, failed_shards, total_shards}]}`.
 
 ## Exit Codes
 
 - `0`: Cluster green / command succeeded (`indices`, `shards`, `aliases`, `explain`, `query` exit `0` even on unhealthy clusters)
-- `1`: `doctor` found yellow cluster or warning threshold (single-node replica, `>= 85%` disk/heap)
+- `1`: `doctor` found yellow cluster or warning finding (`SINGLE_NODE_REPLICA`, `ILM_POLICY_ERROR`, `ISM_POLICY_ERROR`, `CIRCUIT_BREAKER_TRIPPED`, `>= 85%` disk/heap), or `diff` detected schema/setting drift (without `--exit-zero`)
 - `2`: `doctor` found red cluster or critical finding, or HTTP 5xx
 - `3`: Connection, timeout, TLS verification, HTTP 3xx redirect, or 32 MiB response-size limit error
 - `4`: Authentication or authorization failure (HTTP 401/403)

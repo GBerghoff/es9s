@@ -83,7 +83,7 @@
 
         $Expected = $null
         foreach ($line in Get-Content -LiteralPath $ChecksumsPath) {
-            if ($line -match ("^([0-9a-fA-F]{64})\s+" + [regex]::Escape($ArchiveName) + "$")) {
+            if ($line -match ("^\s*([0-9a-fA-F]{64})\s+\*?" + [regex]::Escape($ArchiveName) + "\s*$")) {
                 $Expected = $Matches[1].ToLowerInvariant()
                 break
             }
@@ -99,7 +99,32 @@
 
         Expand-Archive -LiteralPath $ArchivePath -DestinationPath $TempDir -Force
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-        Copy-Item -LiteralPath (Join-Path $TempDir $Binary) -Destination (Join-Path $InstallDir $Binary) -Force
+        $SrcPath = Join-Path $TempDir $Binary
+        $DestPath = Join-Path $InstallDir $Binary
+        $OldPath = "$DestPath.old"
+        if (Test-Path -LiteralPath $OldPath) {
+            Remove-Item -Force -LiteralPath $OldPath -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $OldPath) {
+                $OldPath = "$DestPath.old.$PID"
+            }
+        }
+        $MovedExisting = $false
+        if (Test-Path -LiteralPath $DestPath) {
+            Move-Item -Force -LiteralPath $DestPath -Destination $OldPath
+            $MovedExisting = $true
+        }
+        try {
+            Copy-Item -LiteralPath $SrcPath -Destination $DestPath -Force
+        } catch {
+            if ($MovedExisting -and -not (Test-Path -LiteralPath $DestPath) -and (Test-Path -LiteralPath $OldPath)) {
+                Move-Item -Force -LiteralPath $OldPath -Destination $DestPath -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+        if ($MovedExisting) {
+            Remove-Item -Force -LiteralPath $OldPath -ErrorAction SilentlyContinue
+        }
+        Unblock-File -LiteralPath $DestPath -ErrorAction SilentlyContinue
 
         $normInstall = $InstallDir.TrimEnd('\')
         $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
@@ -143,7 +168,7 @@
             [System.IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]@($InstallDir), (New-Object System.Text.UTF8Encoding($false)))
         }
 
-        Write-Host "Installed es9s $Version to $(Join-Path $InstallDir $Binary)"
+        Write-Host "Installed es9s $Version to $DestPath"
         Write-Host "Run 'es9s --help' to get started."
     } finally {
         Remove-Item -Recurse -Force -LiteralPath $TempDir -ErrorAction SilentlyContinue

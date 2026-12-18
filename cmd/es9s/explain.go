@@ -109,7 +109,7 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 
 	cmd.Flags().StringVar(&index, "index", "", "Index name to inspect")
 	cmd.Flags().IntVar(&shard, "shard", 0, "Shard number (auto-detects first unassigned shard if omitted)")
-	cmd.Flags().BoolVar(&primary, "primary", false, "Explain primary shard instead of replica")
+	cmd.Flags().BoolVar(&primary, "primary", false, "Force explaining the primary shard copy (auto-detected when omitted; pass --primary=false for replica)")
 	cmd.Flags().BoolVar(&rawOut, "raw", false, "Include all node YES allocation deciders in output")
 	return cmd
 }

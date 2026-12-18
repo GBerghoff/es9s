@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -74,15 +75,15 @@ func isTerminal(v any) bool {
 
 func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf := cmd.PersistentFlags()
-	pf.StringVar(&rt.url, "url", "", "Cluster base URL (overrides ES_URL/ELASTICSEARCH_URL/OPENSEARCH_URL)")
+	pf.StringVar(&rt.url, "url", "", "Cluster base URL (overrides ES9S_URL/ES_URL/ELASTICSEARCH_URL/OPENSEARCH_URL)")
 	pf.StringVar(&rt.cloudID, "cloud-id", "", "Elastic Cloud ID (<name>:<base64>, overrides ES9S_CLOUD_ID/ELASTIC_CLOUD_ID)")
 	pf.StringVarP(&rt.user, "user", "u", "", "Basic auth username")
 	pf.StringVarP(&rt.password, "password", "p", "", "Basic auth password")
-	pf.BoolVar(&rt.passwordStdin, "password-stdin", false, "Read basic auth password from stdin (cannot combine with -d -)")
+	pf.BoolVar(&rt.passwordStdin, "password-stdin", false, "Read basic auth password from stdin (cannot combine with '-' stdin query/body)")
 	pf.StringVar(&rt.apiKey, "api-key", "", "API key (id:api_key or base64)")
-	pf.BoolVar(&rt.apiKeyStdin, "api-key-stdin", false, "Read API key from stdin (cannot combine with -d -)")
+	pf.BoolVar(&rt.apiKeyStdin, "api-key-stdin", false, "Read API key from stdin (cannot combine with '-' stdin query/body)")
 	pf.StringVar(&rt.bearer, "bearer", "", "Bearer token")
-	pf.BoolVar(&rt.bearerStdin, "bearer-stdin", false, "Read bearer token from stdin (cannot combine with -d -)")
+	pf.BoolVar(&rt.bearerStdin, "bearer-stdin", false, "Read bearer token from stdin (cannot combine with '-' stdin query/body)")
 	pf.BoolVar(&rt.awsSigV4, "aws-sigv4", false, "Sign requests with AWS Signature Version 4 (es or aoss)")
 	pf.StringVar(&rt.awsRegion, "aws-region", "", "AWS region for SigV4 signing (auto-detected from *.amazonaws.com URLs)")
 	pf.StringVar(&rt.awsService, "aws-service", "", "AWS service for SigV4 signing (defaults to aoss or es)")
@@ -93,7 +94,7 @@ func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf.StringArrayVarP(&rt.headers, "header", "H", nil, "Custom HTTP header 'Name: Value' (repeatable)")
 	pf.BoolVarP(&rt.insecure, "insecure", "k", false, "Skip TLS certificate verification")
 	pf.StringVar(&rt.timeout, "timeout", "", "HTTP request timeout (e.g. 15s)")
-	pf.StringVarP(&rt.profile, "profile", "P", "", "Profile name from config file")
+	pf.StringVarP(&rt.profile, "profile", "P", "", "Profile name from config file (overrides ES9S_PROFILE)")
 	pf.StringVar(&rt.configPath, "config", "", "Path to config file (defaults to ~/.config/es9s/config.yaml)")
 	pf.BoolVar(&rt.jsonFlag, "json", false, "Emit machine-readable JSON output (default when piped)")
 	pf.BoolVar(&rt.textFlag, "text", false, "Force human-readable text output even when piped")
@@ -167,6 +168,40 @@ type stdinResolvedAuth struct {
 	bearerSet   bool
 }
 
+func (rt *cliRuntime) activeStdinSecretFlag() string {
+	switch {
+	case rt.passwordStdin:
+		return "password-stdin"
+	case rt.apiKeyStdin:
+		return "api-key-stdin"
+	case rt.bearerStdin:
+		return "bearer-stdin"
+	default:
+		return ""
+	}
+}
+
+func (rt *cliRuntime) checkStdinCollision(cmd *cobra.Command) error {
+	secretFlag := rt.activeStdinSecretFlag()
+	if secretFlag == "" || cmd == nil {
+		return nil
+	}
+	flags := cmd.Flags()
+	for _, name := range []string{"data", "esql", "ppl"} {
+		if f := flags.Lookup(name); f != nil {
+			v := strings.TrimSpace(f.Value.String())
+			if v == "-" || v == "@-" {
+				return exitcode.New(
+					exitcode.BadRequest,
+					fmt.Sprintf("cannot combine --%s with stdin query/body ('-')", secretFlag),
+					nil,
+				)
+			}
+		}
+	}
+	return nil
+}
+
 func (rt *cliRuntime) resolveAuthWithStdin(cmd *cobra.Command) (stdinResolvedAuth, error) {
 	flags := cmd.Flags()
 	out := stdinResolvedAuth{
@@ -184,16 +219,8 @@ func (rt *cliRuntime) resolveAuthWithStdin(cmd *cobra.Command) (stdinResolvedAut
 	if rt.stdinSecretFlagCount() > 1 {
 		return stdinResolvedAuth{}, exitcode.New(exitcode.BadRequest, "specify at most one of --password-stdin, --api-key-stdin, or --bearer-stdin", nil)
 	}
-
-	if df := flags.Lookup("data"); df != nil {
-		dv := strings.TrimSpace(df.Value.String())
-		if dv == "-" || dv == "@-" {
-			return stdinResolvedAuth{}, exitcode.New(
-				exitcode.BadRequest,
-				"--password-stdin, --api-key-stdin, and --bearer-stdin cannot be combined with -d - (stdin can only be read once; use -d @file)",
-				nil,
-			)
-		}
+	if err := rt.checkStdinCollision(cmd); err != nil {
+		return stdinResolvedAuth{}, err
 	}
 
 	in := cmd.InOrStdin()
@@ -337,4 +364,29 @@ func readDataOrFile(stdin io.Reader, raw string) ([]byte, error) {
 		return stripUTF8BOM(b), nil
 	}
 	return stripUTF8BOM([]byte(raw)), nil
+}
+
+const powershellQuoteHint = "(hint: Windows PowerShell 5.1 strips double quotes inside -d '{...}'; pipe JSON via stdin with '-d -' or pass '-d @file.json')"
+
+func looksLikeQuoteStrippedJSON(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' || json.Valid(trimmed) {
+		return false
+	}
+	rest := bytes.TrimSpace(trimmed[1:])
+	if len(rest) == 0 {
+		return false
+	}
+	c := rest[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func appendPowerShellJSONHint(err error, body []byte) error {
+	if err == nil || !looksLikeQuoteStrippedJSON(body) {
+		return err
+	}
+	if strings.Contains(err.Error(), powershellQuoteHint) {
+		return err
+	}
+	return exitcode.New(exitcode.CodeOf(err), err.Error()+" "+powershellQuoteHint, nil)
 }
