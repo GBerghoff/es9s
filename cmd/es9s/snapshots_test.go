@@ -129,12 +129,41 @@ func TestCLISnapshotsJSONTextShortAndFilters(t *testing.T) {
 		t.Fatalf("unexpected snapshots --short output (code=%d):\n%s", code, shortOut)
 	}
 
-	// 4. Error handling: both positional and --repo, or negative --limit.
+	// 4. Error handling: both positional and --repo, negative --limit, or explicit nonexistent repo.
 	if _, _, code = runSnapshotsCLI(cfgPath, true, "snapshots", "s3-prod", "--repo", "s3-prod", "--url", srv.URL); code != exitcode.BadRequest {
 		t.Fatalf("expected exit 5 when combining positional repo and --repo, got %d", code)
 	}
 	if _, _, code = runSnapshotsCLI(cfgPath, true, "snapshots", "--limit", "-1", "--url", srv.URL); code != exitcode.BadRequest {
 		t.Fatalf("expected exit 5 for negative --limit, got %d", code)
+	}
+	if _, errOut, code = runSnapshotsCLI(cfgPath, false, "snapshots", "--repo", "missing-repo", "--url", srv.URL); code != exitcode.BadRequest || !strings.Contains(errOut, `snapshot repository "missing-repo" not found`) {
+		t.Fatalf("expected exit 5 for nonexistent --repo, got code=%d err=%q", code, errOut)
+	}
+	if _, errOut, code = runSnapshotsCLI(cfgPath, true, "snapshots", "missing-repo", "--url", srv.URL); code != exitcode.BadRequest || !strings.Contains(errOut, `snapshot repository "missing-repo" not found`) {
+		t.Fatalf("expected exit 5 for nonexistent positional repo, got code=%d err=%q", code, errOut)
+	}
+
+	// 5. Wildcard and comma-list patterns populate Repository on every snapshot; unmatched wildcard exits 0.
+	wildOut, _, code := runSnapshotsCLI(cfgPath, false, "snapshots", "s3-*,fs-*", "--url", srv.URL)
+	if code != exitcode.OK {
+		t.Fatalf("wildcard snapshots failed: code=%d", code)
+	}
+	var wildParsed render.SnapshotsResult
+	if err := json.Unmarshal([]byte(wildOut), &wildParsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(wildParsed.Snapshots) != 4 {
+		t.Fatalf("expected 4 snapshots across wildcard repos, got %d", len(wildParsed.Snapshots))
+	}
+	for _, s := range wildParsed.Snapshots {
+		if s.Repository == "" {
+			t.Fatalf("expected Repository populated on every snapshot, got %+v", s)
+		}
+	}
+
+	emptyWildOut, _, code := runSnapshotsCLI(cfgPath, false, "snapshots", "staging-*", "--url", srv.URL)
+	if code != exitcode.OK || !strings.Contains(emptyWildOut, `"repositories": []`) || !strings.Contains(emptyWildOut, `"snapshots": []`) {
+		t.Fatalf("expected unmatched wildcard repo pattern to exit 0 with empty arrays, got code=%d out=%s", code, emptyWildOut)
 	}
 }
 
@@ -153,5 +182,9 @@ func TestCLISnapshotsEmptyClusterEmitsEmptyArrays(t *testing.T) {
 	}
 	if strings.Contains(out, "null") || !strings.Contains(out, `"repositories": []`) || !strings.Contains(out, `"snapshots": []`) {
 		t.Fatalf("expected empty JSON slices (never null), got:\n%s", out)
+	}
+
+	if _, errOut, code = runSnapshotsCLI(cfgPath, false, "snapshots", "nonexistent", "--url", srv.URL); code != exitcode.BadRequest || !strings.Contains(errOut, `snapshot repository "nonexistent" not found`) {
+		t.Fatalf("expected exit 5 for explicit repo on empty cluster, got code=%d err=%q", code, errOut)
 	}
 }

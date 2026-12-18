@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -63,7 +64,7 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 	cmd.Flags().StringVarP(&opts.dslRaw, "data", "d", "", "JSON Query DSL body, @file path, or - for stdin")
 	cmd.Flags().StringVar(&opts.esqlRaw, "esql", "", "ES|QL pipe query string, @file path, or - for stdin")
 	cmd.Flags().StringVar(&opts.pplRaw, "ppl", "", "OpenSearch PPL pipe query string, @file path, or - for stdin")
-	cmd.Flags().IntVar(&opts.size, "size", 10, "Maximum number of hits/rows to return (0 for aggregations/counts, max 10000)")
+	cmd.Flags().IntVar(&opts.size, "size", 10, "Maximum search hits to return (default 10; 0 for counts/aggs, max 10000; caps --esql/--ppl rows when explicitly set)")
 	cmd.Flags().StringVar(&opts.sortExpr, "sort", "", "Sort expression (e.g. timestamp:desc)")
 	cmd.Flags().StringVar(&opts.fieldsCSV, "fields", "", "Comma-separated _source fields to include")
 	cmd.Flags().BoolVar(&opts.rawOut, "raw", false, "Keep full numeric vector arrays in output")
@@ -166,7 +167,7 @@ func runSearchQuery(cmd *cobra.Command, rt *cliRuntime, args []string, opts quer
 		Fields:       fields,
 	})
 	if err != nil {
-		return err
+		return appendPowerShellJSONHint(err, dslBytes)
 	}
 	if !opts.rawOut {
 		sr.Hits = render.CompactSearchHits(sr.Hits)
@@ -210,7 +211,11 @@ func runTabularQuery(cmd *cobra.Command, rt *cliRuntime, dialect, rawArg string,
 
 	var respBytes []byte
 	if dialect == "esql" {
-		_, respBytes, err = c.Do(ctx, "POST", "/_query?format=json", reqBody)
+		var status int
+		status, respBytes, err = c.Do(ctx, "POST", "/_query?format=json", reqBody)
+		if err != nil {
+			err = maybeAppendESQLVersionHint(status, respBytes, err)
+		}
 	} else {
 		respBytes, err = executePPLQuery(ctx, c, reqBody)
 	}
@@ -224,7 +229,7 @@ func runTabularQuery(cmd *cobra.Command, rt *cliRuntime, dialect, rawArg string,
 	}
 	tab, err := render.ParseTabularResult(dialect, respBytes, !rawOut, maxRows)
 	if err != nil {
-		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("decode %s response", dialect), err)
+		return exitcode.New(tabularErrorExitCode(respBytes), fmt.Sprintf("%s query failed", dialect), err)
 	}
 
 	if rt.useJSON() {
@@ -289,4 +294,43 @@ func isPPLHandlerMissing(status int, body []byte, endpoint string) bool {
 		}
 	}
 	return false
+}
+
+const esqlVersionHint = "(hint: ES|QL requires Elasticsearch 8.11+; on OpenSearch use --ppl)"
+
+func maybeAppendESQLVersionHint(status int, body []byte, err error) error {
+	if err == nil {
+		return nil
+	}
+	if status != http.StatusBadRequest && status != http.StatusNotFound && status != http.StatusMethodNotAllowed {
+		return err
+	}
+	combined := strings.ToLower(string(body) + " " + err.Error())
+	for _, marker := range []string{
+		"invalid_index_name_exception",
+		"must not start with '_'",
+		"no handler found",
+	} {
+		if strings.Contains(combined, marker) {
+			return exitcode.New(exitcode.CodeOf(err), err.Error()+" "+esqlVersionHint, nil)
+		}
+	}
+	return err
+}
+
+func tabularErrorExitCode(raw []byte) int {
+	var env struct {
+		Status client.FlexString `json:"status"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(raw), &env) == nil {
+		if st, err := strconv.Atoi(strings.TrimSpace(string(env.Status))); err == nil {
+			switch {
+			case st == http.StatusUnauthorized || st == http.StatusForbidden:
+				return exitcode.Auth
+			case st >= 500:
+				return exitcode.Critical
+			}
+		}
+	}
+	return exitcode.BadRequest
 }

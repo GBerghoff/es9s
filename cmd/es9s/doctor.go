@@ -13,8 +13,8 @@ import (
 func newDoctorCmd(rt *cliRuntime) *cobra.Command {
 	return &cobra.Command{
 		Use:   "doctor",
-		Short: "Diagnose cluster health, unassigned shards, and node thresholds",
-		Long:  "Queries cluster health, node stats, shards, and allocation explain to report root causes and fixes.\nExit codes: 0=green, 1=yellow/warning, 2=red/critical.",
+		Short: "Diagnose cluster health, unassigned shards, node thresholds, ILM/ISM errors, and circuit breakers",
+		Long:  "Queries cluster health, node stats, shards, allocation explain, ILM/ISM lifecycle errors, and JVM circuit breakers to report root causes and fixes.\nExit codes: 0=green, 1=yellow/warning, 2=red/critical.",
 		Example: `  es9s doctor --short --no-color
   es9s doctor --json
   es9s -P prod doctor --text`,

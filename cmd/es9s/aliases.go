@@ -61,7 +61,7 @@ func newAliasesCmd(rt *cliRuntime) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&pattern, "pattern", "", "Optional alias name or glob pattern")
+	cmd.Flags().StringVar(&pattern, "pattern", "", "Filter by alias or target index (glob or substring)")
 	cmd.Flags().BoolVar(&writeOnly, "write-only", false, "Show only aliases marked is_write_index=true")
 	return cmd
 }

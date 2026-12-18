@@ -53,15 +53,20 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
   es9s doctor --short --no-color
   es9s doctor --url http://localhost:9200 --json
   es9s -P prod indices --unhealthy --sort size
-  es9s inspect payments* --mappings
-  es9s query logs-* -q "status:500" --size 10
+  es9s inspect "payments*" --mappings
+  es9s query "logs-*" -q "status:500" --size 10
+  es9s query --esql "FROM logs-* | STATS errors = COUNT(*) BY service | LIMIT 10"
+  es9s diff staging:payments-write prod:payments-write --short
   es9s req POST /_query -d @query.json`,
 		Version:       resolveVersion(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
-		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
-			return rt.validateOutputFlags()
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if err := rt.validateOutputFlags(); err != nil {
+				return err
+			}
+			return rt.checkStdinCollision(cmd)
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if rt.jsonFlag || rt.shortFlag || rt.textFlag {
