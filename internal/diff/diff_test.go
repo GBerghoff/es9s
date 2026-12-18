@@ -507,3 +507,422 @@ func TestCompareLiveConcurrentAndCCSHint(t *testing.T) {
 		t.Fatalf("expected helpful CCS/profile hint on 404, got: %v", err)
 	}
 }
+
+func TestResolveSidesCrossOriginSecurityRT01(t *testing.T) {
+	t.Run("default localhost origin scrubs CLI and ambient auth on cross-origin --right-url", func(t *testing.T) {
+		envMap := map[string]string{
+			"ES_API_KEY":       "ambient-local-key",
+			"ES9S_AWS_PROFILE": "local-aws-prof",
+			"AWS_PROFILE":      "ambient-aws-prof",
+			"ES9S_CERT":        "/tmp/local.crt",
+			"ES9S_KEY":         "/tmp/local.key",
+		}
+		env := func(k string) string { return envMap[k] }
+		ov := config.Overrides{
+			APIKey:      "cli-local-key",
+			APIKeySet:   true,
+			AWSProfile:  "cli-aws-prof",
+			Cert:        "/tmp/cli.crt",
+			Key:         "/tmp/cli.key",
+			Insecure:    true,
+			InsecureSet: true,
+			Headers:     []string{"X-Local-Secret: top-secret"},
+		}
+		left, right, err := ResolveSides(nil, env, ov,
+			SideInput{SideName: "left", RawTarget: "orders"},
+			SideInput{SideName: "right", RawTarget: "orders", URLFlag: "https://remote.example.com:9200"},
+		)
+		if err != nil {
+			t.Fatalf("ResolveSides failed: %v", err)
+		}
+		if left.Config.APIKey != "cli-local-key" || len(left.Config.Headers) != 1 || !left.Config.Insecure {
+			t.Fatalf("expected left default localhost side to keep CLI overrides: %+v", left.Config)
+		}
+		if right.Config.APIKey != "" || right.Config.AWSProfile != "" || right.Config.Cert != "" || right.Config.Key != "" || right.Config.Insecure || len(right.Config.Headers) != 0 {
+			t.Fatalf("CRITICAL: auth/TLS/headers leaked to cross-origin --right-url: %+v", right.Config)
+		}
+	})
+
+	t.Run("both --left-url and --right-url on different origins scrub any side not matching globOrig", func(t *testing.T) {
+		ov := config.Overrides{
+			APIKey:    "local-only-key",
+			APIKeySet: true,
+			Headers:   []string{"X-Auth: local"},
+		}
+		// One matches DefaultURL (http://localhost:9200), the other is http://localhost:9201.
+		l1, r1, err := ResolveSides(nil, nil, ov,
+			SideInput{SideName: "left", RawTarget: "idx", URLFlag: "http://localhost:9200"},
+			SideInput{SideName: "right", RawTarget: "idx", URLFlag: "http://localhost:9201"},
+		)
+		if err != nil {
+			t.Fatalf("ResolveSides failed: %v", err)
+		}
+		if l1.Config.APIKey != "local-only-key" || len(l1.Config.Headers) != 1 {
+			t.Fatalf("expected localhost:9200 side to match DefaultURL globOrig: %+v", l1.Config)
+		}
+		if r1.Config.APIKey != "" || len(r1.Config.Headers) != 0 {
+			t.Fatalf("CRITICAL: localhost:9200 auth leaked to localhost:9201: %+v", r1.Config)
+		}
+
+		// Neither matches DefaultURL -> both sides scrubbed.
+		l2, r2, err := ResolveSides(nil, nil, ov,
+			SideInput{SideName: "left", RawTarget: "idx", URLFlag: "https://cluster-a.internal:9200"},
+			SideInput{SideName: "right", RawTarget: "idx", URLFlag: "https://cluster-b.internal:9200"},
+		)
+		if err != nil {
+			t.Fatalf("ResolveSides failed: %v", err)
+		}
+		if l2.Config.APIKey != "" || r2.Config.APIKey != "" || len(l2.Config.Headers) != 0 || len(r2.Config.Headers) != 0 {
+			t.Fatalf("CRITICAL: auth leaked when neither side matched globOrig: left=%+v right=%+v", l2.Config, r2.Config)
+		}
+	})
+
+	t.Run("globalTargetOrigin fails closed on missing or invalid profile", func(t *testing.T) {
+		brokenFile := &config.File{
+			ActiveProfile: "broken",
+			Profiles: map[string]config.Profile{
+				"broken": {URL: "://not-a-valid-url"},
+			},
+		}
+		orig, has := globalTargetOrigin(brokenFile, func(string) string { return "" }, config.Overrides{})
+		if !has || orig != "" {
+			t.Fatalf("expected fail-closed (\"\", true) for invalid ActiveProfile URL, got (%q, %v)", orig, has)
+		}
+		orig2, has2 := globalTargetOrigin(brokenFile, func(string) string { return "" }, config.Overrides{Profile: "missing"})
+		if !has2 || orig2 != "" {
+			t.Fatalf("expected fail-closed (\"\", true) for missing -P profile, got (%q, %v)", orig2, has2)
+		}
+
+		side, err := ResolveSide(brokenFile, nil, config.Overrides{
+			APIKey:    "should-not-leak",
+			APIKeySet: true,
+			Headers:   []string{"X-Secret: val"},
+		}, SideInput{SideName: "right", RawTarget: "orders", URLFlag: "http://localhost:9200"})
+		if err != nil {
+			t.Fatalf("ResolveSide failed: %v", err)
+		}
+		if side.Config.APIKey != "" || len(side.Config.Headers) != 0 {
+			t.Fatalf("CRITICAL: fail-closed broken profile leaked CLI auth to localhost: %+v", side.Config)
+		}
+	})
+}
+
+func TestResolveSidesShorthandEnvIsolationRT01(t *testing.T) {
+	t.Run("profile:index shorthand masks ambient env and CLI auth unless keepEnvKeys or matching explicit global URL", func(t *testing.T) {
+		file := &config.File{
+			ActiveProfile: "prod",
+			Profiles: map[string]config.Profile{
+				"staging": {
+					URL:       "http://localhost:9200",
+					APIKeyEnv: "ES_API_KEY",
+				},
+				"prod": {
+					URL:        "https://prod.es.internal:9200",
+					APIKey:     "saved-prod-key",
+					AWSProfile: "prod-pinned-aws",
+				},
+			},
+		}
+		envMap := map[string]string{
+			"ES_API_KEY":       "shared-env-api-key",
+			"ES_PASSWORD":      "ambient-pass",
+			"ES_BEARER_TOKEN":  "ambient-bearer",
+			"ES9S_AWS_SIGV4":   "true",
+			"ES9S_AWS_PROFILE": "ambient-es9s-aws",
+			"AWS_PROFILE":      "ambient-aws",
+			"ES9S_CERT":        "/tmp/ambient.crt",
+			"ES9S_KEY":         "/tmp/ambient.key",
+		}
+		env := func(k string) string { return envMap[k] }
+		ov := config.Overrides{
+			Bearer:      "cli-bearer-leak",
+			BearerSet:   true,
+			AWSProfile:  "cli-aws-leak",
+			Cert:        "/tmp/cli.crt",
+			Key:         "/tmp/cli.key",
+			Insecure:    true,
+			InsecureSet: true,
+			Headers:     []string{"X-CLI-Header: leak"},
+		}
+
+		left, right, err := ResolveSides(file, env, ov,
+			SideInput{SideName: "left", RawTarget: "staging:payments"},
+			SideInput{SideName: "right", RawTarget: "prod:payments"},
+		)
+		if err != nil {
+			t.Fatalf("ResolveSides shorthand failed: %v", err)
+		}
+		// staging explicitly references APIKeyEnv: "ES_API_KEY", so keepEnvKeys preserves ES_API_KEY,
+		// while masking ES9S_AWS_SIGV4, ES9S_CERT/KEY, and CLI bearer/headers!
+		if left.Config.APIKey != "shared-env-api-key" || left.Config.Bearer != "" || left.Config.AWSSigV4 || left.Config.Cert != "" || left.Config.Insecure || len(left.Config.Headers) != 0 {
+			t.Fatalf("unexpected staging shorthand config: %+v", left.Config)
+		}
+		// prod does NOT reference ES_API_KEY; despite ActiveProfile=="prod", ambient env & CLI overrides are masked!
+		if right.Config.APIKey != "saved-prod-key" || right.Config.Bearer != "" || right.Config.AWSSigV4 || right.Config.AWSProfile != "prod-pinned-aws" || right.Config.Cert != "" || right.Config.Insecure || len(right.Config.Headers) != 0 {
+			t.Fatalf("CRITICAL: ambient env or CLI auth leaked into prod:payments shorthand: %+v", right.Config)
+		}
+
+		// When an explicit global --url matching prod's origin is passed, CLI override applies ONLY to prod.
+		ovExplicit := config.Overrides{
+			URL:       "https://prod.es.internal:9200",
+			APIKey:    "explicit-prod-override",
+			APIKeySet: true,
+		}
+		left2, right2, err := ResolveSides(file, env, ovExplicit,
+			SideInput{SideName: "left", RawTarget: "staging:payments"},
+			SideInput{SideName: "right", RawTarget: "prod:payments"},
+		)
+		if err != nil {
+			t.Fatalf("ResolveSides explicit URL failed: %v", err)
+		}
+		if left2.Config.APIKey != "shared-env-api-key" {
+			t.Fatalf("expected staging to keep its own ES_API_KEY, got %+v", left2.Config)
+		}
+		if right2.Config.APIKey != "explicit-prod-override" {
+			t.Fatalf("expected prod matching explicit --url to accept CLI override, got %+v", right2.Config)
+		}
+	})
+}
+
+func TestFlattenMappingsSanitizationAndES7TypedRuntime(t *testing.T) {
+	raw := map[string]any{
+		"es7-idx": map[string]any{
+			"mappings": map[string]any{
+				"_doc": map[string]any{
+					"runtime": map[string]any{
+						"day_of_week\x1b]52;c;pwn\x07": map[string]any{"type": "keyword\x1b[31m"},
+					},
+					"properties": map[string]any{
+						"grp\x1b[2J": map[string]any{
+							"type": "nested",
+							"properties": map[string]any{
+								"title": map[string]any{
+									"type":     "text",
+									"analyzer": "english\x1b]0;evil\x07",
+									"fields": map[string]any{
+										"raw\x1b[31m": map[string]any{
+											"type":       "keyword\u202e",
+											"normalizer": "lower\x1b[1m",
+										},
+									},
+								},
+							},
+						},
+						"ptr": map[string]any{
+							"type": "alias",
+							"path": "grp.title\x1b]52;c;leak\x07",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	flat := FlattenMappings(raw)
+	if len(flat) != 4 {
+		t.Fatalf("expected 4 flattened fields (including ES7 _doc.runtime), got %+v", flat)
+	}
+	for _, f := range flat {
+		for _, s := range append([]string{f.Path, f.Type, f.NestedParent, f.Meta}, f.Subfields...) {
+			if strings.ContainsAny(s, "\x1b\x07") || strings.ContainsRune(s, '\u202e') {
+				t.Fatalf("unsanitized terminal escape in FieldMapping %+v", f)
+			}
+		}
+	}
+	if flat[0].Path != "day_of_week" || flat[0].Type != "keyword" {
+		t.Fatalf("expected ES7 typed runtime field day_of_week:keyword, got %+v", flat[0])
+	}
+	if flat[2].Path != "grp.title" || flat[2].NestedParent != "grp" || flat[2].Subfields[0] != "raw:keyword(lower)" {
+		t.Fatalf("unexpected sanitized nested field: %+v", flat[2])
+	}
+	if flat[3].Path != "ptr" || flat[3].Type != "alias->grp.title" {
+		t.Fatalf("unexpected sanitized alias field: %+v", flat[3])
+	}
+}
+
+func TestVectorSemanticMetadataAndMultiIndexNewestSettings(t *testing.T) {
+	leftMap := map[string]any{
+		"idx-left": map[string]any{
+			"mappings": map[string]any{
+				"properties": map[string]any{
+					"body":      map[string]any{"type": "semantic_text", "inference_id": ".elser-2-es"},
+					"env":       map[string]any{"type": "constant_keyword", "value": "staging"},
+					"dense_def": map[string]any{"type": "dense_vector", "dims": 768, "element_type": "float"},
+					"dense_q": map[string]any{
+						"type":          "dense_vector",
+						"dims":          768,
+						"element_type":  "byte",
+						"index_options": map[string]any{"type": "int8_hnsw"},
+					},
+					"knn_same_space": map[string]any{
+						"type": "knn_vector",
+						"dims": 512,
+						"method": map[string]any{
+							"engine":     "faiss",
+							"name":       "hnsw",
+							"space_type": "cosinesimil",
+						},
+					},
+					"knn_drift": map[string]any{
+						"type":              "knn_vector",
+						"dimension":         1024,
+						"space_type":        "l2",
+						"data_type":         "float",
+						"compression_level": "1x",
+						"mode":              "in_memory",
+						"method":            map[string]any{"engine": "nmslib", "name": "hnsw"},
+					},
+				},
+			},
+		},
+	}
+
+	rightMap := map[string]any{
+		"idx-right": map[string]any{
+			"mappings": map[string]any{
+				"properties": map[string]any{
+					"body":      map[string]any{"type": "semantic_text", "inference_id": "e5-small"},
+					"env":       map[string]any{"type": "constant_keyword", "value": "prod"},
+					"dense_def": map[string]any{"type": "dense_vector", "dims": 768},
+					"dense_q": map[string]any{
+						"type":          "dense_vector",
+						"dims":          768,
+						"index":         false,
+						"index_options": map[string]any{"type": "bbq_hnsw"},
+					},
+					"knn_same_space": map[string]any{
+						"type":       "knn_vector",
+						"dimension":  512,
+						"space_type": "cosinesimil",
+						"method": map[string]any{
+							"engine": "faiss",
+							"name":   "hnsw",
+						},
+					},
+					"knn_drift": map[string]any{
+						"type":              "knn_vector",
+						"dimension":         1024,
+						"space_type":        "innerproduct",
+						"data_type":         "byte",
+						"compression_level": "16x",
+						"mode":              "on_disk",
+						"method":            map[string]any{"engine": "faiss", "name": "ivf"},
+					},
+				},
+			},
+		},
+	}
+
+	// Left settings: rolled-over logs-000001 has read_only_allow_delete=true, newest logs-000002 does NOT!
+	// Both sides also contain volatile store.snapshot.* and shrink.source.* settings plus real store.snapshot.type / cache.*.
+	leftSettings := map[string]any{
+		"logs-000001": map[string]any{
+			"settings": map[string]any{
+				"index": map[string]any{
+					"number_of_shards": "1",
+					"blocks":           map[string]any{"read_only_allow_delete": "true"},
+				},
+			},
+		},
+		"logs-000002": map[string]any{
+			"settings": map[string]any{
+				"index": map[string]any{
+					"number_of_shards": "1",
+					"shrink":           map[string]any{"source": map[string]any{"name": "logs-raw", "uuid": "u-shrink"}},
+					"store": map[string]any{
+						"snapshot": map[string]any{
+							"snapshot_name":   "snap-2026-01",
+							"repository_name": "s3-repo",
+							"type":            "full_copy",
+							"cache":           map[string]any{"prewarm": map[string]any{"enabled": "true"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	rightSettings := map[string]any{
+		"logs-prod": map[string]any{
+			"settings": map[string]any{
+				"index": map[string]any{
+					"number_of_shards": "1",
+					"store": map[string]any{
+						"snapshot": map[string]any{
+							"snapshot_name":   "snap-2026-02",
+							"repository_name": "gcs-repo",
+							"type":            "full_copy",
+							"cache":           map[string]any{"prewarm": map[string]any{"enabled": "false"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	rep := CompareRaw(
+		TargetSummary{Label: "left", Index: "logs-*"},
+		TargetSummary{Label: "right", Index: "logs-prod"},
+		leftMap, leftSettings, rightMap, rightSettings, Options{},
+	)
+
+	// dense_def (float vs omitted) and knn_same_space (dims+method.space_type vs dimension+space_type) must NOT diff.
+	// body, env, dense_q, knn_drift MUST all be MappingMetaChanged with SeverityBreaking!
+	if len(rep.MappingDiffs) != 4 {
+		t.Fatalf("expected 4 breaking vector/semantic mapping diffs, got %d: %+v", len(rep.MappingDiffs), rep.MappingDiffs)
+	}
+	for _, md := range rep.MappingDiffs {
+		if md.Kind != MappingMetaChanged || md.Severity != SeverityBreaking {
+			t.Fatalf("expected SeverityBreaking MappingMetaChanged for %s, got %+v", md.Path, md)
+		}
+	}
+
+	// Only index.store.snapshot.cache.prewarm.enabled should diff; old logs-000001 read_only_allow_delete,
+	// shrink.source.*, and store.snapshot.{snapshot_name,repository_name} must NOT appear in SettingDiffs!
+	if len(rep.SettingDiffs) != 1 || rep.SettingDiffs[0].Key != "index.store.snapshot.cache.prewarm.enabled" {
+		t.Fatalf("expected only store.snapshot.cache.prewarm.enabled setting diff, got %+v", rep.SettingDiffs)
+	}
+	foundReadOnlyWarn := false
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "index.blocks.read_only_allow_delete") && strings.Contains(w, "logs-000002=<unset>") {
+			foundReadOnlyWarn = true
+		}
+	}
+	if !foundReadOnlyWarn {
+		t.Fatalf("expected intra-side warning noting logs-000002=<unset>, got %+v", rep.Warnings)
+	}
+}
+
+func TestLinearMergeAndTwoPointerDiffFieldMappings(t *testing.T) {
+	merged := mergeFieldMappings([]FieldMapping{
+		{Path: "z", Type: "keyword", Subfields: []string{"raw:keyword"}},
+		{Path: "a", Type: "integer", Meta: "ignore_above:100"},
+		{Path: "z", Type: "text|keyword", Subfields: []string{"raw:keyword", "en:text(english)"}},
+	})
+	if len(merged) != 2 || merged[0].Path != "a" || merged[1].Path != "z" {
+		t.Fatalf("unexpected linear merge order: %+v", merged)
+	}
+	if merged[1].Type != "keyword|text" || len(merged[1].Subfields) != 2 || merged[1].Subfields[0] != "en:text(english)" {
+		t.Fatalf("unexpected merged multi-index field: %+v", merged[1])
+	}
+
+	// Two-pointer diff handles unsorted direct inputs as well as trailing left/right runs.
+	left := []FieldMapping{
+		{Path: "m", Type: "integer"},
+		{Path: "a", Type: "keyword"},
+		{Path: "y", Type: "long"},
+	}
+	right := []FieldMapping{
+		{Path: "z", Type: "boolean"},
+		{Path: "m", Type: "keyword"},
+		{Path: "a", Type: "keyword"},
+	}
+	diffs := diffFieldMappings(left, right)
+	if len(diffs) != 3 {
+		t.Fatalf("expected 3 diffs (m mismatch, y removed, z added), got %+v", diffs)
+	}
+	if diffs[0].Path != "m" || diffs[0].Kind != MappingTypeMismatch ||
+		diffs[1].Path != "y" || diffs[1].Kind != MappingRemoved ||
+		diffs[2].Path != "z" || diffs[2].Kind != MappingAdded {
+		t.Fatalf("unexpected two-pointer diff output: %+v", diffs)
+	}
+}

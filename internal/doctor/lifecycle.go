@@ -168,7 +168,7 @@ func formatLifecycleExplanation(label, policy, action, phase, reason, errType st
 func formatLifecycleFix(indices []string, action, reason string, isISM bool) string {
 	retryCmd := formatLifecycleRetryCmd(indices, isISM)
 	if alias := extractRolloverAlias(reason); alias != "" {
-		return fmt.Sprintf("Inspect rollover alias ('es9s aliases %s'), fix write-index target, then retry: %s", formatCLIArg(alias), retryCmd)
+		return fmt.Sprintf("Inspect rollover alias ('%s'), fix write-index target, then retry: %s", formatAliasesCmd(alias), retryCmd)
 	}
 	if strings.EqualFold(action, "rollover") || strings.Contains(strings.ToLower(reason), "rollover") {
 		return fmt.Sprintf("Inspect write aliases ('es9s aliases --write-only'), then retry: %s", retryCmd)
@@ -177,7 +177,7 @@ func formatLifecycleFix(indices []string, action, reason string, isISM bool) str
 	if len(indices) > 0 && indices[0] != "" {
 		firstIdx = indices[0]
 	}
-	return fmt.Sprintf("Inspect settings ('es9s inspect %s --settings'), then retry: %s", formatCLIArg(firstIdx), retryCmd)
+	return fmt.Sprintf("Inspect settings ('%s'), then retry: %s", formatInspectSettingsCmd(firstIdx), retryCmd)
 }
 
 func formatLifecycleRetryCmd(indices []string, isISM bool) string {
@@ -193,12 +193,12 @@ func formatLifecycleRetryCmd(indices []string, isISM bool) string {
 	seg, quote := SafeIndexTarget(target)
 	if isISM {
 		if quote {
-			return fmt.Sprintf("es9s req POST '/_plugins/_ism/retry/%s' --allow-write", seg)
+			return fmt.Sprintf("es9s req POST %s --allow-write", formatCLIArg("/_plugins/_ism/retry/"+seg))
 		}
 		return fmt.Sprintf("es9s req POST /_plugins/_ism/retry/%s --allow-write", seg)
 	}
 	if quote {
-		return fmt.Sprintf("es9s req POST '/%s/_ilm/retry' --allow-write", seg)
+		return fmt.Sprintf("es9s req POST %s --allow-write", formatCLIArg("/"+seg+"/_ilm/retry"))
 	}
 	return fmt.Sprintf("es9s req POST /%s/_ilm/retry --allow-write", seg)
 }
@@ -347,7 +347,7 @@ func buildCircuitBreakerFinding(breakerName string, byNode map[string]trippedNod
 		expl = fmt.Sprintf("Nodes (%s) tripped %q circuit breaker %d time(s) total (peak estimated %.1f%% of limit on %s).", strings.Join(nodes, ", "), breakerName, totalTripped, top.pct, top.nodeName)
 	}
 
-	fix := fmt.Sprintf("es9s nodes --node %s --thread-pools --hot-threads", formatCLIArg(nodes[0]))
+	fix := fmt.Sprintf("es9s nodes %s --thread-pools --hot-threads", formatFlagArg("--node", nodes[0]))
 	return Finding{
 		Code:        "CIRCUIT_BREAKER_TRIPPED",
 		Severity:    sev,

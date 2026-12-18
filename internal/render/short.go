@@ -136,6 +136,21 @@ func InspectShort(res *InspectResult, st ui.Styles) string {
 	if len(res.SampleDocs) > 0 || res.TotalHits > 0 {
 		fmt.Fprintf(&b, "samples: %d of %d hit(s)\n", len(res.SampleDocs), res.TotalHits)
 	}
+	if len(res.SampleDocs) > 0 {
+		compacted := CompactSearchHits(res.SampleDocs)
+		limit := min(len(compacted), 5)
+		for i := 0; i < limit; i++ {
+			h := compacted[i]
+			id := Truncate(sanitizeLine(h.ID), 28)
+			if id == "" {
+				id = "-"
+			}
+			fmt.Fprintf(&b, "  [%d] %s %s\n", i+1, id, compactHitPreview(h, 120))
+		}
+		if len(compacted) > limit {
+			fmt.Fprintf(&b, "more:    +%d more sample(s)\n", len(compacted)-limit)
+		}
+	}
 	for _, w := range res.Warnings {
 		fmt.Fprintf(&b, "warn:    %s\n", sanitizeLine(w))
 	}
@@ -222,6 +237,9 @@ func TabularShort(res *TabularResult, st ui.Styles) string {
 	}
 	if res.Truncated && res.TotalRows > res.RowCount {
 		fmt.Fprintf(&b, " total=%d", res.TotalRows)
+	}
+	if res.IsPartial {
+		fmt.Fprintf(&b, " %s", st.Warn.Render("[PARTIAL]"))
 	}
 	b.WriteByte('\n')
 
@@ -371,16 +389,27 @@ func NodesShort(nodes []client.NodeInfo, st ui.Styles) string {
 	if len(nodes) == 0 {
 		return st.Dim.Render("nodes:   0 matched") + "\n"
 	}
-	var maxHeap, maxDisk float64
+	var maxHeap, maxDataDisk, maxAnyDisk float64
 	var totalShards int
+	hasDataNode := false
 	for _, n := range nodes {
 		if n.HeapPercent > maxHeap {
 			maxHeap = n.HeapPercent
 		}
-		if n.DiskUsedPercent > maxDisk {
-			maxDisk = n.DiskUsedPercent
+		if n.DiskUsedPercent > maxAnyDisk {
+			maxAnyDisk = n.DiskUsedPercent
+		}
+		if doctor.IsDataCapableRole(n.Role) {
+			hasDataNode = true
+			if n.DiskUsedPercent > maxDataDisk {
+				maxDataDisk = n.DiskUsedPercent
+			}
 		}
 		totalShards += n.ShardCount
+	}
+	maxDisk := maxAnyDisk
+	if hasDataNode {
+		maxDisk = maxDataDisk
 	}
 
 	var b strings.Builder
@@ -593,10 +622,11 @@ func summarizeFieldMappings(mappings []FieldMapping, maxShow int) string {
 	if len(mappings) == 0 {
 		return "0"
 	}
-	limit := min(len(mappings), maxShow)
+	ordered := prioritizePreviewMappings(mappings)
+	limit := min(len(ordered), maxShow)
 	parts := make([]string, 0, limit)
 	for i := 0; i < limit; i++ {
-		m := mappings[i]
+		m := ordered[i]
 		parts = append(parts, fmt.Sprintf("%s:%s", sanitizeLine(m.Path), sanitizeLine(m.Type)))
 	}
 	summary := fmt.Sprintf("%d (%s", len(mappings), strings.Join(parts, ", "))
@@ -604,6 +634,42 @@ func summarizeFieldMappings(mappings []FieldMapping, maxShow int) string {
 		summary += fmt.Sprintf(", +%d more", len(mappings)-limit)
 	}
 	return summary + ")"
+}
+
+func prioritizePreviewMappings(mappings []FieldMapping) []FieldMapping {
+	out := make([]FieldMapping, len(mappings))
+	copy(out, mappings)
+	sort.SliceStable(out, func(i, j int) bool {
+		return fieldPreviewRank(out[i]) < fieldPreviewRank(out[j])
+	})
+	return out
+}
+
+func fieldPreviewRank(m FieldMapping) int {
+	isDotted := strings.Contains(m.Path, ".")
+	isVec := isVectorOrSemanticFieldType(m.Type)
+	isContainer := m.Type == "object" || m.Type == "nested"
+	switch {
+	case !isDotted && isVec:
+		return 0
+	case !isDotted && !isContainer:
+		return 1
+	case isDotted && isVec:
+		return 2
+	case !isDotted && isContainer:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func isVectorOrSemanticFieldType(typ string) bool {
+	t := strings.ToLower(strings.TrimSpace(typ))
+	return strings.HasPrefix(t, "dense_vector") ||
+		strings.HasPrefix(t, "knn_vector") ||
+		strings.HasPrefix(t, "sparse_vector") ||
+		strings.HasPrefix(t, "rank_vector") ||
+		t == "semantic_text"
 }
 
 func compactHitPreview(hit client.SearchHit, maxWidth int) string {

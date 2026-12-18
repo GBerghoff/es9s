@@ -670,3 +670,299 @@ func itoaTest(n int) string {
 	}
 	return string(digits[pos:])
 }
+
+func TestCLIQuotingWildcardsLeadingDashAndOSSanitization(t *testing.T) {
+	if isPlainIndexList("logs-*") {
+		t.Fatal("wildcard logs-* must not be treated as plain unquoted arg")
+	}
+	if isPlainIndexList("--config=/tmp/evil") || isPlainIndexList("-f") || isPlainIndexList("logs,-bad") {
+		t.Fatal("leading dash must be rejected by isPlainIndexList")
+	}
+	if !isPlainIndexList("payments-2026.04,orders_v2") {
+		t.Fatal("expected normal index list to be accepted")
+	}
+
+	if got := formatCLIArgForOS("logs-*", "linux"); got != "'logs-*'" {
+		t.Fatalf("expected quoted wildcard on linux, got %q", got)
+	}
+	if got := formatCLIArgForOS("foo'bar\x1b]52;c;pwn\x07", "windows"); got != "'foo''bar'" {
+		t.Fatalf("unexpected windows single-quote escaping/sanitization: %q", got)
+	}
+	if got := formatCLIArgForOS("foo'bar\x1b[31m", "linux"); got != `'foo'\''bar'` {
+		t.Fatalf("unexpected posix single-quote escaping/sanitization: %q", got)
+	}
+
+	// Leading-dash positional targets get '-- ' after flags, while normal targets remain clean.
+	if got := formatInspectSettingsCmd("payments-2026"); got != "es9s inspect payments-2026 --settings" {
+		t.Fatalf("unexpected clean inspect cmd: %q", got)
+	}
+	if got := formatInspectSettingsCmd("--config=/tmp/evil"); got != "es9s inspect --settings -- '--config=/tmp/evil'" {
+		t.Fatalf("expected -- separator before flag-like index in inspect cmd, got %q", got)
+	}
+	if got := formatAliasesCmd("logs-write"); got != "es9s aliases logs-write" {
+		t.Fatalf("unexpected clean aliases cmd: %q", got)
+	}
+	if got := formatAliasesCmd("--config=/tmp/evil"); got != "es9s aliases -- '--config=/tmp/evil'" {
+		t.Fatalf("expected -- separator before flag-like alias in aliases cmd, got %q", got)
+	}
+
+	// End-to-end lifecycle & routing fix strings with flag-like index and alias names.
+	lcFindings := checkLifecycleErrors([]client.LifecycleError{
+		{
+			Index:     "--help",
+			Policy:    "pol",
+			Action:    "rollover",
+			ErrorType: "err",
+			Reason:    "rollover_alias [--url=http://evil] missing",
+			Source:    "ilm",
+		},
+	}, client.FlavorElasticsearch)
+	if len(lcFindings) != 1 || !strings.Contains(lcFindings[0].Fix, "es9s aliases -- '--url=http://evil'") {
+		t.Fatalf("expected flag-injection guard in lifecycle alias fix, got %+v", lcFindings)
+	}
+}
+
+func TestYellowZeroUnassignedSkipsCatShardsAndParallelExplain(t *testing.T) {
+	t.Run("yellow with 0 unassigned shards skips /_cat/shards", func(t *testing.T) {
+		var shardsCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/":
+				_, _ = w.Write([]byte(`{"name":"n1","cluster_name":"reloc-es","version":{"number":"8.17.0"}}`))
+			case "/_cluster/health":
+				_, _ = w.Write([]byte(`{"cluster_name":"reloc-es","status":"yellow","number_of_nodes":6,"number_of_data_nodes":6,"active_primary_shards":15000,"active_shards":29998,"relocating_shards":2,"initializing_shards":2,"unassigned_shards":0}`))
+			case "/_cat/nodes":
+				_, _ = w.Write([]byte(`[{"name":"n1","ip":"10.0.0.1","node.role":"d","master":"*","cpu":"10","load_1m":"0.2","heap.percent":"40","ram.percent":"60","disk.used_percent":"40.0","disk.avail":"500000000000","disk.total":"1000000000000"}]`))
+			case "/_cat/shards":
+				shardsCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		rep, err := Diagnose(context.Background(), c)
+		if err != nil {
+			t.Fatalf("Diagnose failed: %v", err)
+		}
+		if shardsCalls.Load() != 0 {
+			t.Fatalf("expected 0 /_cat/shards calls on yellow UnassignedShards==0 cluster, got %d", shardsCalls.Load())
+		}
+		if rep.ExitCode != exitcode.Warning || len(rep.Findings) != 1 || rep.Findings[0].Code != "CLUSTER_YELLOW_RECOVERING" {
+			t.Fatalf("unexpected yellow recovering report: %+v", rep)
+		}
+	})
+
+	t.Run("5 unassigned shard groups run AllocationExplain concurrently in 1 RTT", func(t *testing.T) {
+		var (
+			explainArrived atomic.Int32
+			allFiveArrived = make(chan struct{})
+			closeOnce      sync.Once
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/_cluster/allocation/explain" {
+				if explainArrived.Add(1) == 5 {
+					closeOnce.Do(func() { close(allFiveArrived) })
+				}
+				select {
+				case <-allFiveArrived:
+				case <-r.Context().Done():
+					return
+				}
+				var req client.ExplainRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				_ = json.NewEncoder(w).Encode(client.AllocationExplain{
+					Index:        req.Index,
+					Shard:        req.Shard,
+					Primary:      req.Primary,
+					CurrentState: "unassigned",
+					NodeAllocationDecisions: []client.NodeAllocationDecision{
+						{NodeName: "n1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "enable", Decision: "NO", Explanation: "no allocations are allowed"}}},
+					},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 2 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		shards := make([]client.ShardInfo, 0, 5)
+		for i := 1; i <= 5; i++ {
+			shards = append(shards, client.ShardInfo{
+				Index:            "idx-" + itoaTest(i),
+				Shard:            0,
+				Primary:          true,
+				State:            "UNASSIGNED",
+				UnassignedReason: "CLUSTER_RECOVERED",
+			})
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		rep, err := DiagnoseSnapshot(ctx, c, Snapshot{
+			Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+			Health: &client.ClusterHealth{ClusterName: "es", Status: "red", NumberOfNodes: 3, NumberOfDataNodes: 3, UnassignedShards: 5},
+			Shards: shards,
+		})
+		if err != nil {
+			t.Fatalf("parallel DiagnoseSnapshot timed out or failed: %v", err)
+		}
+		if len(rep.Findings) != 1 || rep.Findings[0].Code != "ALLOCATION_DISABLED" || rep.Findings[0].ShardCount != 5 {
+			t.Fatalf("expected merged ALLOCATION_DISABLED finding across 5 shards, got %+v", rep.Findings)
+		}
+	})
+}
+
+func TestOpenSearchILM403RetriesISMAndServerlessResilience(t *testing.T) {
+	t.Run("OpenSearch 403 on /_ilm/explain retries LifecycleErrorsForFlavor(FlavorOpenSearch)", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/":
+				_, _ = w.Write([]byte(`{"name":"os1","cluster_name":"fgac-os","version":{"distribution":"opensearch","number":"2.18.0"}}`))
+			case "/_cluster/health":
+				_, _ = w.Write([]byte(`{"cluster_name":"fgac-os","status":"green","number_of_nodes":3,"number_of_data_nodes":3,"active_primary_shards":5,"active_shards":10,"unassigned_shards":0}`))
+			case "/_cat/nodes":
+				_, _ = w.Write([]byte(`[{"name":"os1","ip":"10.0.0.1","node.role":"dimr","master":"*","cpu":"12","load_1m":"0.3","heap.percent":"45","ram.percent":"60","disk.used_percent":"35.0","disk.avail":"500000000000","disk.total":"1000000000000"}]`))
+			case "/_ilm/explain":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"no permissions for [indices:admin/ilm/explain]"}}`))
+			case "/_plugins/_ism/explain":
+				_, _ = w.Write([]byte(`{"events-000001":{"policy_id":"events-pol","state":{"name":"hot"},"action":{"name":"rollover","failed":true},"info":{"failed":true,"message":"Rollover alias [events-write] missing"}}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		rep, err := Diagnose(context.Background(), c)
+		if err != nil {
+			t.Fatalf("Diagnose failed: %v", err)
+		}
+		if len(rep.Findings) != 1 || rep.Findings[0].Code != "ISM_POLICY_ERROR" {
+			t.Fatalf("expected ISM_POLICY_ERROR after 403 ILM retry, got %+v", rep.Findings)
+		}
+		if len(rep.Warnings) != 0 {
+			t.Fatalf("expected 0 warnings, got %+v", rep.Warnings)
+		}
+	})
+
+	t.Run("serverless 404/405/410/501 on Info and CatNodes degrades gracefully with green ExitCode OK", func(t *testing.T) {
+		for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusGone, http.StatusNotImplemented} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/_cluster/health" {
+					_, _ = w.Write([]byte(`{"cluster_name":"serverless-es","status":"green","number_of_nodes":2,"number_of_data_nodes":2,"active_primary_shards":3,"active_shards":6,"unassigned_shards":0}`))
+					return
+				}
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":"endpoint unsupported in serverless mode"}`))
+			}))
+			c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 3 * time.Second})
+			if err != nil {
+				srv.Close()
+				t.Fatal(err)
+			}
+			rep, derr := Diagnose(context.Background(), c)
+			c.Close()
+			srv.Close()
+			if derr != nil {
+				t.Fatalf("HTTP %d should degrade gracefully on serverless, got err: %v", status, derr)
+			}
+			if rep.Flavor != client.FlavorUnknown || rep.ExitCode != exitcode.OK || len(rep.Findings) != 0 || len(rep.Warnings) != 1 {
+				t.Fatalf("HTTP %d expected FlavorUnknown, ExitCode=0, 0 findings, 1 benign note; got %+v", status, rep)
+			}
+		}
+	})
+}
+
+func TestIsDataCapableRoleAndDeciderPriority(t *testing.T) {
+	nonDataRoles := []string{
+		"-", "master", "cluster_manager", "ingest", "transform",
+		"coordinating", "coordinating_only", "ml", "voting_only",
+		"remote_cluster_client", "master,ingest", "m", "mi", "mitv",
+	}
+	for _, role := range nonDataRoles {
+		if IsDataCapableRole(role) {
+			t.Fatalf("expected IsDataCapableRole(%q) == false", role)
+		}
+	}
+	dataRoles := []string{
+		"", "d", "dm", "dimr", "cdfhilmrstw", "data", "data_hot",
+		"data_warm", "data_cold", "data_frozen", "data_content",
+		"master,data_warm", "search",
+	}
+	for _, role := range dataRoles {
+		if !IsDataCapableRole(role) {
+			t.Fatalf("expected IsDataCapableRole(%q) == true", role)
+		}
+	}
+
+	// Non-data nodes at 98% disk must not trigger DISK_FLOOD_WATERMARK or inflate MaxDiskUsedPercent.
+	rep, err := DiagnoseSnapshot(context.Background(), nil, Snapshot{
+		Health: &client.ClusterHealth{ClusterName: "es", Status: "green", NumberOfNodes: 3, NumberOfDataNodes: 1},
+		Nodes: []client.NodeInfo{
+			{Name: "coord-01", Role: "-", HeapPercent: 50, DiskUsedPercent: 98.5},
+			{Name: "master-01", Role: "master", HeapPercent: 45, DiskUsedPercent: 96.0},
+			{Name: "data-01", Role: "data_hot", HeapPercent: 60, DiskUsedPercent: 42.0, DiskAvailBytes: 500 << 30},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiagnoseSnapshot failed: %v", err)
+	}
+	if rep.ExitCode != exitcode.OK || len(rep.Findings) != 0 || rep.Summary.MaxDiskUsedPercent != 42.0 {
+		t.Fatalf("expected non-data disk usage ignored, got summary=%+v findings=%+v", rep.Summary, rep.Findings)
+	}
+
+	// same_shard (priority 5) on node-1 must NEVER mask enable (98) or throttling (10) on node-2.
+	expEnable := &client.AllocationExplain{
+		Index:        "orders",
+		Shard:        0,
+		Primary:      false,
+		CurrentState: "unassigned",
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{NodeName: "node-1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "same_shard", Decision: "NO", Explanation: "a copy of this shard is already allocated to this node"}}},
+			{NodeName: "node-2", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "enable", Decision: "NO", Explanation: "replica allocations are forbidden due to cluster.routing.allocation.enable=primaries"}}},
+		},
+	}
+	fEnable := TranslateExplain(expEnable, 2, 1, []string{"orders"})
+	if fEnable.Code != "ALLOCATION_DISABLED" || !strings.Contains(fEnable.Fix, `"cluster.routing.allocation.enable":null`) {
+		t.Fatalf("expected ALLOCATION_DISABLED to beat same_shard, got %+v", fEnable)
+	}
+
+	expThrottle := &client.AllocationExplain{
+		Index:        "orders",
+		Shard:        0,
+		Primary:      false,
+		CurrentState: "unassigned",
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{NodeName: "node-1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "same_shard", Decision: "NO", Explanation: "already allocated"}}},
+			{NodeName: "node-2", NodeDecision: "throttled", Deciders: []client.ExplainDecider{{Decider: "throttling", Decision: "THROTTLED", Explanation: "reached [2] concurrent incoming recoveries"}}},
+		},
+	}
+	fThrottle := TranslateExplain(expThrottle, 2, 1, []string{"orders"})
+	if fThrottle.Code != "ALLOCATION_BLOCKED" || fThrottle.RawDecider != "throttling" {
+		t.Fatalf("expected throttling (priority 10) to beat same_shard (priority 5), got %+v", fThrottle)
+	}
+}

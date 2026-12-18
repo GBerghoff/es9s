@@ -11,6 +11,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/diff"
 	"github.com/GBerghoff/es9s/internal/doctor"
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/ui"
@@ -615,5 +616,190 @@ func TestCompactJSONBytesInt64AndVectorCompaction(t *testing.T) {
 	nonJSON := []byte("123 plain text response")
 	if out := CompactJSONBytes(nonJSON); string(out) != string(nonJSON) {
 		t.Fatalf("expected non-JSON bytes unchanged, got %q", string(out))
+	}
+}
+
+func TestFlattenMappingsSanitizationVectorMetaAndParity(t *testing.T) {
+	raw := map[string]any{
+		"es7-and-modern": map[string]any{
+			"mappings": map[string]any{
+				"_doc": map[string]any{
+					"runtime": map[string]any{
+						"rt_field\x1b]52;c;pwn\x07": map[string]any{"type": "keyword\x1b[31m"},
+					},
+					"properties": map[string]any{
+						"sem": map[string]any{
+							"type":         "semantic_text",
+							"inference_id": ".elser-2\x1b]0;title\x07",
+						},
+						"const_env": map[string]any{
+							"type":  "constant_keyword",
+							"value": "prod\x1b[32m",
+						},
+						"dvec": map[string]any{
+							"type":          "dense_vector",
+							"dims":          768,
+							"element_type":  "byte",
+							"index":         false,
+							"similarity":    "cosine",
+							"index_options": map[string]any{"type": "int8_hnsw"},
+						},
+						"kvec": map[string]any{
+							"type":              "knn_vector",
+							"dims":              512,
+							"data_type":         "float",
+							"compression_level": "16x",
+							"mode":              "on_disk",
+							"method": map[string]any{
+								"engine":     "faiss",
+								"name":       "hnsw",
+								"space_type": "l2",
+							},
+						},
+						"alias_f": map[string]any{
+							"type": "alias",
+							"path": "sem\x1b[1m",
+						},
+					},
+				},
+			},
+		},
+	}
+
+	rFlat := FlattenMappings(raw)
+	dFlat := diff.FlattenMappings(raw)
+	if len(rFlat) != 6 || len(dFlat) != 6 {
+		t.Fatalf("expected 6 fields in both render and diff, got render=%d diff=%d", len(rFlat), len(dFlat))
+	}
+	for i := range rFlat {
+		for _, s := range append([]string{rFlat[i].Path, rFlat[i].Type, rFlat[i].NestedParent, rFlat[i].Meta}, rFlat[i].Subfields...) {
+			if strings.ContainsAny(s, "\x1b\x07") {
+				t.Fatalf("terminal escape leaked in render.FieldMapping: %+v", rFlat[i])
+			}
+		}
+		if rFlat[i].Path != dFlat[i].Path || rFlat[i].Type != dFlat[i].Type || rFlat[i].Meta != dFlat[i].Meta || rFlat[i].NestedParent != dFlat[i].NestedParent {
+			t.Fatalf("render vs diff parity mismatch at %d: render=%+v diff=%+v", i, rFlat[i], dFlat[i])
+		}
+	}
+}
+
+func TestNodesTextAndShortDataRoleDiskFiltering(t *testing.T) {
+	colored := ui.NewStyles(true)
+	plain := ui.NewStyles(false)
+
+	nodes := []client.NodeInfo{
+		{Name: "coord-01", IP: "10.0.0.1", Role: "-", HeapPercent: 50, DiskUsedPercent: 96.5, ShardCount: 0},
+		{Name: "master-01", IP: "10.0.0.2", Role: "master", Master: true, HeapPercent: 45, DiskUsedPercent: 92.0, ShardCount: 0},
+		{Name: "data-01", IP: "10.0.0.3", Role: "data_hot", HeapPercent: 60, DiskUsedPercent: 44.5, ShardCount: 18},
+	}
+
+	txt := NodesText(nodes, colored)
+	for _, line := range strings.Split(txt, "\n") {
+		if strings.Contains(line, "coord-01") && strings.Contains(line, "\x1b[") {
+			t.Fatalf("coordinating-only node '-' should not have colored disk alert: %q", line)
+		}
+		if strings.Contains(line, "master-01") && strings.Contains(line, "\x1b[") {
+			t.Fatalf("dedicated master node should not have colored disk alert: %q", line)
+		}
+	}
+
+	shortOut := NodesShort(nodes, plain)
+	if !strings.Contains(shortOut, "max_disk=44.5%") {
+		t.Fatalf("expected NodesShort max_disk to reflect data node (44.5%%), got:\n%s", shortOut)
+	}
+
+	onlyNonData := NodesShort(nodes[:2], plain)
+	if !strings.Contains(onlyNonData, "max_disk=96.5%") {
+		t.Fatalf("expected fallback max_disk when 0 data nodes exist, got:\n%s", onlyNonData)
+	}
+}
+
+func TestTabularEmbeddedErrorsAndPartialResults(t *testing.T) {
+	plain := ui.NewStyles(false)
+
+	// HTTP 200 OpenSearch PPL embedded status >= 400 or error object must fail with preserved status & exitcode.
+	_, err404 := ParseTabularResult("ppl", []byte(`{"status":404,"schema":[],"error":{"type":"IndexNotFoundException","reason":"no such index [logs]"}}`), true, 0)
+	if err404 == nil || exitcode.CodeOf(err404) != exitcode.BadRequest || !strings.Contains(err404.Error(), "404") || !strings.Contains(err404.Error(), "no such index") {
+		t.Fatalf("expected BadRequest preserving 404 status, got code=%d err=%v", exitcode.CodeOf(err404), err404)
+	}
+
+	_, err403 := ParseTabularResult("ppl", []byte(`{"status":403,"error":{"reason":"unauthorized"}}`), true, 0)
+	if err403 == nil || exitcode.CodeOf(err403) != exitcode.Auth || !strings.Contains(err403.Error(), "403") {
+		t.Fatalf("expected Auth exitcode preserving 403 status, got code=%d err=%v", exitcode.CodeOf(err403), err403)
+	}
+
+	_, err503 := ParseTabularResult("ppl", []byte(`{"status":503}`), true, 0)
+	if err503 == nil || exitcode.CodeOf(err503) != exitcode.Critical || !strings.Contains(err503.Error(), "503") {
+		t.Fatalf("expected Critical exitcode preserving 503 status, got code=%d err=%v", exitcode.CodeOf(err503), err503)
+	}
+
+	// ES|QL is_partial: true and _shards.failed > 0 must set IsPartial and surface [PARTIAL].
+	for _, raw := range [][]byte{
+		[]byte(`{"took":3,"is_partial":true,"columns":[{"name":"svc","type":"keyword"}],"values":[["api"]]}`),
+		[]byte(`{"took":3,"_shards":{"total":5,"failed":1},"columns":[{"name":"svc","type":"keyword"}],"values":[["api"]]}`),
+	} {
+		res, err := ParseTabularResult("esql", raw, true, 0)
+		if err != nil {
+			t.Fatalf("ParseTabularResult partial failed: %v", err)
+		}
+		if !res.IsPartial {
+			t.Fatalf("expected IsPartial=true for %s", string(raw))
+		}
+		var jb bytes.Buffer
+		if err := WriteJSON(&jb, res); err != nil || !strings.Contains(jb.String(), `"is_partial": true`) {
+			t.Fatalf("expected is_partial in JSON output: %s", jb.String())
+		}
+		if txt := TabularText(res, plain); !strings.Contains(txt, "[PARTIAL]") {
+			t.Fatalf("TabularText missing [PARTIAL]:\n%s", txt)
+		}
+		if sh := TabularShort(res, plain); !strings.Contains(sh, "[PARTIAL]") {
+			t.Fatalf("TabularShort missing [PARTIAL]:\n%s", sh)
+		}
+	}
+}
+
+func TestInspectShortFieldPriorityAndSampleDocPreviews(t *testing.T) {
+	plain := ui.NewStyles(false)
+
+	mappings := []FieldMapping{
+		{Path: "citations", Type: "nested"},
+		{Path: "citations.a", Type: "keyword"},
+		{Path: "citations.b", Type: "keyword"},
+		{Path: "citations.c", Type: "keyword"},
+		{Path: "citations.d", Type: "keyword"},
+		{Path: "embedding", Type: "dense_vector[768]"},
+		{Path: "service", Type: "keyword"},
+		{Path: "status", Type: "integer"},
+	}
+
+	docs := make([]client.SearchHit, 0, 6)
+	for i := 1; i <= 6; i++ {
+		docs = append(docs, client.SearchHit{
+			Index:  "rag-docs",
+			ID:     fmt.Sprintf("doc-%d", i),
+			Source: map[string]any{"service": "checkout", "seq": i},
+		})
+	}
+
+	out := InspectShort(&InspectResult{
+		Index:      "rag-docs",
+		Mappings:   mappings,
+		SampleDocs: docs,
+		TotalHits:  100,
+	}, plain)
+
+	for _, want := range []string{
+		"fields:  8 (embedding:dense_vector[768], service:keyword, status:integer, citations:nested, +4 more)",
+		"samples: 6 of 100 hit(s)",
+		`  [1] doc-1 {"seq":1,"service":"checkout"}`,
+		`  [5] doc-5 {"seq":5,"service":"checkout"}`,
+		"more:    +1 more sample(s)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("InspectShort missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "[6] doc-6") {
+		t.Fatalf("expected InspectShort sample previews capped at 5, got:\n%s", out)
 	}
 }
