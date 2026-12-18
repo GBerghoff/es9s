@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -773,6 +774,7 @@ func (m *Model) applyQueryResult(msg queryResultMsg) {
 	}
 
 	m.rebuildQueryJSONLines()
+	m.refreshCachedHitsTable()
 }
 
 func (m *Model) rebuildQueryJSONLines() {
@@ -869,12 +871,112 @@ func (m *Model) recomputeQueryMatches() {
 	}
 }
 
-// buildHitsTable extracts scannable dynamic columns, filtered rows, and original hit/row indices.
-func (m Model) buildHitsTable() ([]Column, []TableRow, []int) {
-	if len(m.queryPipeCols) > 0 {
-		return m.buildPipeHitsTable()
+const hitsCacheSlots = 8
+
+type preparedSearchHitItem struct {
+	id    string
+	index string
+	bag   string
+	row   TableRow
+}
+
+type preparedSearchHitsEntry struct {
+	searchResp  *client.SearchResponse
+	firstHitPtr *client.SearchHit
+	hitsLen     int
+	cols        []Column
+	allRows     []TableRow
+	allOrig     []int
+	items       []preparedSearchHitItem
+}
+
+type hitsTableCacheKey struct {
+	searchResp    *client.SearchResponse
+	firstHitPtr   *client.SearchHit
+	hitsLen       int
+	pipeColsFirst *string
+	pipeColsLen   int
+	pipeRowsFirst *[]string
+	pipeRowsLen   int
+	querySearch   string
+}
+
+type hitsTableCacheEntry struct {
+	key  hitsTableCacheKey
+	cols []Column
+	rows []TableRow
+	orig []int
+}
+
+var (
+	preparedHitsRing [hitsCacheSlots]atomic.Pointer[preparedSearchHitsEntry]
+	preparedHitsNext atomic.Uint32
+
+	hitsTableRing [hitsCacheSlots]atomic.Pointer[hitsTableCacheEntry]
+	hitsTableNext atomic.Uint32
+)
+
+func sliceFirstPtr[T any](s []T) *T {
+	if len(s) == 0 {
+		return nil
 	}
-	return m.buildSearchHitsTable()
+	return &s[0]
+}
+
+func (m Model) currentHitsTableCacheKey() hitsTableCacheKey {
+	var firstHit *client.SearchHit
+	var hitsLen int
+	if m.querySearchResp != nil {
+		firstHit = sliceFirstPtr(m.querySearchResp.Hits)
+		hitsLen = len(m.querySearchResp.Hits)
+	}
+	return hitsTableCacheKey{
+		searchResp:    m.querySearchResp,
+		firstHitPtr:   firstHit,
+		hitsLen:       hitsLen,
+		pipeColsFirst: sliceFirstPtr(m.queryPipeCols),
+		pipeColsLen:   len(m.queryPipeCols),
+		pipeRowsFirst: sliceFirstPtr(m.queryPipeRows),
+		pipeRowsLen:   len(m.queryPipeRows),
+		querySearch:   m.querySearch,
+	}
+}
+
+func (m Model) refreshCachedHitsTable() {
+	_, _, _ = m.buildHitsTable()
+}
+
+// buildHitsTable extracts scannable dynamic columns, filtered rows, and original hit/row indices.
+// Results are cached across render/scroll frames and invalidated only when response data or querySearch changes.
+func (m Model) buildHitsTable() ([]Column, []TableRow, []int) {
+	if len(m.queryPipeCols) == 0 && (m.querySearchResp == nil || len(m.querySearchResp.Hits) == 0) {
+		return nil, nil, nil
+	}
+	key := m.currentHitsTableCacheKey()
+	for i := 0; i < hitsCacheSlots; i++ {
+		if e := hitsTableRing[i].Load(); e != nil && e.key == key {
+			return e.cols, e.rows, e.orig
+		}
+	}
+
+	var (
+		cols []Column
+		rows []TableRow
+		orig []int
+	)
+	if len(m.queryPipeCols) > 0 {
+		cols, rows, orig = m.buildPipeHitsTable()
+	} else {
+		cols, rows, orig = m.buildSearchHitsTable()
+	}
+	slot := (hitsTableNext.Add(1) - 1) % hitsCacheSlots
+	hitsTableRing[slot].Store(&hitsTableCacheEntry{
+		key:  key,
+		cols: cols,
+		rows: rows,
+		orig: orig,
+	})
+	return cols, rows, orig
 }
 
 func (m Model) buildPipeHitsTable() ([]Column, []TableRow, []int) {
@@ -912,11 +1014,16 @@ func (m Model) buildPipeHitsTable() ([]Column, []TableRow, []int) {
 	return cols, rows, orig
 }
 
-func (m Model) buildSearchHitsTable() ([]Column, []TableRow, []int) {
-	if m.querySearchResp == nil || len(m.querySearchResp.Hits) == 0 {
-		return nil, nil, nil
+func loadOrPrepareSearchHits(sr *client.SearchResponse) *preparedSearchHitsEntry {
+	firstHit := sliceFirstPtr(sr.Hits)
+	hitsLen := len(sr.Hits)
+	for i := 0; i < hitsCacheSlots; i++ {
+		if e := preparedHitsRing[i].Load(); e != nil && e.searchResp == sr && e.firstHitPtr == firstHit && e.hitsLen == hitsLen {
+			return e
+		}
 	}
-	hits := render.CompactSearchHits(m.querySearchResp.Hits)
+
+	hits := render.CompactSearchHits(sr.Hits)
 	hasScore := false
 	for _, h := range hits {
 		if h.Score != nil {
@@ -943,19 +1050,58 @@ func (m Model) buildSearchHitsTable() ([]Column, []TableRow, []int) {
 		cols = append(cols, Column{Title: "_SOURCE", MinWidth: 24, Weight: 4})
 	}
 
-	rows := make([]TableRow, 0, len(hits))
-	orig := make([]int, 0, len(hits))
+	allRows := make([]TableRow, len(hits))
+	allOrig := make([]int, len(hits))
+	items := make([]preparedSearchHitItem, len(hits))
 	for hIdx, h := range hits {
 		fullCompactedJSON, _ := json.Marshal(h)
 		fullBag := redact.SanitizeInline(string(fullCompactedJSON))
-		if m.querySearch != "" && !matchesFilter(m.querySearch, h.ID, h.Index, fullBag) {
+		row := TableRow{
+			Key:   fmt.Sprintf("%d:%s/%s", hIdx, h.Index, h.ID),
+			Cells: buildSearchHitRowCells(h, hasScore, showIdx, topKeys),
+		}
+		allRows[hIdx] = row
+		allOrig[hIdx] = hIdx
+		items[hIdx] = preparedSearchHitItem{
+			id:    h.ID,
+			index: h.Index,
+			bag:   fullBag,
+			row:   row,
+		}
+	}
+
+	entry := &preparedSearchHitsEntry{
+		searchResp:  sr,
+		firstHitPtr: firstHit,
+		hitsLen:     hitsLen,
+		cols:        cols,
+		allRows:     allRows,
+		allOrig:     allOrig,
+		items:       items,
+	}
+	slot := (preparedHitsNext.Add(1) - 1) % hitsCacheSlots
+	preparedHitsRing[slot].Store(entry)
+	return entry
+}
+
+func (m Model) buildSearchHitsTable() ([]Column, []TableRow, []int) {
+	if m.querySearchResp == nil || len(m.querySearchResp.Hits) == 0 {
+		return nil, nil, nil
+	}
+	prep := loadOrPrepareSearchHits(m.querySearchResp)
+	if m.querySearch == "" {
+		return prep.cols, prep.allRows, prep.allOrig
+	}
+	rows := make([]TableRow, 0, len(prep.items))
+	orig := make([]int, 0, len(prep.items))
+	for hIdx, it := range prep.items {
+		if !matchesFilter(m.querySearch, it.id, it.index, it.bag) {
 			continue
 		}
-		cells := buildSearchHitRowCells(h, hasScore, showIdx, topKeys)
-		rows = append(rows, TableRow{Key: fmt.Sprintf("%d:%s/%s", hIdx, h.Index, h.ID), Cells: cells})
+		rows = append(rows, it.row)
 		orig = append(orig, hIdx)
 	}
-	return cols, rows, orig
+	return prep.cols, rows, orig
 }
 
 func buildSearchHitRowCells(h client.SearchHit, hasScore, showIdx bool, topKeys []string) []Cell {

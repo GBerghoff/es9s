@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -80,14 +81,46 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 		wantSample = 3
 	}
 
-	res := &render.InspectResult{Index: index}
-	if !explicitSection {
-		res.Summary = lookupIndexSummary(ctx, c, index)
+	needSummary := !explicitSection
+	needMappings := opts.showMappings || !explicitSection
+	needSettings := opts.showSettings || !explicitSection
+
+	var (
+		summary     *client.IndexInfo
+		allClosed   bool
+		mp          map[string]any
+		mappingsErr error
+		st          map[string]any
+		settingsErr error
+		wg          sync.WaitGroup
+	)
+	if needSummary {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			summary, allClosed = lookupIndexSummary(ctx, c, index)
+		}()
 	}
-	if opts.showMappings || !explicitSection {
-		mp, err := c.IndexMappings(ctx, index)
-		if err != nil {
-			return nil, err
+	if needMappings {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mp, mappingsErr = c.IndexMappings(ctx, index)
+		}()
+	}
+	if needSettings {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, settingsErr = c.IndexSettings(ctx, index)
+		}()
+	}
+	wg.Wait()
+
+	res := &render.InspectResult{Index: index, Summary: summary}
+	if needMappings {
+		if mappingsErr != nil {
+			return nil, mappingsErr
 		}
 		res.Mappings = render.FlattenMappings(mp)
 		for _, m := range res.Mappings {
@@ -96,15 +129,14 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 			}
 		}
 	}
-	if opts.showSettings || !explicitSection {
-		st, err := c.IndexSettings(ctx, index)
-		if err != nil {
-			return nil, err
+	if needSettings {
+		if settingsErr != nil {
+			return nil, settingsErr
 		}
 		res.Settings = st
 	}
 	if wantSample > 0 {
-		if !opts.sampleSet && res.Summary != nil && strings.EqualFold(strings.TrimSpace(res.Summary.Status), "close") {
+		if !opts.sampleSet && allClosed {
 			res.SampleWarning = "skipped sample_docs: index is closed"
 			return res, nil
 		}
@@ -127,20 +159,28 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 	return res, nil
 }
 
-func lookupIndexSummary(ctx context.Context, c *client.Client, index string) *client.IndexInfo {
+func lookupIndexSummary(ctx context.Context, c *client.Client, index string) (*client.IndexInfo, bool) {
 	indices, err := c.CatIndices(ctx, index)
-	if err != nil {
-		return nil
+	if err != nil || len(indices) == 0 {
+		return nil, false
+	}
+	allClosed := true
+	for i := range indices {
+		if !strings.EqualFold(strings.TrimSpace(indices[i].Status), "close") {
+			allClosed = false
+			break
+		}
 	}
 	for i := range indices {
 		if indices[i].Index == index {
-			return &indices[i]
+			isClosed := strings.EqualFold(strings.TrimSpace(indices[i].Status), "close")
+			return &indices[i], isClosed
 		}
 	}
 	if len(indices) == 1 {
-		return &indices[0]
+		return &indices[0], allClosed
 	}
-	return nil
+	return nil, allClosed
 }
 
 func writeInspectResult(rt *cliRuntime, res *render.InspectResult) error {
