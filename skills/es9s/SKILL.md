@@ -38,6 +38,8 @@ license: MIT
 | Run a bounded Lucene or Query DSL search (`--size 0` for pure `aggs`) | `es9s query [idx] -q 'status:500' --size 10 --sort '@timestamp:desc' --json` |
 | Run Elasticsearch ES\|QL query (tabular or JSON, no quote-escaping) | `es9s query --esql 'FROM idx \| STATS c=COUNT(*) BY status' --json` |
 | Run OpenSearch PPL query (tabular or JSON) | `es9s query --ppl 'source=idx \| stats count() by status' --json` |
+| Compare mappings, analyzers, vector dims, and settings across indices or profiles | `es9s diff staging:idx prod:idx --json` |
+| List snapshot repositories and recent or failed backups | `es9s snapshots [--failed] --json` |
 | Send arbitrary read-safe REST call with vector compaction | `es9s req GET /_nodes/stats --compact --json` |
 
 ## --json Shapes by Command
@@ -54,6 +56,8 @@ license: MIT
 - **`inspect`:** `{index, summary?, mappings?: [{path, type, subfields?}], settings?, sample_docs?, total_hits?, warnings?, sample_warning?}`.
 - **`query`:** `{took, timed_out, total_hits, total_relation, hits: [{_index, _id, _score?, _source?, fields?}], aggregations?, shards?: {total, successful, skipped?, failed, failures}}` (`shards` included when `failed > 0`). With `--esql` or `--ppl`: `{dialect, took?, columns: [{name, type}], rows: [[...]], row_count, total_rows?, truncated?}`.
 - **`req`:** Valid JSON response bodies (2xx or 4xx/5xx) pass through verbatim with 64-bit integer precision preserved (`--compact` / `-c` collapses `>32`-element numeric vectors to `"[<numeric_array len=N>]"` while preserving valid JSON); non-JSON text bodies emit `{status_code, body}`; empty 2xx bodies (`HEAD`) emit `{method, path, status_code, duration_ms, headers}`.
+- **`diff`:** `{left: {label, profile?, index, field_count}, right: {...}, identical, exit_code, summary: {breaking, warning, info, mapping_changes, setting_changes}, mapping_diffs: [{path, change, severity, left_type?, right_type?, detail?}], setting_diffs: [{key, change, severity, left?, right?}], warnings?}` (exits `0` if identical, `1` if drift detected unless `--exit-zero`).
+- **`snapshots`:** `{repositories: [{name, type, location?}], snapshots: [{repository, id, status, start_epoch, start_time?, end_time?, duration?, indices, successful_shards, failed_shards, total_shards}]}`.
 
 ## Exit Codes
 

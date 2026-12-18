@@ -1,0 +1,157 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
+	"github.com/GBerghoff/es9s/internal/render"
+)
+
+func runSnapshotsCLI(cfgPath string, tty bool, args ...string) (stdout string, stderr string, code int) {
+	var outBuf, errBuf bytes.Buffer
+	rt := &cliRuntime{
+		stdin:  strings.NewReader(""),
+		stdout: &outBuf,
+		stderr: &errBuf,
+		env:    func(string) string { return "" },
+		isTTY:  func(any) bool { return tty },
+	}
+	cw := &countingWriter{w: rt.stdout}
+	rt.out = cw
+	defer func() { rt.out = nil }()
+
+	root := newRootCmd(rt)
+	root.AddCommand(newSnapshotsCmd(rt))
+	root.SetArgs(append([]string{"--config", cfgPath}, args...))
+
+	err := root.Execute()
+	if err != nil {
+		var ce *exitcode.CodedError
+		if !errors.As(err, &ce) {
+			err = exitcode.New(exitcode.BadRequest, err.Error(), nil)
+		}
+		if rt.useJSON() && cw.n == 0 && err.Error() != "" {
+			_ = render.WriteJSON(cw, map[string]any{
+				"error":     true,
+				"exit_code": exitcode.CodeOf(err),
+				"message":   redact.SanitizeInline(err.Error()),
+			})
+		}
+		if msg := err.Error(); msg != "" {
+			_, _ = errBuf.WriteString(redact.SanitizeInline(msg) + "\n")
+		}
+		return outBuf.String(), errBuf.String(), exitcode.CodeOf(err)
+	}
+	return outBuf.String(), errBuf.String(), exitcode.OK
+}
+
+func TestCLISnapshotsJSONTextShortAndFilters(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_snapshot":
+			_, _ = w.Write([]byte(`{
+				"s3-prod": {
+					"type": "s3",
+					"settings": {"bucket": "prod-es-bkt", "base_path": "daily", "secret_key": "AWS_SECRET_VAL"}
+				},
+				"fs-archive": {
+					"type": "fs",
+					"settings": {"location": "/mnt/archive"}
+				}
+			}`))
+		case "/_cat/snapshots/s3-prod":
+			_, _ = w.Write([]byte(`[
+				{"id":"snap-old","status":"SUCCESS","start_epoch":"1700000100","start_time":"01:00:00","duration":"1.2m","indices":"10","successful_shards":"20","failed_shards":"0","total_shards":"20"},
+				{"id":"snap-partial","status":"PARTIAL","start_epoch":"1700000500","start_time":"02:00:00","duration":"2.0m","indices":"10","successful_shards":"18","failed_shards":"2","total_shards":"20"},
+				{"id":"snap-new","status":"IN_PROGRESS","start_epoch":"1700000900","start_time":"03:00:00","duration":"30s","indices":"10","successful_shards":"5","failed_shards":"0","total_shards":"20"}
+			]`))
+		case "/_cat/snapshots/fs-archive":
+			_, _ = w.Write([]byte(`[
+				{"id":"snap-fail","status":"FAILED","start_epoch":"1700000700","start_time":"02:30:00","duration":"10s","indices":"4","successful_shards":"0","failed_shards":"8","total_shards":"8"}
+			]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Default JSON output (piped) sorted newest-first across all repos.
+	jsonOut, errOut, code := runSnapshotsCLI(cfgPath, false, "snapshots", "--url", srv.URL)
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("snapshots --json failed: code=%d err=%q out=%q", code, errOut, jsonOut)
+	}
+	if strings.Contains(jsonOut, "AWS_SECRET_VAL") {
+		t.Fatalf("snapshot secret leaked into output:\n%s", jsonOut)
+	}
+	var parsed render.SnapshotsResult
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil {
+		t.Fatalf("unmarshal snapshots JSON: %v\n%s", err, jsonOut)
+	}
+	if len(parsed.Repositories) != 2 || len(parsed.Snapshots) != 4 {
+		t.Fatalf("expected 2 repos and 4 snapshots, got %+v", parsed)
+	}
+	if parsed.Snapshots[0].ID != "snap-new" || parsed.Snapshots[1].ID != "snap-fail" || parsed.Snapshots[2].ID != "snap-partial" || parsed.Snapshots[3].ID != "snap-old" {
+		t.Fatalf("expected StartEpoch descending order, got %+v", parsed.Snapshots)
+	}
+
+	// 2. --failed + --limit 1 returns only the newest failed/partial/incompatible snapshot.
+	failedOut, _, code := runSnapshotsCLI(cfgPath, false, "snapshots", "--url", srv.URL, "--failed", "--limit", "1")
+	if code != exitcode.OK {
+		t.Fatalf("snapshots --failed --limit 1 failed: code=%d", code)
+	}
+	var failedParsed render.SnapshotsResult
+	if err := json.Unmarshal([]byte(failedOut), &failedParsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(failedParsed.Snapshots) != 1 || failedParsed.Snapshots[0].ID != "snap-fail" {
+		t.Fatalf("expected only newest failed snapshot snap-fail, got %+v", failedParsed.Snapshots)
+	}
+
+	// 3. Positional [repository] in --text mode & --repo in --short mode.
+	textOut, _, code := runSnapshotsCLI(cfgPath, true, "snapshots", "s3-prod", "--url", srv.URL, "--text", "--no-color")
+	if code != exitcode.OK || !strings.Contains(textOut, "SHARDS (ok/fail)") || !strings.Contains(textOut, "snap-partial") || strings.Contains(textOut, "fs-archive") {
+		t.Fatalf("unexpected snapshots --text scoped output (code=%d):\n%s", code, textOut)
+	}
+
+	shortOut, _, code := runSnapshotsCLI(cfgPath, false, "snapshots", "--repo", "s3-prod", "--url", srv.URL, "--short", "--no-color")
+	if code != exitcode.OK || !strings.Contains(shortOut, "repos: 1  snapshots: 3 (ok=1 in_progress=1 failed=1)") {
+		t.Fatalf("unexpected snapshots --short output (code=%d):\n%s", code, shortOut)
+	}
+
+	// 4. Error handling: both positional and --repo, or negative --limit.
+	if _, _, code = runSnapshotsCLI(cfgPath, true, "snapshots", "s3-prod", "--repo", "s3-prod", "--url", srv.URL); code != exitcode.BadRequest {
+		t.Fatalf("expected exit 5 when combining positional repo and --repo, got %d", code)
+	}
+	if _, _, code = runSnapshotsCLI(cfgPath, true, "snapshots", "--limit", "-1", "--url", srv.URL); code != exitcode.BadRequest {
+		t.Fatalf("expected exit 5 for negative --limit, got %d", code)
+	}
+}
+
+func TestCLISnapshotsEmptyClusterEmitsEmptyArrays(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	out, errOut, code := runSnapshotsCLI(cfgPath, false, "snapshots", "--url", srv.URL)
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("empty snapshots failed: code=%d err=%q", code, errOut)
+	}
+	if strings.Contains(out, "null") || !strings.Contains(out, `"repositories": []`) || !strings.Contains(out, `"snapshots": []`) {
+		t.Fatalf("expected empty JSON slices (never null), got:\n%s", out)
+	}
+}

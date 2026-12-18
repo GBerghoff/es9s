@@ -19,12 +19,14 @@ const (
 
 // Snapshot holds pre-fetched cluster telemetry passed to DiagnoseSnapshot.
 type Snapshot struct {
-	Info      *client.ClusterInfo
-	Health    *client.ClusterHealth
-	Nodes     []client.NodeInfo
-	NodesErr  error
-	Shards    []client.ShardInfo
-	ShardsErr error
+	Info            *client.ClusterInfo
+	Health          *client.ClusterHealth
+	Nodes           []client.NodeInfo
+	NodesErr        error
+	Shards          []client.ShardInfo
+	ShardsErr       error
+	LifecycleErrors []client.LifecycleError
+	Breakers        []client.CircuitBreakerStat
 }
 
 // ClusterSummary aggregates high-level cluster capacity and shard state.
@@ -78,15 +80,19 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	}
 
 	var (
-		info      *client.ClusterInfo
-		infoErr   error
-		health    *client.ClusterHealth
-		healthErr error
-		nodes     []client.NodeInfo
-		nodesErr  error
-		wg        sync.WaitGroup
+		info          *client.ClusterInfo
+		infoErr       error
+		health        *client.ClusterHealth
+		healthErr     error
+		nodes         []client.NodeInfo
+		nodesErr      error
+		lifecycleErrs []client.LifecycleError
+		lcErr         error
+		breakers      []client.CircuitBreakerStat
+		breakersErr   error
+		wg            sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		info, infoErr = c.Info(ctx)
@@ -98,6 +104,14 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	go func() {
 		defer wg.Done()
 		nodes, nodesErr = c.CatNodes(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		lifecycleErrs, lcErr = c.LifecycleErrors(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		breakers, breakersErr = c.NodeBreakers(ctx)
 	}()
 	wg.Wait()
 
@@ -114,6 +128,12 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	if nodesErr != nil && exitcode.CodeOf(nodesErr) == exitcode.Connection {
 		return nil, nodesErr
 	}
+	if lcErr != nil && exitcode.CodeOf(lcErr) == exitcode.Connection {
+		return nil, lcErr
+	}
+	if breakersErr != nil && exitcode.CodeOf(breakersErr) == exitcode.Connection {
+		return nil, breakersErr
+	}
 
 	var (
 		shards    []client.ShardInfo
@@ -126,14 +146,27 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 		}
 	}
 
-	return DiagnoseSnapshot(ctx, c, Snapshot{
-		Info:      info,
-		Health:    health,
-		Nodes:     nodes,
-		NodesErr:  nodesErr,
-		Shards:    shards,
-		ShardsErr: shardsErr,
+	rep, err := DiagnoseSnapshot(ctx, c, Snapshot{
+		Info:            info,
+		Health:          health,
+		Nodes:           nodes,
+		NodesErr:        nodesErr,
+		Shards:          shards,
+		ShardsErr:       shardsErr,
+		LifecycleErrors: lifecycleErrs,
+		Breakers:        breakers,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if !isIgnorableOptionalDiagErr(lcErr) {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query index lifecycle state: %v", lcErr))
+	}
+	if !isIgnorableOptionalDiagErr(breakersErr) {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query node circuit breakers: %v", breakersErr))
+	}
+	rep.ExitCode = computeExitCode(rep)
+	return rep, nil
 }
 
 // DiagnoseSnapshot builds a diagnostic Report from pre-fetched cluster state.
@@ -183,6 +216,9 @@ func DiagnoseSnapshot(ctx context.Context, c *client.Client, snap Snapshot) (*Re
 	} else {
 		rep.Findings = append(rep.Findings, checkNodeResources(snap.Nodes, status, &rep.Summary)...)
 	}
+
+	rep.Findings = append(rep.Findings, checkCircuitBreakers(snap.Breakers)...)
+	rep.Findings = append(rep.Findings, checkLifecycleErrors(snap.LifecycleErrors, flavor)...)
 
 	if snap.ShardsErr != nil {
 		if exitcode.CodeOf(snap.ShardsErr) == exitcode.Connection {

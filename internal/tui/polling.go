@@ -13,8 +13,45 @@ import (
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
+	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
 )
+
+var (
+	breakerCacheMu sync.Mutex
+	breakerCache   = make(map[*client.Client][]client.CircuitBreakerStat)
+)
+
+func loadCachedBreakers(c *client.Client) ([]client.CircuitBreakerStat, bool) {
+	breakerCacheMu.Lock()
+	defer breakerCacheMu.Unlock()
+	stats, ok := breakerCache[c]
+	if !ok {
+		return nil, false
+	}
+	cp := make([]client.CircuitBreakerStat, len(stats))
+	copy(cp, stats)
+	return cp, true
+}
+
+func storeCachedBreakers(c *client.Client, stats []client.CircuitBreakerStat) {
+	breakerCacheMu.Lock()
+	defer breakerCacheMu.Unlock()
+	if len(breakerCache) >= 16 {
+		clear(breakerCache)
+	}
+	cp := make([]client.CircuitBreakerStat, len(stats))
+	copy(cp, stats)
+	breakerCache[c] = cp
+}
+
+func isIgnorableBreakerErr(err error) bool {
+	if err == nil {
+		return true
+	}
+	code := exitcode.CodeOf(err)
+	return code == exitcode.BadRequest || code == exitcode.Auth || strings.Contains(err.Error(), "(HTTP 501)")
+}
 
 // PoolRate captures the delta and per-second rate of rejections between consecutive polls.
 type PoolRate struct {
@@ -146,15 +183,40 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		aliasesErr     error
 		threadPools    []client.ThreadPoolInfo
 		threadPoolsErr error
+		lifecycleErrs  []client.LifecycleError
+		breakers       []client.CircuitBreakerStat
 		wg             sync.WaitGroup
 	)
 
-	wg.Add(5)
+	cachedBreakers, haveCachedBreakers := loadCachedBreakers(c)
+	refreshBreakers := opts.forceFull || opts.seq <= 1 || opts.seq%3 == 0 || !haveCachedBreakers
+
+	wg.Add(6)
 	go func() { defer wg.Done(); indices, indicesLocal, indicesErr = c.CatIndicesResilient(ctx, "") }()
 	go func() { defer wg.Done(); nodes, nodesErr = c.CatNodes(ctx) }()
 	go func() { defer wg.Done(); tasks, tasksErr = c.CatTasks(ctx) }()
 	go func() { defer wg.Done(); aliases, aliasesErr = c.CatAliases(ctx, "") }()
 	go func() { defer wg.Done(); threadPools, threadPoolsErr = c.CatThreadPool(ctx, "") }()
+	go func() {
+		defer wg.Done()
+		lifecycleErrs, _ = c.LifecycleErrorsForFlavor(ctx, info.Flavor)
+	}()
+
+	if refreshBreakers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fetched, bErr := c.NodeBreakers(ctx)
+			if bErr == nil || isIgnorableBreakerErr(bErr) {
+				storeCachedBreakers(c, fetched)
+				breakers = fetched
+			} else if haveCachedBreakers {
+				breakers = cachedBreakers
+			}
+		}()
+	} else {
+		breakers = cachedBreakers
+	}
 
 	if skipShards {
 		shards = opts.prevShards
@@ -174,12 +236,14 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 	usedLocalCache := healthLocal || indicesLocal || shardsLocal
 	fp := unassignedFingerprint(health, shards)
 	snap := doctor.Snapshot{
-		Info:      info,
-		Health:    health,
-		Nodes:     nodes,
-		NodesErr:  nodesErr,
-		Shards:    shards,
-		ShardsErr: shardsErr,
+		Info:            info,
+		Health:          health,
+		Nodes:           nodes,
+		NodesErr:        nodesErr,
+		Shards:          shards,
+		ShardsErr:       shardsErr,
+		LifecycleErrors: lifecycleErrs,
+		Breakers:        breakers,
 	}
 
 	var rep *doctor.Report
@@ -253,17 +317,22 @@ func isNodeResourceFinding(code string) bool {
 	switch code {
 	case "DISK_FLOOD_WATERMARK", "DISK_HIGH_WATERMARK", "DISK_LOW_WATERMARK",
 		"DISK_FLOOD_STAGE", "DISK_WATERMARK_HIGH", "DISK_WATERMARK_LOW", "GREEN_HIGH_DISK",
-		"JVM_HEAP_CRITICAL", "JVM_HEAP_HIGH", "CLUSTER_RED_UNASSIGNED_PRIMARIES", "CLUSTER_YELLOW_RECOVERING":
+		"JVM_HEAP_CRITICAL", "JVM_HEAP_HIGH", "CIRCUIT_BREAKER_TRIPPED",
+		"CLUSTER_RED_UNASSIGNED_PRIMARIES", "CLUSTER_YELLOW_RECOVERING":
 		return true
 	default:
 		return false
 	}
 }
 
+func isLifecycleFinding(code string) bool {
+	return code == "ILM_POLICY_ERROR" || code == "ISM_POLICY_ERROR"
+}
+
 func mergeCachedExplainFindings(fresh, prev []doctor.Finding) []doctor.Finding {
 	var cached []doctor.Finding
 	for _, f := range prev {
-		if !isNodeResourceFinding(f.Code) {
+		if !isNodeResourceFinding(f.Code) && !isLifecycleFinding(f.Code) {
 			cached = append(cached, f)
 		}
 	}

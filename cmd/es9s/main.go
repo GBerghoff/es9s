@@ -114,6 +114,8 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 	cmd.AddCommand(newInspectCmd(rt))
 	cmd.AddCommand(newQueryCmd(rt))
 	cmd.AddCommand(newReqCmd(rt))
+	cmd.AddCommand(newSnapshotsCmd(rt))
+	cmd.AddCommand(newDiffCmd(rt))
 	cmd.AddCommand(newProfileCmd(rt))
 	cmd.AddCommand(newCompletionCmd(rt))
 	registerCompletions(cmd, rt)
