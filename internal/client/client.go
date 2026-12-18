@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,13 @@ var forbiddenBaseSuffixes = []string{
 	"/_delete_by_query",
 	"/_update_by_query",
 	"/_reindex",
+	"/_flush",
+	"/_refresh",
+	"/_synced_flush",
+	"/_flush/synced",
+	"/_forcemerge",
+	"/_cache/clear",
+	"/_search/scroll",
 }
 
 // Client communicates with Elasticsearch and OpenSearch clusters via raw JSON HTTP.
@@ -42,6 +50,8 @@ type Client struct {
 	awsCreds          *AWSCredentials
 	nowFunc           func() time.Time
 	httpClient        *http.Client
+	secretReplacer    *strings.Replacer
+	scrubReady        bool
 	useClusterManager atomic.Bool
 }
 
@@ -103,11 +113,27 @@ func NewWithEnv(cfg config.Resolved, env func(string) string) (*Client, error) {
 	}
 
 	return &Client{
-		baseURL:    u,
-		cfg:        cfg,
-		awsCreds:   awsCreds,
-		httpClient: httpClient,
+		baseURL:        u,
+		cfg:            cfg,
+		awsCreds:       awsCreds,
+		httpClient:     httpClient,
+		secretReplacer: buildClientSecretReplacer(cfg, awsCreds),
+		scrubReady:     true,
 	}, nil
+}
+
+func normalizeClientBasePath(rawPath string) string {
+	parts := strings.Split(strings.ToLower(rawPath), "/")
+	segs := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			segs = append(segs, p)
+		}
+	}
+	if len(segs) == 0 {
+		return ""
+	}
+	return "/" + strings.Join(segs, "/")
 }
 
 func parseAndValidateBaseURL(cfg *config.Resolved) (*url.URL, error) {
@@ -127,11 +153,14 @@ func parseAndValidateBaseURL(cfg *config.Resolved) (*url.URL, error) {
 		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q", redact.URL(cfg.URL)), safeErr)
 	}
 
-	cleanBasePath := strings.ToLower(strings.TrimRight(u.Path, "/"))
+	cleanBasePath := normalizeClientBasePath(u.Path)
 	for _, suf := range forbiddenBaseSuffixes {
 		if strings.HasSuffix(cleanBasePath, suf) {
 			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL path %q: cannot end with %q", redact.SanitizeInline(u.Path), suf), nil)
 		}
+	}
+	if strings.Contains(cleanBasePath+"/", "/_search/scroll/") {
+		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL path %q: cannot target scroll endpoint", redact.SanitizeInline(u.Path)), nil)
 	}
 	return u, nil
 }
@@ -303,31 +332,85 @@ func (c *Client) Scrub(s string) string {
 	return c.scrub(s)
 }
 
-func (c *Client) scrub(s string) string {
-	if c == nil {
-		return redact.ScrubSecrets(s)
-	}
-	secrets := make([]string, 0, 9+len(c.cfg.Headers)*2)
-	secrets = append(secrets, c.cfg.Password, c.cfg.APIKey, c.cfg.Bearer)
-	if trimmedKey := strings.TrimSpace(c.cfg.APIKey); trimmedKey != "" {
-		secrets = append(secrets, trimmedKey)
+func buildClientSecretReplacer(cfg config.Resolved, awsCreds *AWSCredentials) *strings.Replacer {
+	candidates := make([]string, 0, 9+len(cfg.Headers)*2)
+	candidates = append(candidates, cfg.Password, cfg.APIKey, cfg.Bearer)
+	if trimmedKey := strings.TrimSpace(cfg.APIKey); trimmedKey != "" {
+		candidates = append(candidates, trimmedKey)
 		if strings.Contains(trimmedKey, ":") {
-			secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(trimmedKey)))
+			candidates = append(candidates, base64.StdEncoding.EncodeToString([]byte(trimmedKey)))
 		}
 	}
-	if trimmedBearer := strings.TrimSpace(c.cfg.Bearer); trimmedBearer != "" {
-		secrets = append(secrets, trimmedBearer)
+	if trimmedBearer := strings.TrimSpace(cfg.Bearer); trimmedBearer != "" {
+		candidates = append(candidates, trimmedBearer)
 	}
-	if c.cfg.User != "" || c.cfg.Password != "" {
-		secrets = append(secrets, base64.StdEncoding.EncodeToString([]byte(c.cfg.User+":"+c.cfg.Password)))
+	if cfg.User != "" || cfg.Password != "" {
+		candidates = append(candidates, base64.StdEncoding.EncodeToString([]byte(cfg.User+":"+cfg.Password)))
 	}
-	if c.awsCreds != nil {
-		secrets = append(secrets, c.awsCreds.SecretAccessKey, c.awsCreds.SessionToken)
+	if awsCreds != nil {
+		candidates = append(candidates, awsCreds.SecretAccessKey, awsCreds.SessionToken)
 	}
-	for _, hv := range c.cfg.Headers {
-		secrets = append(secrets, hv, strings.TrimSpace(hv))
+	for _, hv := range cfg.Headers {
+		candidates = append(candidates, hv, strings.TrimSpace(hv))
 	}
-	return redact.ScrubSecrets(s, secrets...)
+
+	seen := make(map[string]struct{}, len(candidates))
+	unique := make([]string, 0, len(candidates))
+	for _, sec := range candidates {
+		if sec == "" {
+			continue
+		}
+		if _, dup := seen[sec]; dup {
+			continue
+		}
+		seen[sec] = struct{}{}
+		unique = append(unique, sec)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	sort.Slice(unique, func(i, j int) bool {
+		if len(unique[i]) != len(unique[j]) {
+			return len(unique[i]) > len(unique[j])
+		}
+		return unique[i] < unique[j]
+	})
+	pairs := make([]string, 0, len(unique)*2)
+	for _, sec := range unique {
+		pairs = append(pairs, sec, redact.RedactedValue)
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func (c *Client) scrub(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := redact.ScrubSecrets(s)
+	if c == nil {
+		return out
+	}
+	repl := c.secretReplacer
+	if !c.scrubReady {
+		repl = buildClientSecretReplacer(c.cfg, c.awsCreds)
+	}
+	if repl != nil {
+		out = repl.Replace(out)
+	}
+	return out
+}
+
+func readBoundedResponseBody(body io.Reader, contentLength int64) ([]byte, error) {
+	limited := io.LimitReader(body, maxResponseBytes+1)
+	if contentLength > 0 && contentLength <= maxResponseBytes {
+		var buf bytes.Buffer
+		buf.Grow(int(contentLength) + bytes.MinRead)
+		if _, err := buf.ReadFrom(limited); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+	return io.ReadAll(limited)
 }
 
 func (c *Client) doHTTP(ctx context.Context, method, rawPath string, body []byte) (int, http.Header, []byte, int64, error) {
@@ -336,7 +419,7 @@ func (c *Client) doHTTP(ctx context.Context, method, rawPath string, body []byte
 
 func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, body []byte, accept string) (int, http.Header, []byte, int64, error) {
 	m := strings.ToUpper(strings.TrimSpace(method))
-	if err := CheckWriteGuard(m, rawPath, c.cfg.AllowWrite); err != nil {
+	if err := CheckWriteGuardWithBody(m, rawPath, body, c.cfg.AllowWrite); err != nil {
 		return 0, nil, nil, 0, err
 	}
 
@@ -378,7 +461,7 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, b
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	respBytes, err := readBoundedResponseBody(resp.Body, resp.ContentLength)
 	if err != nil {
 		safeErr := errors.New(redact.SanitizeInline(c.scrub(err.Error())))
 		return resp.StatusCode, redact.Headers(resp.Header), nil, durMs, exitcode.New(exitcode.Connection, fmt.Sprintf("read response for %s %s", safeM, safePath), safeErr)

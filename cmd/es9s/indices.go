@@ -49,11 +49,11 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 			explicitDotPattern := strings.HasPrefix(targetPattern, ".")
 			hiddenSystemUnhealthy := 0
 			for _, idx := range indices {
-				if unhealthy && (idx.Health == "green" || idx.Status == "close") {
+				if unhealthy && !isUnhealthyIndex(idx) {
 					continue
 				}
 				if !includeSystem && !explicitDotPattern && client.IsSystemIndex(idx.Index) {
-					if idx.Health != "green" && idx.Status != "close" {
+					if isUnhealthyIndex(idx) {
 						hiddenSystemUnhealthy++
 					}
 					continue
@@ -85,6 +85,12 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 	cmd.Flags().BoolVar(&includeSystem, "include-system", false, "Include dot-prefixed system indices")
 	cmd.Flags().StringVar(&sortBy, "sort", "name", "Sort order: name, docs, size, health")
 	return cmd
+}
+
+func isUnhealthyIndex(idx client.IndexInfo) bool {
+	h := strings.ToLower(strings.TrimSpace(idx.Health))
+	st := strings.ToLower(strings.TrimSpace(idx.Status))
+	return st != "close" && (h == "yellow" || h == "red")
 }
 
 func sortIndices(items []client.IndexInfo, by string) error {

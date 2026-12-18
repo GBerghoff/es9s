@@ -214,41 +214,22 @@ func (m Model) buildMastheadVitals(availW int) string {
 }
 
 func (m Model) countUnassignedPriRep() (int, int) {
-	pri, rep := 0, 0
-	for _, sh := range m.shards {
-		if strings.EqualFold(sh.State, "UNASSIGNED") {
-			if sh.Primary {
-				pri++
-			} else {
-				rep++
-			}
-		}
-	}
-	return pri, rep
+	d, _ := m.derivedSnapshot()
+	return d.unassignedPri, d.unassignedRep
 }
 
 func (m Model) renderWorkspaceStrip(short bool) string {
 	st := m.styles
 	tabs := make([]string, 0, len(orderedViews))
 
+	d, _ := m.derivedSnapshot()
 	triageCount := m.unfilteredTriageCount()
-	hotNodes := 0
-	for _, n := range m.nodes {
-		np := m.nodePressure[n.Name]
-		if n.HeapPercent >= 85 || n.DiskUsedPercent >= 85 || np.TotalRejDelta > 0 {
-			hotNodes++
-		}
-	}
+	hotNodes := d.hotNodeCount
 	unassignedCount := 0
 	if m.health != nil {
 		unassignedCount = m.health.UnassignedShards
 	}
-	slowTasks := 0
-	for _, tk := range m.tasks {
-		if !isInternalMonitorTask(tk) && tk.RunningTimeNs >= int64(10*time.Second) {
-			slowTasks++
-		}
-	}
+	slowTasks := d.slowTaskCount
 
 	for i, v := range orderedViews {
 		name := v.String()
@@ -578,34 +559,55 @@ func (m Model) renderNodesTable(width, height int) []string {
 		{Title: "REJ/Q", MinWidth: 8, Weight: 1, RightAlign: true},
 		{Title: "SHARDS", MinWidth: 6, Weight: 0, RightAlign: true},
 	}
-	tRows := make([]TableRow, 0, len(rows))
-	for _, n := range rows {
-		np := m.nodePressure[n.Name]
-		marker, mTone := nodeStatusMarker(n, np)
-		rejCell := Cell{Text: "0/s", Tone: ToneDim}
-		switch {
-		case np.TotalRejDelta > 0:
-			rejCell = Cell{Text: fmt.Sprintf("+%.0f/s", max(1.0, np.TotalRejPerSec)), Tone: ToneFail}
-		case np.TotalQueue > 0:
-			rejCell = Cell{Text: fmt.Sprintf("q:%d", np.TotalQueue), Tone: ToneWarn}
-		}
-		tRows = append(tRows, TableRow{
-			Key: n.Name,
-			Cells: []Cell{
-				{Text: marker, Tone: mTone},
-				{Text: s(n.Name), Tone: ToneBright, TruncMiddle: true},
-				{Text: s(n.IP), Tone: ToneDim},
-				{Text: fmt.Sprintf("%.0f%%", n.CPUPercent), Tone: percentTone(n.CPUPercent, 80, 95)},
-				{Text: fmt.Sprintf("%.2f", n.Load1m), Tone: ToneDefault},
-				{Text: fmt.Sprintf("%.0f%%", n.HeapPercent), Tone: percentTone(n.HeapPercent, 85, 92)},
-				{Text: fmt.Sprintf("%.1f%%", n.DiskUsedPercent), Tone: percentTone(n.DiskUsedPercent, 85, 90)},
-				rejCell,
-				{Text: fmt.Sprintf("%d", n.ShardCount), Tone: ToneDefault},
-			},
-		})
-	}
 	ts := m.tableStates[ViewNodes]
-	res := renderStyledTable(cols, tRows, &ts, width, height, m.emptyTableHint(ViewNodes), m.styles)
+	res := renderVirtualStyledTable(
+		cols,
+		len(rows),
+		func(i int) string { return rows[i].Name },
+		func(target string) int {
+			for i := range rows {
+				if rows[i].Name == target {
+					return i
+				}
+			}
+			return -1
+		},
+		func(i int) TableRow {
+			n := rows[i]
+			np := m.nodePressure[n.Name]
+			marker, mTone := nodeStatusMarker(n, np)
+			rejCell := Cell{Text: "0/s", Tone: ToneDim}
+			switch {
+			case np.TotalRejDelta > 0:
+				rejCell = Cell{Text: fmt.Sprintf("+%.0f/s", max(1.0, np.TotalRejPerSec)), Tone: ToneFail}
+			case np.TotalQueue > 0:
+				rejCell = Cell{Text: fmt.Sprintf("q:%d", np.TotalQueue), Tone: ToneWarn}
+			}
+			diskTone := ToneDim
+			if isDataNodeRole(n.Role) {
+				diskTone = percentTone(n.DiskUsedPercent, 85, 90)
+			}
+			return TableRow{
+				Key: n.Name,
+				Cells: []Cell{
+					{Text: marker, Tone: mTone},
+					{Text: s(n.Name), Tone: ToneBright, TruncMiddle: true},
+					{Text: s(n.IP), Tone: ToneDim},
+					{Text: fmt.Sprintf("%.0f%%", n.CPUPercent), Tone: percentTone(n.CPUPercent, 80, 95)},
+					{Text: fmt.Sprintf("%.2f", n.Load1m), Tone: ToneDefault},
+					{Text: fmt.Sprintf("%.0f%%", n.HeapPercent), Tone: percentTone(n.HeapPercent, 85, 92)},
+					{Text: fmt.Sprintf("%.1f%%", n.DiskUsedPercent), Tone: diskTone},
+					rejCell,
+					{Text: fmt.Sprintf("%d", n.ShardCount), Tone: ToneDefault},
+				},
+			}
+		},
+		&ts,
+		width,
+		height,
+		m.emptyTableHint(ViewNodes),
+		m.styles,
+	)
 	m.tableStates[ViewNodes] = ts
 	return res
 }
@@ -615,10 +617,11 @@ func nodeStatusMarker(n client.NodeInfo, np NodePressure) (string, CellTone) {
 	if n.Master {
 		marker, mTone = "★", ToneAccent
 	}
-	if np.TotalRejDelta > 0 || n.HeapPercent >= 92 || n.DiskUsedPercent >= 90 {
+	isData := isDataNodeRole(n.Role)
+	if np.TotalRejDelta > 0 || n.HeapPercent >= 92 || (isData && n.DiskUsedPercent >= 90) {
 		return "✖", ToneFail
 	}
-	if n.HeapPercent >= 85 || n.DiskUsedPercent >= 85 || np.TotalQueue > 0 {
+	if n.HeapPercent >= 85 || (isData && n.DiskUsedPercent >= 85) || np.TotalQueue > 0 {
 		if !n.Master {
 			marker = "▲"
 		}
@@ -639,41 +642,58 @@ func (m Model) renderIndicesTable(width, height int) []string {
 		{Title: "DEL%", MinWidth: 6, Weight: 0, RightAlign: true},
 		{Title: "SIZE", MinWidth: 9, Weight: 1, RightAlign: true},
 	}
-	tRows := make([]TableRow, 0, len(rows))
-	for _, idx := range rows {
-		glyph, gTone := indexStatusGlyph(idx.Health, idx.Status)
-		aliasSummary, aliasTone := m.formatIndexAliasesCell(idx.Index)
-		delPct := deletedDocsPercent(idx.DocsCount, idx.DocsDeleted)
-		delTone := ToneDim
-		if delPct >= 30 {
-			delTone = ToneFail
-		} else if delPct >= 10 {
-			delTone = ToneWarn
-		} else if delPct > 0 {
-			delTone = ToneDefault
-		}
-		nameTone := ToneBright
-		switch idx.Health {
-		case "red":
-			nameTone = ToneFail
-		case "yellow":
-			nameTone = ToneWarn
-		}
-		tRows = append(tRows, TableRow{
-			Key: idx.Index,
-			Cells: []Cell{
-				{Text: glyph, Tone: gTone},
-				{Text: s(idx.Index), Tone: nameTone, TruncMiddle: true},
-				{Text: aliasSummary, Tone: aliasTone, TruncMiddle: true},
-				{Text: fmt.Sprintf("%dp/%dr", idx.Primary, idx.Replica), Tone: ToneDefault},
-				{Text: render.FormatCount(idx.DocsCount), Tone: ToneDefault},
-				{Text: fmt.Sprintf("%.1f%%", delPct), Tone: delTone},
-				{Text: render.FormatBytes(idx.StoreBytes), Tone: ToneDefault},
-			},
-		})
-	}
 	ts := m.tableStates[ViewIndices]
-	res := renderStyledTable(cols, tRows, &ts, width, height, m.emptyTableHint(ViewIndices), m.styles)
+	res := renderVirtualStyledTable(
+		cols,
+		len(rows),
+		func(i int) string { return rows[i].Index },
+		func(target string) int {
+			for i := range rows {
+				if rows[i].Index == target {
+					return i
+				}
+			}
+			return -1
+		},
+		func(i int) TableRow {
+			idx := rows[i]
+			glyph, gTone := indexStatusGlyph(idx.Health, idx.Status)
+			aliasSummary, aliasTone := m.formatIndexAliasesCell(idx.Index)
+			delPct := deletedDocsPercent(idx.DocsCount, idx.DocsDeleted)
+			delTone := ToneDim
+			if delPct >= 30 {
+				delTone = ToneFail
+			} else if delPct >= 10 {
+				delTone = ToneWarn
+			} else if delPct > 0 {
+				delTone = ToneDefault
+			}
+			nameTone := ToneBright
+			switch idx.Health {
+			case "red":
+				nameTone = ToneFail
+			case "yellow":
+				nameTone = ToneWarn
+			}
+			return TableRow{
+				Key: idx.Index,
+				Cells: []Cell{
+					{Text: glyph, Tone: gTone},
+					{Text: s(idx.Index), Tone: nameTone, TruncMiddle: true},
+					{Text: aliasSummary, Tone: aliasTone, TruncMiddle: true},
+					{Text: fmt.Sprintf("%dp/%dr", idx.Primary, idx.Replica), Tone: ToneDefault},
+					{Text: render.FormatCount(idx.DocsCount), Tone: ToneDefault},
+					{Text: fmt.Sprintf("%.1f%%", delPct), Tone: delTone},
+					{Text: render.FormatBytes(idx.StoreBytes), Tone: ToneDefault},
+				},
+			}
+		},
+		&ts,
+		width,
+		height,
+		m.emptyTableHint(ViewIndices),
+		m.styles,
+	)
 	m.tableStates[ViewIndices] = ts
 	return res
 }
@@ -681,12 +701,8 @@ func (m Model) renderIndicesTable(width, height int) []string {
 func (m Model) renderAliasesTable(width, height int) []string {
 	s := redact.SanitizeInline
 	rows := m.filteredAliases()
-	writeCounts := make(map[string]int)
-	for _, a := range m.aliases {
-		if a.IsWriteIndex {
-			writeCounts[a.Alias]++
-		}
-	}
+	d, _ := m.derivedSnapshot()
+	writeCounts := d.writeAliasCounts
 	cols := []Column{
 		{Title: "ALIAS", MinWidth: 16, Weight: 3, TruncMiddle: true},
 		{Title: "TARGET INDEX", MinWidth: 18, Weight: 3, TruncMiddle: true},
@@ -694,40 +710,57 @@ func (m Model) renderAliasesTable(width, height int) []string {
 		{Title: "FILTER", MinWidth: 8, Weight: 0},
 		{Title: "ROUTING", MinWidth: 10, Weight: 1},
 	}
-	tRows := make([]TableRow, 0, len(rows))
-	for _, a := range rows {
-		wrText, wrTone := "read", ToneDim
-		if a.IsWriteIndex {
-			if writeCounts[a.Alias] > 1 {
-				wrText, wrTone = "✖ multi!", ToneFail
-			} else {
-				wrText, wrTone = "★ write", ToneAccent
-			}
-		}
-		fltText, fltTone := "—", ToneDim
-		if a.HasFilter {
-			fltText, fltTone = "filtered", ToneWarn
-		}
-		route := s(a.RoutingSearch)
-		if a.RoutingIndex != "" && a.RoutingIndex != a.RoutingSearch {
-			route = s(a.RoutingIndex) + "/" + route
-		}
-		if route == "" {
-			route = "—"
-		}
-		tRows = append(tRows, TableRow{
-			Key: a.Alias + "->" + a.Index,
-			Cells: []Cell{
-				{Text: s(a.Alias), Tone: ToneBright, TruncMiddle: true},
-				{Text: s(a.Index), Tone: ToneDefault, TruncMiddle: true},
-				{Text: wrText, Tone: wrTone},
-				{Text: fltText, Tone: fltTone},
-				{Text: route, Tone: ToneDim},
-			},
-		})
-	}
 	ts := m.tableStates[ViewAliases]
-	res := renderStyledTable(cols, tRows, &ts, width, height, m.emptyTableHint(ViewAliases), m.styles)
+	res := renderVirtualStyledTable(
+		cols,
+		len(rows),
+		func(i int) string { return rows[i].Alias + "->" + rows[i].Index },
+		func(target string) int {
+			for i := range rows {
+				if matchAliasKey(rows[i], target) {
+					return i
+				}
+			}
+			return -1
+		},
+		func(i int) TableRow {
+			a := rows[i]
+			wrText, wrTone := "read", ToneDim
+			if a.IsWriteIndex {
+				if writeCounts[a.Alias] > 1 {
+					wrText, wrTone = "✖ multi!", ToneFail
+				} else {
+					wrText, wrTone = "★ write", ToneAccent
+				}
+			}
+			fltText, fltTone := "—", ToneDim
+			if a.HasFilter {
+				fltText, fltTone = "filtered", ToneWarn
+			}
+			route := s(a.RoutingSearch)
+			if a.RoutingIndex != "" && a.RoutingIndex != a.RoutingSearch {
+				route = s(a.RoutingIndex) + "/" + route
+			}
+			if route == "" {
+				route = "—"
+			}
+			return TableRow{
+				Key: a.Alias + "->" + a.Index,
+				Cells: []Cell{
+					{Text: s(a.Alias), Tone: ToneBright, TruncMiddle: true},
+					{Text: s(a.Index), Tone: ToneDefault, TruncMiddle: true},
+					{Text: wrText, Tone: wrTone},
+					{Text: fltText, Tone: fltTone},
+					{Text: route, Tone: ToneDim},
+				},
+			}
+		},
+		&ts,
+		width,
+		height,
+		m.emptyTableHint(ViewAliases),
+		m.styles,
+	)
 	m.tableStates[ViewAliases] = ts
 	return res
 }
@@ -744,33 +777,50 @@ func (m Model) renderShardsTable(width, height int) []string {
 		{Title: "NODE", MinWidth: 12, Weight: 2, TruncMiddle: true},
 		{Title: "REASON", MinWidth: 14, Weight: 2},
 	}
-	tRows := make([]TableRow, 0, len(rows))
-	for _, sh := range rows {
-		stTone := shardStateTone(sh)
-		nodeStr := s(sh.Node)
-		if nodeStr == "" {
-			nodeStr = "—"
-		}
-		reason := s(sh.UnassignedReason)
-		rTone := ToneDim
-		if reason != "" {
-			rTone = stTone
-		}
-		tRows = append(tRows, TableRow{
-			Key: fmt.Sprintf("%s#%d#%s", sh.Index, sh.Shard, sh.PriRep),
-			Cells: []Cell{
-				{Text: s(sh.Index), Tone: ToneBright, TruncMiddle: true},
-				{Text: fmt.Sprintf("%d%s", sh.Shard, s(sh.PriRep)), Tone: stTone},
-				{Text: s(sh.State), Tone: stTone},
-				{Text: render.FormatCount(sh.Docs), Tone: ToneDefault},
-				{Text: render.FormatBytes(sh.StoreBytes), Tone: ToneDefault},
-				{Text: nodeStr, Tone: ToneDefault, TruncMiddle: true},
-				{Text: reason, Tone: rTone},
-			},
-		})
-	}
 	ts := m.tableStates[ViewShards]
-	res := renderStyledTable(cols, tRows, &ts, width, height, m.emptyTableHint(ViewShards), m.styles)
+	res := renderVirtualStyledTable(
+		cols,
+		len(rows),
+		func(i int) string { return formatShardKey(rows[i]) },
+		func(target string) int {
+			for i := range rows {
+				if matchShardKey(rows[i], target) {
+					return i
+				}
+			}
+			return -1
+		},
+		func(i int) TableRow {
+			sh := rows[i]
+			stTone := shardStateTone(sh)
+			nodeStr := s(sh.Node)
+			if nodeStr == "" {
+				nodeStr = "—"
+			}
+			reason := s(sh.UnassignedReason)
+			rTone := ToneDim
+			if reason != "" {
+				rTone = stTone
+			}
+			return TableRow{
+				Key: formatShardKey(sh),
+				Cells: []Cell{
+					{Text: s(sh.Index), Tone: ToneBright, TruncMiddle: true},
+					{Text: fmt.Sprintf("%d%s", sh.Shard, s(sh.PriRep)), Tone: stTone},
+					{Text: s(sh.State), Tone: stTone},
+					{Text: render.FormatCount(sh.Docs), Tone: ToneDefault},
+					{Text: render.FormatBytes(sh.StoreBytes), Tone: ToneDefault},
+					{Text: nodeStr, Tone: ToneDefault, TruncMiddle: true},
+					{Text: reason, Tone: rTone},
+				},
+			}
+		},
+		&ts,
+		width,
+		height,
+		m.emptyTableHint(ViewShards),
+		m.styles,
+	)
 	m.tableStates[ViewShards] = ts
 	return res
 }
@@ -786,28 +836,45 @@ func (m Model) renderTasksTable(width, height int) []string {
 		{Title: "TASK_ID", MinWidth: 15, Weight: 2, TruncMiddle: true},
 		{Title: "DESCRIPTION", MinWidth: 16, Weight: 3},
 	}
-	tRows := make([]TableRow, 0, len(rows))
-	for _, tk := range rows {
-		rtTone := ToneDefault
-		if tk.RunningTimeNs >= int64(60*time.Second) {
-			rtTone = ToneFail
-		} else if tk.RunningTimeNs >= int64(10*time.Second) {
-			rtTone = ToneWarn
-		}
-		tRows = append(tRows, TableRow{
-			Key: tk.TaskID,
-			Cells: []Cell{
-				{Text: s(tk.Node), Tone: ToneDefault, TruncMiddle: true},
-				{Text: s(tk.Action), Tone: ToneBright},
-				{Text: s(tk.Type), Tone: ToneDim},
-				{Text: s(tk.RunningTime), Tone: rtTone},
-				{Text: s(tk.TaskID), Tone: ToneAccent, TruncMiddle: true},
-				{Text: s(tk.Description), Tone: ToneDefault},
-			},
-		})
-	}
 	ts := m.tableStates[ViewTasks]
-	res := renderStyledTable(cols, tRows, &ts, width, height, m.emptyTableHint(ViewTasks), m.styles)
+	res := renderVirtualStyledTable(
+		cols,
+		len(rows),
+		func(i int) string { return rows[i].TaskID },
+		func(target string) int {
+			for i := range rows {
+				if rows[i].TaskID == target {
+					return i
+				}
+			}
+			return -1
+		},
+		func(i int) TableRow {
+			tk := rows[i]
+			rtTone := ToneDefault
+			if tk.RunningTimeNs >= int64(60*time.Second) {
+				rtTone = ToneFail
+			} else if tk.RunningTimeNs >= int64(10*time.Second) {
+				rtTone = ToneWarn
+			}
+			return TableRow{
+				Key: tk.TaskID,
+				Cells: []Cell{
+					{Text: s(tk.Node), Tone: ToneDefault, TruncMiddle: true},
+					{Text: s(tk.Action), Tone: ToneBright},
+					{Text: s(tk.Type), Tone: ToneDim},
+					{Text: s(tk.RunningTime), Tone: rtTone},
+					{Text: s(tk.TaskID), Tone: ToneAccent, TruncMiddle: true},
+					{Text: s(tk.Description), Tone: ToneDefault},
+				},
+			}
+		},
+		&ts,
+		width,
+		height,
+		m.emptyTableHint(ViewTasks),
+		m.styles,
+	)
 	m.tableStates[ViewTasks] = ts
 	return res
 }
@@ -815,15 +882,12 @@ func (m Model) renderTasksTable(width, height int) []string {
 func (m Model) emptyTableHint(v ViewID) string {
 	s := redact.SanitizeInline
 	f := m.currentFilter()
+	d, _ := m.derivedSnapshot()
 	switch v {
 	case ViewIndices:
 		sysHidden := 0
 		if !m.showSystem {
-			for _, idx := range m.indices {
-				if isSystemIndex(idx.Index) {
-					sysHidden++
-				}
-			}
+			sysHidden = d.systemIndexCount
 		}
 		if f != "" {
 			return fmt.Sprintf("No indices match /%s (%d system hidden — press . for system, Esc/X to clear)", s(f), sysHidden)
@@ -841,11 +905,7 @@ func (m Model) emptyTableHint(v ViewID) string {
 	case ViewTasks:
 		monHidden := 0
 		if !m.showMonitorTasks {
-			for _, tk := range m.tasks {
-				if isInternalMonitorTask(tk) {
-					monHidden++
-				}
-			}
+			monHidden = d.monitorTaskCount
 		}
 		if f != "" {
 			return fmt.Sprintf("No tasks match /%s (%d monitor tasks hidden — press ! to toggle)", s(f), monHidden)
@@ -904,41 +964,9 @@ func deletedDocsPercent(docs, deleted int64) float64 {
 }
 
 func (m Model) formatIndexAliasesCell(indexName string) (string, CellTone) {
-	s := redact.SanitizeInline
-	writeCounts := make(map[string]int)
-	for _, a := range m.aliases {
-		if a.IsWriteIndex {
-			writeCounts[a.Alias]++
-		}
-	}
-	var list []string
-	hasWrite := false
-	hasCollision := false
-	for _, a := range m.aliases {
-		if a.Index == indexName {
-			lbl := s(a.Alias)
-			if a.IsWriteIndex {
-				if writeCounts[a.Alias] > 1 {
-					lbl += "★!"
-					hasCollision = true
-				} else {
-					lbl += "★"
-				}
-				hasWrite = true
-				list = append([]string{lbl}, list...)
-			} else {
-				list = append(list, lbl)
-			}
-		}
-	}
-	if len(list) > 0 {
-		tone := ToneDefault
-		if hasCollision {
-			tone = ToneFail
-		} else if hasWrite {
-			tone = ToneAccent
-		}
-		return strings.Join(list, ", "), tone
+	d, _ := m.derivedSnapshot()
+	if sum, ok := d.byIndex[indexName]; ok && sum.cellText != "" {
+		return sum.cellText, sum.cellTone
 	}
 	if strings.HasPrefix(indexName, ".ds-") {
 		return "[DS] data stream", ToneDim
@@ -948,37 +976,24 @@ func (m Model) formatIndexAliasesCell(indexName string) (string, CellTone) {
 
 // writeAliasForIndex returns a non-colliding write alias pointing to indexName, or "" if none.
 func (m Model) writeAliasForIndex(indexName string) string {
-	writeCounts := make(map[string]int)
-	for _, a := range m.aliases {
-		if a.IsWriteIndex {
-			writeCounts[a.Alias]++
-		}
-	}
-	for _, a := range m.aliases {
-		if a.Index == indexName && a.IsWriteIndex && writeCounts[a.Alias] == 1 {
-			return a.Alias
-		}
+	d, _ := m.derivedSnapshot()
+	if sum, ok := d.byIndex[indexName]; ok {
+		return sum.nonCollidingWriteAlias
 	}
 	return ""
 }
 
 func (m Model) primaryAliasForIndex(indexName string) string {
-	first := ""
-	for _, a := range m.aliases {
-		if a.Index == indexName {
-			if a.IsWriteIndex {
-				return a.Alias
-			}
-			if first == "" {
-				first = a.Alias
-			}
-		}
+	d, _ := m.derivedSnapshot()
+	if sum, ok := d.byIndex[indexName]; ok {
+		return sum.primaryAlias
 	}
-	return first
+	return ""
 }
 
 func (m Model) renderCommandDrawerLines(maxH int) []string {
 	st := m.styles
+	s := redact.SanitizeInline
 	w := max(1, m.width)
 	items := m.filteredPaletteItems()
 	hdr := renderBandBetween("COMMAND PALETTE", "Enter execute · Tab complete · Esc close", w, st)
@@ -997,9 +1012,11 @@ func (m Model) renderCommandDrawerLines(maxH int) []string {
 		it := items[i]
 		hk := ""
 		if it.Hotkey != "" {
-			hk = "[" + it.Hotkey + "]"
+			hk = "[" + s(it.Hotkey) + "]"
 		}
-		rowPlain := fmt.Sprintf(" :%-18s %-48s %8s", it.Command, render.Truncate(it.Desc, 48), hk)
+		cleanCmd := s(it.Command)
+		cleanDesc := s(it.Desc)
+		rowPlain := fmt.Sprintf(" :%-18s %-48s %8s", render.Truncate(cleanCmd, 18), render.Truncate(cleanDesc, 48), hk)
 		if i == sel {
 			lines = append(lines, renderSurfaceLine(rowPlain, w, st.SelectedRow, st.Color))
 		} else {
@@ -1077,8 +1094,7 @@ func (m Model) helpLines() []string {
 }
 
 func (m Model) renderHelpLines(bodyHeight int) []string {
-	clamped := wrapOrClampLines(m.helpLines(), max(1, m.width), -1, m.styles)
-	return sliceLinesFixed(clamped, m.helpScroll, bodyHeight)
+	return sliceAndClampLines(m.helpLines(), m.helpScroll, bodyHeight, max(1, m.width), -1, m.styles)
 }
 
 func renderBandBetween(left, right string, width int, st ui.Styles) string {

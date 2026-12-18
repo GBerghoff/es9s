@@ -12,6 +12,9 @@ case "$INSTALL_DIR" in
     "~/"*) INSTALL_DIR="${HOME}/${INSTALL_DIR#\~/}" ;;
     "~")   INSTALL_DIR="${HOME}" ;;
 esac
+while [ "$INSTALL_DIR" != "/" ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
+    INSTALL_DIR="${INSTALL_DIR%/}"
+done
 
 OS="$(uname -s)"
 case "$OS" in
@@ -64,22 +67,44 @@ ARCHIVE_NAME="${BINARY}_${VER_NO_V}_${GOOS}_${GOARCH}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 WORK_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t es9s.XXXXXX)"
-trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+TMP_BIN="${INSTALL_DIR}/.${BINARY}.tmp.$$"
+USED_SUDO=0
+
+cleanup() {
+    rm -rf "$WORK_DIR"
+    if [ -n "${TMP_BIN:-}" ] && [ -e "$TMP_BIN" ]; then
+        if [ "$USED_SUDO" = "1" ] && command -v sudo >/dev/null 2>&1; then
+            sudo rm -f "$TMP_BIN" 2>/dev/null || rm -f "$TMP_BIN" 2>/dev/null || true
+        else
+            rm -f "$TMP_BIN" 2>/dev/null || true
+        fi
+    fi
+}
+trap 'cleanup' EXIT
+trap 'trap - EXIT; cleanup; exit 1' INT TERM HUP
 
 echo "Downloading ${BINARY} ${VERSION} (${GOOS}/${GOARCH})..."
 curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}" -o "${WORK_DIR}/${ARCHIVE_NAME}"
 curl -fsSL "${BASE_URL}/checksums.txt" -o "${WORK_DIR}/checksums.txt"
 
-EXPECTED="$(awk -v f="${ARCHIVE_NAME}" '$2 == f { print $1; exit }' "${WORK_DIR}/checksums.txt")"
+EXPECTED="$(awk -v f="${ARCHIVE_NAME}" '{
+    sub(/\r$/, "")
+    name = $2
+    sub(/^\*/, "", name)
+    if (name == f) {
+        print tolower($1)
+        exit
+    }
+}' "${WORK_DIR}/checksums.txt")"
 if [ -z "$EXPECTED" ]; then
     echo "Checksum for ${ARCHIVE_NAME} not found in checksums.txt." >&2
     exit 1
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${WORK_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
+    ACTUAL="$(sha256sum "${WORK_DIR}/${ARCHIVE_NAME}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
 elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "${WORK_DIR}/${ARCHIVE_NAME}" | awk '{print $1}')"
+    ACTUAL="$(shasum -a 256 "${WORK_DIR}/${ARCHIVE_NAME}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
 else
     echo "Neither sha256sum nor shasum found for SHA-256 verification." >&2
     exit 1
@@ -91,18 +116,28 @@ if [ "$EXPECTED" != "$ACTUAL" ]; then
 fi
 
 tar -xzf "${WORK_DIR}/${ARCHIVE_NAME}" -C "${WORK_DIR}" "${BINARY}"
+if [ "$GOOS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
+    xattr -d com.apple.quarantine "${WORK_DIR}/${BINARY}" 2>/dev/null || true
+fi
 
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
 if [ -w "$INSTALL_DIR" ]; then
-    cp "${WORK_DIR}/${BINARY}" "${INSTALL_DIR}/.${BINARY}.tmp.$$"
-    chmod 0755 "${INSTALL_DIR}/.${BINARY}.tmp.$$"
-    mv -f "${INSTALL_DIR}/.${BINARY}.tmp.$$" "${INSTALL_DIR}/${BINARY}"
+    cp "${WORK_DIR}/${BINARY}" "$TMP_BIN"
+    chmod 0755 "$TMP_BIN"
+    mv -f "$TMP_BIN" "${INSTALL_DIR}/${BINARY}"
+    if [ "$GOOS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -d com.apple.quarantine "${INSTALL_DIR}/${BINARY}" 2>/dev/null || true
+    fi
 elif command -v sudo >/dev/null 2>&1; then
     echo "Installing to ${INSTALL_DIR} (requires sudo)..."
+    USED_SUDO=1
     sudo mkdir -p "$INSTALL_DIR"
-    sudo cp "${WORK_DIR}/${BINARY}" "${INSTALL_DIR}/.${BINARY}.tmp.$$"
-    sudo chmod 0755 "${INSTALL_DIR}/.${BINARY}.tmp.$$"
-    sudo mv -f "${INSTALL_DIR}/.${BINARY}.tmp.$$" "${INSTALL_DIR}/${BINARY}"
+    sudo cp "${WORK_DIR}/${BINARY}" "$TMP_BIN"
+    sudo chmod 0755 "$TMP_BIN"
+    sudo mv -f "$TMP_BIN" "${INSTALL_DIR}/${BINARY}"
+    if [ "$GOOS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
+        sudo xattr -d com.apple.quarantine "${INSTALL_DIR}/${BINARY}" 2>/dev/null || true
+    fi
 else
     echo "Cannot write to ${INSTALL_DIR} and sudo is not installed." >&2
     echo "Re-run with: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | INSTALL_DIR=\"\$HOME/.local/bin\" sh" >&2

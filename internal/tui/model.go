@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -160,6 +163,8 @@ type Model struct {
 	pendingMethod string
 	pendingPath   string
 	pendingBody   string
+
+	runtimeCache *tuiRuntimeCache
 }
 
 // NewModel constructs the root TUI Model connected to c with optional config/profile settings.
@@ -212,6 +217,7 @@ func NewModel(c *client.Client, st ui.Styles, opts ...Options) Model {
 		profileSel:         preloadedSel,
 		loading:            true,
 		fetchSeq:           1,
+		runtimeCache:       &tuiRuntimeCache{},
 	}
 }
 
@@ -372,7 +378,8 @@ func (m Model) handleClusterSnapshot(msg clusterSnapshotMsg) (tea.Model, tea.Cmd
 		m.prevPoolTotals, m.poolRates, m.nodePressure = computeThreadPoolDeltas(m.prevPoolTotals, elapsed, msg.threadPools)
 	}
 
-	m.syncAllTableSelections()
+	_, _ = m.derivedSnapshot()
+	m.syncTableSelection(m.activeView)
 
 	// Keep open in-memory inspectors (Node Thread Pools live rej/s & Task Detail) fresh on every tick!
 	if m.inspectorOpen && (m.inspectorTab == InspNodePools || m.inspectorTab == InspTaskDetail) {
@@ -389,9 +396,35 @@ func (m Model) handleDetailResult(msg detailResultMsg) Model {
 		m.schemaCache[msg.targetKey] = msg.mappings
 	}
 	if msg.err != nil {
-		if msg.cacheKey == m.inspectorCacheKey {
+		if msg.cacheKey == "" || msg.cacheKey == m.inspectorCacheKey {
 			m.inspectorLoading = false
-			m.errMsg = msg.err.Error()
+			errStr := redact.SanitizeInline(msg.err.Error())
+			m.errMsg = errStr
+			m.inspectorRawJSON = ""
+			m.inspectorScroll = 0
+			targetLbl := redact.SanitizeInline(msg.targetKey)
+			if strings.Contains(strings.ToLower(errStr), "index_closed_exception") {
+				if targetLbl != "" {
+					m.inspectorTitle = "Closed Index · " + targetLbl
+				} else {
+					m.inspectorTitle = "Closed Index"
+				}
+				m.inspectorLines = []string{
+					m.styles.Warn.Render(" ▲ Index is closed (index_closed_exception) — sample documents and search are unavailable while closed."),
+					m.styles.Dim.Render("   Switch to m Mappings or i Settings, or open the index before querying."),
+					m.styles.Dim.Render("   Detail: " + errStr),
+				}
+			} else {
+				if targetLbl != "" {
+					m.inspectorTitle = "Error · " + targetLbl
+				} else {
+					m.inspectorTitle = "Inspector Error"
+				}
+				m.inspectorLines = []string{
+					m.styles.Fail.Render(" ✖ " + errStr),
+				}
+			}
+			m.recomputeInspectorMatches()
 		}
 		return m
 	}
@@ -419,9 +452,23 @@ func (m Model) handleDetailResult(msg detailResultMsg) Model {
 	return m
 }
 
+const maxEditorFileBytes = 4 << 20
+
+func cleanupEditorTempPath(tempPath string) {
+	if tempPath == "" {
+		return
+	}
+	dir := filepath.Dir(tempPath)
+	if strings.HasPrefix(filepath.Base(dir), "es9s-edit-") {
+		_ = os.RemoveAll(dir)
+		return
+	}
+	_ = os.Remove(tempPath)
+}
+
 func (m Model) handleEditorFinished(msg editorFinishedMsg) Model {
 	if msg.tempPath != "" {
-		defer func() { _ = os.Remove(msg.tempPath) }()
+		defer cleanupEditorTempPath(msg.tempPath)
 	}
 	if msg.err != nil {
 		m.errMsg = "External editor failed: " + redact.SanitizeInline(msg.err.Error())
@@ -430,9 +477,20 @@ func (m Model) handleEditorFinished(msg editorFinishedMsg) Model {
 	if msg.tempPath == "" {
 		return m
 	}
-	data, err := os.ReadFile(msg.tempPath)
+	//nolint:gosec // tempPath was created in our isolated 0700 es9s-edit-* temp directory.
+	f, err := os.Open(msg.tempPath)
 	if err != nil {
 		m.errMsg = "Read edited query: " + redact.SanitizeInline(err.Error())
+		return m
+	}
+	data, rerr := io.ReadAll(io.LimitReader(f, maxEditorFileBytes+1))
+	_ = f.Close()
+	if rerr != nil {
+		m.errMsg = "Read edited query: " + redact.SanitizeInline(rerr.Error())
+		return m
+	}
+	if len(data) > maxEditorFileBytes {
+		m.errMsg = "Read edited query: edited file exceeds 4 MiB limit"
 		return m
 	}
 	updated := string(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
@@ -663,6 +721,9 @@ func (m Model) switchWorkspace(target ViewID) (tea.Model, tea.Cmd) {
 	m.errMsg = ""
 	m.inspectorFocused = false
 	m.inspectorZoom = false
+	if target != ViewQuery {
+		m.syncTableSelection(target)
+	}
 	if target == ViewTriage || target == ViewQuery {
 		m.closeInspector()
 	} else if m.inspectorOpen {
@@ -736,7 +797,7 @@ func (m Model) handleEscapeOrBack() (tea.Model, tea.Cmd) {
 		ts := m.tableStates[crumb.view]
 		ts.SelectedKey = crumb.selectedKey
 		m.tableStates[crumb.view] = ts
-		m.syncAllTableSelections()
+		m.syncTableSelection(crumb.view)
 		m.errMsg = ""
 		return m, nil
 	}
@@ -1064,7 +1125,7 @@ func (m Model) handleFocusedInspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 		if !m.inspectorZoom && m.width >= 120 {
 			paneW = max(30, m.width-(m.width*52)/100-1)
 		}
-		totalLines = len(softWrapStyledLines(m.inspectorLines, paneW, -1, m.styles))
+		totalLines = len(m.cachedSoftWrapInspectorLines(paneW, m.activeInspectorMatchLine()))
 	}
 	maxOff := max(0, totalLines-max(2, page/2))
 
@@ -1168,7 +1229,7 @@ func (m Model) handleViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m *Model) handleTableCursorMove(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	ks := msg.String()
 	k := msg.Key()
-	rows := m.currentTableRowStubs()
+	total, keyAt, findKey := m.viewKeyAccessors(m.activeView)
 	ts := m.tableStates[m.activeView]
 	vis := max(1, m.height-5)
 	if m.inspectorOpen && m.width < 120 {
@@ -1177,17 +1238,17 @@ func (m *Model) handleTableCursorMove(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 
 	switch {
 	case ks == "j" || k.Code == tea.KeyDown:
-		ts.Move(1, rows, vis)
+		ts.MoveCount(1, total, vis, keyAt, findKey)
 	case ks == "k" || k.Code == tea.KeyUp:
-		ts.Move(-1, rows, vis)
+		ts.MoveCount(-1, total, vis, keyAt, findKey)
 	case k.Code == tea.KeyPgDown || ks == "ctrl+d":
-		ts.Move(vis, rows, vis)
+		ts.MoveCount(vis, total, vis, keyAt, findKey)
 	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
-		ts.Move(-vis, rows, vis)
+		ts.MoveCount(-vis, total, vis, keyAt, findKey)
 	case ks == "g" || k.Code == tea.KeyHome:
-		ts.Move(-max(1, len(rows)), rows, vis)
+		ts.MoveCount(-max(1, total), total, vis, keyAt, findKey)
 	case ks == "G" || k.Code == tea.KeyEnd:
-		ts.Move(max(1, len(rows)), rows, vis)
+		ts.MoveCount(max(1, total), total, vis, keyAt, findKey)
 	default:
 		return false, nil
 	}
@@ -1199,31 +1260,29 @@ func (m Model) handleTriageKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	ks := msg.String()
 	k := msg.Key()
 	items := m.buildTriageItems()
-	stubs := make([]TableRow, len(items))
-	for i, it := range items {
-		stubs[i] = TableRow{Key: it.Key}
-	}
+	total := len(items)
+	keyAt := func(i int) string { return items[i].Key }
 	ts := m.tableStates[ViewTriage]
 	vis := max(1, m.height/2)
 
 	switch {
 	case ks == "j" || k.Code == tea.KeyDown:
-		ts.Move(1, stubs, vis)
+		ts.MoveCount(1, total, vis, keyAt, nil)
 		m.tableStates[ViewTriage] = ts
 	case ks == "k" || k.Code == tea.KeyUp:
-		ts.Move(-1, stubs, vis)
+		ts.MoveCount(-1, total, vis, keyAt, nil)
 		m.tableStates[ViewTriage] = ts
 	case ks == "g" || k.Code == tea.KeyHome:
-		ts.Move(-max(1, len(stubs)), stubs, vis)
+		ts.MoveCount(-max(1, total), total, vis, keyAt, nil)
 		m.tableStates[ViewTriage] = ts
 	case ks == "G" || k.Code == tea.KeyEnd:
-		ts.Move(max(1, len(stubs)), stubs, vis)
+		ts.MoveCount(max(1, total), total, vis, keyAt, nil)
 		m.tableStates[ViewTriage] = ts
 	case k.Code == tea.KeyEnter:
-		if len(items) == 0 {
+		if total == 0 {
 			return m, nil
 		}
-		sel := min(max(0, ts.Selected), len(items)-1)
+		sel := min(max(0, ts.Selected), total-1)
 		return m.pivotFromTriageItem(items[sel])
 	}
 	return m, nil
@@ -1238,7 +1297,7 @@ func (m Model) pivotFromTriageItem(it TriageItem) (tea.Model, tea.Cmd) {
 		ts := m.tableStates[ViewNodes]
 		ts.SelectedKey = it.TargetNode
 		m.tableStates[ViewNodes] = ts
-		m.syncAllTableSelections()
+		m.syncTableSelection(ViewNodes)
 		m.inspectorOpen = true
 		m.inspectorTab = InspNodePools
 		return m, m.syncInspectorForSelection(false)
@@ -1249,7 +1308,7 @@ func (m Model) pivotFromTriageItem(it TriageItem) (tea.Model, tea.Cmd) {
 		m.unassignedOnly = true
 		m.filters[ViewShards] = it.TargetIndex
 		m.resetTableSelection(ViewShards)
-		m.syncAllTableSelections()
+		m.syncTableSelection(ViewShards)
 		return m, nil
 
 	case PivotTask:
@@ -1259,7 +1318,7 @@ func (m Model) pivotFromTriageItem(it TriageItem) (tea.Model, tea.Cmd) {
 		ts := m.tableStates[ViewTasks]
 		ts.SelectedKey = it.TargetTask
 		m.tableStates[ViewTasks] = ts
-		m.syncAllTableSelections()
+		m.syncTableSelection(ViewTasks)
 		m.inspectorOpen = true
 		m.inspectorTab = InspTaskDetail
 		return m, m.syncInspectorForSelection(false)
@@ -1269,7 +1328,7 @@ func (m Model) pivotFromTriageItem(it TriageItem) (tea.Model, tea.Cmd) {
 		m.activeView = ViewAliases
 		m.filters[ViewAliases] = it.TargetAlias
 		m.resetTableSelection(ViewAliases)
-		m.syncAllTableSelections()
+		m.syncTableSelection(ViewAliases)
 		return m, nil
 
 	case PivotIndices:
@@ -1377,7 +1436,7 @@ func (m Model) handleAliasesActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd)
 		ts := m.tableStates[ViewIndices]
 		ts.SelectedKey = al.Index
 		m.tableStates[ViewIndices] = ts
-		m.syncAllTableSelections()
+		m.syncTableSelection(ViewIndices)
 		return m, nil
 	case ks == "m":
 		m.inspectorOpen = true
@@ -1431,7 +1490,7 @@ func (m Model) handleShardsActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) 
 			ts := m.tableStates[ViewNodes]
 			ts.SelectedKey = node
 			m.tableStates[ViewNodes] = ts
-			m.syncAllTableSelections()
+			m.syncTableSelection(ViewNodes)
 		}
 		return m, nil
 	case ks == "i":
@@ -1442,7 +1501,7 @@ func (m Model) handleShardsActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) 
 		ts := m.tableStates[ViewIndices]
 		ts.SelectedKey = sh.Index
 		m.tableStates[ViewIndices] = ts
-		m.syncAllTableSelections()
+		m.syncTableSelection(ViewIndices)
 		return m, nil
 	}
 	return m, nil
@@ -1472,7 +1531,7 @@ func (m Model) handleTasksActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) {
 			ts := m.tableStates[ViewNodes]
 			ts.SelectedKey = tk.Node
 			m.tableStates[ViewNodes] = ts
-			m.syncAllTableSelections()
+			m.syncTableSelection(ViewNodes)
 		}
 		return m, nil
 	case ks == "C":
@@ -1481,7 +1540,7 @@ func (m Model) handleTasksActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) {
 		m.activeView = ViewQuery
 		m.setQueryMode(QueryModeREST)
 		m.methodInput.SetText("POST")
-		m.pathInput.SetText("/_tasks/" + tk.TaskID + "/_cancel")
+		m.pathInput.SetText("/_tasks/" + safeTaskPathID(tk.TaskID) + "/_cancel")
 		m.restBodyBuf.SetText("")
 		m.queryEditing = false
 		if m.readOnly {
@@ -1974,7 +2033,14 @@ func loadProfileEntries(configPath, activeName string) ([]profileEntry, int, err
 	}
 	entries := make([]profileEntry, 0, len(f.Profiles))
 	for name, p := range f.Profiles {
-		u := redact.URL(p.URL)
+		u := redact.URL(strings.TrimSpace(p.URL))
+		if u == "" && strings.TrimSpace(p.CloudID) != "" {
+			if parsed, perr := config.ParseCloudID(p.CloudID); perr == nil {
+				u = redact.URL(parsed)
+			} else {
+				u = "cloud:" + redact.SanitizeInline(strings.TrimSpace(p.CloudID))
+			}
+		}
 		if u == "" {
 			u = config.DefaultURL
 		}
@@ -2012,14 +2078,58 @@ func (m Model) openProfilesOverlay() Model {
 
 func profileAuthKind(p config.Profile) string {
 	switch {
+	case p.AWSSigV4:
+		return "aws-sigv4"
 	case p.APIKey != "":
 		return "api_key"
+	case strings.TrimSpace(p.APIKeyEnv) != "":
+		return "api_key(env)"
 	case p.Bearer != "":
 		return "bearer"
+	case strings.TrimSpace(p.BearerEnv) != "":
+		return "bearer(env)"
+	case strings.TrimSpace(p.PasswordEnv) != "":
+		return "basic(env)"
 	case p.User != "" || p.Password != "":
 		return "basic"
+	case strings.TrimSpace(p.Cert) != "" && strings.TrimSpace(p.Key) != "":
+		return "mtls"
 	default:
 		return "none"
+	}
+}
+
+func profileSwitchEnv(base func(string) string, targetProf config.Profile) func(string) string {
+	if base == nil {
+		base = os.Getenv
+	}
+	allow := make(map[string]bool, 3)
+	for _, explicit := range []string{
+		strings.TrimSpace(targetProf.PasswordEnv),
+		strings.TrimSpace(targetProf.APIKeyEnv),
+		strings.TrimSpace(targetProf.BearerEnv),
+	} {
+		if explicit != "" {
+			allow[explicit] = true
+		}
+	}
+	return func(key string) string {
+		if allow[key] {
+			return base(key)
+		}
+		switch key {
+		case "ES9S_URL", "ES_URL", "ELASTICSEARCH_URL", "OPENSEARCH_URL",
+			"ES9S_CLOUD_ID", "ELASTIC_CLOUD_ID",
+			"ES9S_PROFILE",
+			"ES9S_AWS_SIGV4",
+			"ES9S_USER", "ES_USER", "ELASTICSEARCH_USER", "OPENSEARCH_USER",
+			"ES9S_PASSWORD", "ES_PASSWORD", "ELASTICSEARCH_PASSWORD", "OPENSEARCH_PASSWORD",
+			"ES9S_API_KEY", "ES_API_KEY", "ELASTICSEARCH_API_KEY", "OPENSEARCH_API_KEY",
+			"ES9S_BEARER_TOKEN", "ES_BEARER_TOKEN", "ELASTICSEARCH_BEARER_TOKEN", "OPENSEARCH_BEARER_TOKEN":
+			return ""
+		default:
+			return base(key)
+		}
 	}
 }
 
@@ -2040,7 +2150,8 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 		m.overlay = OverlayNone
 		return m, nil
 	}
-	resolved, err := config.Resolve(f, nil, config.Overrides{
+	targetProf := f.Profiles[name]
+	resolved, err := config.Resolve(f, profileSwitchEnv(os.Getenv, targetProf), config.Overrides{
 		Profile:       name,
 		AllowWrite:    false,
 		AllowWriteSet: true,
@@ -2050,7 +2161,7 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 		m.overlay = OverlayNone
 		return m, nil
 	}
-	newClient, err := client.New(resolved)
+	newClient, err := client.NewWithEnv(resolved, os.Getenv)
 	if err != nil {
 		m.errMsg = err.Error()
 		m.overlay = OverlayNone
@@ -2104,6 +2215,7 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 	m.loading = true
 	m.fetchSeq++
 	m.profileGen++
+	m.runtimeCache = &tuiRuntimeCache{}
 
 	closeOldCmd := func() tea.Msg {
 		if oldClient != nil {
@@ -2229,91 +2341,154 @@ func isNumericOrPressureCol(v ViewID, col int) bool {
 	}
 }
 
+func (m *Model) syncTableSelection(v ViewID) {
+	if v == ViewQuery {
+		return
+	}
+	vis := max(1, m.height-5)
+	total, keyAt, findKey := m.viewKeyAccessors(v)
+	ts := m.tableStates[v]
+	ts.SyncVirtual(total, vis, keyAt, findKey)
+	m.tableStates[v] = ts
+}
+
 func (m *Model) syncAllTableSelections() {
 	views := []ViewID{ViewTriage, ViewNodes, ViewIndices, ViewAliases, ViewShards, ViewTasks}
-	vis := max(1, m.height-5)
 	for _, v := range views {
-		stubs := m.tableRowStubsForView(v)
-		ts := m.tableStates[v]
-		ts.SyncRows(stubs, vis)
-		m.tableStates[v] = ts
+		m.syncTableSelection(v)
 	}
 }
 
-func (m Model) currentTableRowStubs() []TableRow {
-	return m.tableRowStubsForView(m.activeView)
-}
-
-func (m Model) tableRowStubsForView(v ViewID) []TableRow {
+func (m Model) viewKeyAccessors(v ViewID) (int, func(int) string, func(string) int) {
 	switch v {
 	case ViewTriage:
 		items := m.buildTriageItems()
-		out := make([]TableRow, len(items))
-		for i, it := range items {
-			out[i] = TableRow{Key: it.Key}
-		}
-		return out
+		return len(items),
+			func(i int) string { return items[i].Key },
+			func(target string) int {
+				for i := range items {
+					if items[i].Key == target {
+						return i
+					}
+				}
+				return -1
+			}
 	case ViewNodes:
 		rows := m.filteredNodes()
-		out := make([]TableRow, len(rows))
-		for i, r := range rows {
-			out[i] = TableRow{Key: r.Name}
-		}
-		return out
+		return len(rows),
+			func(i int) string { return rows[i].Name },
+			func(target string) int {
+				for i := range rows {
+					if rows[i].Name == target {
+						return i
+					}
+				}
+				return -1
+			}
 	case ViewIndices:
 		rows := m.filteredIndices()
-		out := make([]TableRow, len(rows))
-		for i, r := range rows {
-			out[i] = TableRow{Key: r.Index}
-		}
-		return out
+		return len(rows),
+			func(i int) string { return rows[i].Index },
+			func(target string) int {
+				for i := range rows {
+					if rows[i].Index == target {
+						return i
+					}
+				}
+				return -1
+			}
 	case ViewAliases:
 		rows := m.filteredAliases()
-		out := make([]TableRow, len(rows))
-		for i, r := range rows {
-			out[i] = TableRow{Key: r.Alias + "->" + r.Index}
-		}
-		return out
+		return len(rows),
+			func(i int) string { return rows[i].Alias + "->" + rows[i].Index },
+			func(target string) int {
+				for i := range rows {
+					if matchAliasKey(rows[i], target) {
+						return i
+					}
+				}
+				return -1
+			}
 	case ViewShards:
 		rows := m.filteredShards()
-		out := make([]TableRow, len(rows))
-		for i, r := range rows {
-			out[i] = TableRow{Key: fmt.Sprintf("%s#%d#%s", r.Index, r.Shard, r.PriRep)}
-		}
-		return out
+		return len(rows),
+			func(i int) string { return formatShardKey(rows[i]) },
+			func(target string) int {
+				for i := range rows {
+					if matchShardKey(rows[i], target) {
+						return i
+					}
+				}
+				return -1
+			}
 	case ViewTasks:
 		rows := m.filteredTasks()
-		out := make([]TableRow, len(rows))
-		for i, r := range rows {
-			out[i] = TableRow{Key: r.TaskID}
-		}
-		return out
+		return len(rows),
+			func(i int) string { return rows[i].TaskID },
+			func(target string) int {
+				for i := range rows {
+					if rows[i].TaskID == target {
+						return i
+					}
+				}
+				return -1
+			}
+	default:
+		return 0, func(int) string { return "" }, nil
 	}
-	return nil
 }
 
 func (m Model) filteredIndices() []client.IndexInfo {
 	f := m.filters[ViewIndices]
-	aliasMap := make(map[string]string)
-	for _, a := range m.aliases {
-		aliasMap[a.Index] += " " + a.Alias
+	ts := m.tableStates[ViewIndices]
+	d, stamp := m.derivedSnapshot()
+	rc := m.activeRuntimeCache()
+	key := indicesCacheKey{
+		base:       tableSliceCacheKey{stamp: stamp, filter: f, sortCol: ts.SortCol, sortDesc: ts.SortDesc},
+		showSystem: m.showSystem,
 	}
 
+	rc.mu.Lock()
+	if rc.indicesValid && rc.indicesKey == key {
+		out := rc.indices
+		rc.mu.Unlock()
+		return out
+	}
+	rc.mu.Unlock()
+
+	cf := compileFilter(f)
+	byIndex := d.byIndex
 	out := make([]client.IndexInfo, 0, len(m.indices))
 	for _, idx := range m.indices {
 		if !m.showSystem && isSystemIndex(idx.Index) {
 			continue
 		}
-		if !matchesFilter(f, idx.Index, idx.Health, idx.Status, aliasMap[idx.Index]) {
-			continue
+		if !cf.empty {
+			var bag string
+			if sum, ok := byIndex[idx.Index]; ok {
+				bag = sum.filterBag
+			}
+			if !cf.matches(idx.Index, idx.Health, idx.Status, bag) {
+				continue
+			}
 		}
 		out = append(out, idx)
 	}
 
-	ts := m.tableStates[ViewIndices]
+	sortIndicesSlice(out, ts.SortCol, ts.SortDesc, byIndex)
+
+	rc.mu.Lock()
+	rc.indicesKey = key
+	rc.indices = out
+	rc.indicesValid = true
+	rc.mu.Unlock()
+	return out
+}
+
+func sortIndicesSlice(out []client.IndexInfo, sortCol int, sortDesc bool, byIndex map[string]indexAliasSummary) {
 	sort.SliceStable(out, func(i, j int) bool {
 		var c int
-		switch ts.SortCol {
+		switch sortCol {
 		case 0:
 			c = cmp.Compare(severityRank(out[i].Health), severityRank(out[j].Health))
 			if c == 0 {
@@ -2331,7 +2506,7 @@ func (m Model) filteredIndices() []client.IndexInfo {
 				c = cmp.Compare(out[j].StoreBytes, out[i].StoreBytes)
 			}
 		case 2:
-			c = cmp.Compare(aliasMap[out[i].Index], aliasMap[out[j].Index])
+			c = cmp.Compare(byIndex[out[i].Index].filterBag, byIndex[out[j].Index].filterBag)
 		case 3:
 			c = cmp.Compare(out[i].Primary+out[i].Replica, out[j].Primary+out[j].Replica)
 		case 4:
@@ -2346,35 +2521,64 @@ func (m Model) filteredIndices() []client.IndexInfo {
 		if c == 0 {
 			c = cmp.Compare(out[i].Index, out[j].Index)
 		}
-		if ts.SortDesc {
+		if sortDesc {
 			return c > 0
 		}
 		return c < 0
 	})
-	return out
 }
 
 func (m Model) filteredShards() []client.ShardInfo {
 	f := m.filters[ViewShards]
+	ts := m.tableStates[ViewShards]
+	_, stamp := m.derivedSnapshot()
+	rc := m.activeRuntimeCache()
+	key := shardsCacheKey{
+		base:           tableSliceCacheKey{stamp: stamp, filter: f, sortCol: ts.SortCol, sortDesc: ts.SortDesc},
+		showSystem:     m.showSystem,
+		unassignedOnly: m.unassignedOnly,
+	}
+
+	rc.mu.Lock()
+	if rc.shardsValid && rc.shardsKey == key {
+		out := rc.shards
+		rc.mu.Unlock()
+		return out
+	}
+	rc.mu.Unlock()
+
+	cf := compileFilter(f)
 	out := make([]client.ShardInfo, 0, len(m.shards))
 	for _, sh := range m.shards {
 		if !m.showSystem && isSystemIndex(sh.Index) {
 			continue
 		}
-		if m.unassignedOnly && strings.EqualFold(sh.State, "STARTED") {
+		if m.unassignedOnly && isStartedShardState(sh.State) {
 			continue
 		}
-		shdTag := fmt.Sprintf("%d%s", sh.Shard, sh.PriRep)
-		if !matchesFilter(f, sh.Index, shdTag, sh.State, sh.Node, sh.UnassignedReason) {
-			continue
+		if !cf.empty {
+			shdTag := strconv.Itoa(sh.Shard) + sh.PriRep
+			if !cf.matches(sh.Index, shdTag, sh.State, sh.Node, sh.UnassignedReason) {
+				continue
+			}
 		}
 		out = append(out, sh)
 	}
 
-	ts := m.tableStates[ViewShards]
+	sortShardsSlice(out, ts.SortCol, ts.SortDesc)
+
+	rc.mu.Lock()
+	rc.shardsKey = key
+	rc.shards = out
+	rc.shardsValid = true
+	rc.mu.Unlock()
+	return out
+}
+
+func sortShardsSlice(out []client.ShardInfo, sortCol int, sortDesc bool) {
 	sort.SliceStable(out, func(i, j int) bool {
 		var c int
-		switch ts.SortCol {
+		switch sortCol {
 		case 1:
 			c = cmp.Compare(out[i].Shard, out[j].Shard)
 		case 2:
@@ -2403,15 +2607,24 @@ func (m Model) filteredShards() []client.ShardInfo {
 				c = cmp.Compare(out[i].Shard, out[j].Shard)
 			}
 		}
-		if ts.SortDesc {
+		if sortDesc {
 			return c > 0
 		}
 		return c < 0
 	})
-	return out
 }
 
 func shardSeverityRank(state string) int {
+	switch state {
+	case "UNASSIGNED":
+		return 0
+	case "INITIALIZING":
+		return 1
+	case "RELOCATING":
+		return 2
+	case "STARTED":
+		return 3
+	}
 	switch strings.ToUpper(strings.TrimSpace(state)) {
 	case "UNASSIGNED":
 		return 0
@@ -2427,23 +2640,52 @@ func shardSeverityRank(state string) int {
 }
 
 func (m Model) filteredNodes() []client.NodeInfo {
-	f := m.filters[ViewNodes]
+	ts := m.tableStates[ViewNodes]
+	return m.cachedFilteredNodes(m.filters[ViewNodes], ts.SortCol, ts.SortDesc)
+}
+
+func (m Model) cachedFilteredNodes(f string, sortCol int, sortDesc bool) []client.NodeInfo {
+	_, stamp := m.derivedSnapshot()
+	rc := m.activeRuntimeCache()
+	key := tableSliceCacheKey{stamp: stamp, filter: f, sortCol: sortCol, sortDesc: sortDesc}
+
+	rc.mu.Lock()
+	if rc.nodesValid && rc.nodesKey == key {
+		out := rc.nodes
+		rc.mu.Unlock()
+		return out
+	}
+	rc.mu.Unlock()
+
+	cf := compileFilter(f)
 	out := make([]client.NodeInfo, 0, len(m.nodes))
 	for _, n := range m.nodes {
-		masterTag := ""
-		if n.Master {
-			masterTag = "master star"
-		}
-		if !matchesFilter(f, n.Name, n.IP, n.Role, masterTag) {
-			continue
+		if !cf.empty {
+			masterTag := ""
+			if n.Master {
+				masterTag = "master star"
+			}
+			if !cf.matches(n.Name, n.IP, n.Role, masterTag) {
+				continue
+			}
 		}
 		out = append(out, n)
 	}
 
-	ts := m.tableStates[ViewNodes]
+	m.sortNodesSlice(out, sortCol, sortDesc)
+
+	rc.mu.Lock()
+	rc.nodesKey = key
+	rc.nodes = out
+	rc.nodesValid = true
+	rc.mu.Unlock()
+	return out
+}
+
+func (m Model) sortNodesSlice(out []client.NodeInfo, sortCol int, sortDesc bool) {
 	sort.SliceStable(out, func(i, j int) bool {
 		var c int
-		switch ts.SortCol {
+		switch sortCol {
 		case 0:
 			c = cmp.Compare(m.nodeScore(out[i]), m.nodeScore(out[j]))
 		case 2:
@@ -2468,31 +2710,57 @@ func (m Model) filteredNodes() []client.NodeInfo {
 		if c == 0 {
 			c = cmp.Compare(out[i].Name, out[j].Name)
 		}
-		if ts.SortDesc {
+		if sortDesc {
 			return c > 0
 		}
 		return c < 0
 	})
-	return out
 }
 
 func (m Model) filteredTasks() []client.TaskInfo {
 	f := m.filters[ViewTasks]
+	ts := m.tableStates[ViewTasks]
+	_, stamp := m.derivedSnapshot()
+	rc := m.activeRuntimeCache()
+	key := tasksCacheKey{
+		base:             tableSliceCacheKey{stamp: stamp, filter: f, sortCol: ts.SortCol, sortDesc: ts.SortDesc},
+		showMonitorTasks: m.showMonitorTasks,
+	}
+
+	rc.mu.Lock()
+	if rc.tasksValid && rc.tasksKey == key {
+		out := rc.tasks
+		rc.mu.Unlock()
+		return out
+	}
+	rc.mu.Unlock()
+
+	cf := compileFilter(f)
 	out := make([]client.TaskInfo, 0, len(m.tasks))
 	for _, tk := range m.tasks {
 		if !m.showMonitorTasks && isInternalMonitorTask(tk) {
 			continue
 		}
-		if !matchesFilter(f, tk.Node, tk.Action, tk.Type, tk.TaskID, tk.Description) {
+		if !cf.empty && !cf.matches(tk.Node, tk.Action, tk.Type, tk.TaskID, tk.Description) {
 			continue
 		}
 		out = append(out, tk)
 	}
 
-	ts := m.tableStates[ViewTasks]
+	sortTasksSlice(out, ts.SortCol, ts.SortDesc)
+
+	rc.mu.Lock()
+	rc.tasksKey = key
+	rc.tasks = out
+	rc.tasksValid = true
+	rc.mu.Unlock()
+	return out
+}
+
+func sortTasksSlice(out []client.TaskInfo, sortCol int, sortDesc bool) {
 	sort.SliceStable(out, func(i, j int) bool {
 		var c int
-		switch ts.SortCol {
+		switch sortCol {
 		case 1:
 			c = cmp.Compare(out[i].Action, out[j].Action)
 		case 2:
@@ -2509,43 +2777,64 @@ func (m Model) filteredTasks() []client.TaskInfo {
 		if c == 0 {
 			c = cmp.Compare(out[i].TaskID, out[j].TaskID)
 		}
-		if ts.SortDesc {
+		if sortDesc {
 			return c > 0
 		}
 		return c < 0
 	})
-	return out
 }
 
 func (m Model) filteredAliases() []client.AliasInfo {
 	f := m.filters[ViewAliases]
-	writeCounts := make(map[string]int)
-	for _, a := range m.aliases {
-		if a.IsWriteIndex {
-			writeCounts[a.Alias]++
-		}
+	ts := m.tableStates[ViewAliases]
+	d, stamp := m.derivedSnapshot()
+	rc := m.activeRuntimeCache()
+	key := tableSliceCacheKey{stamp: stamp, filter: f, sortCol: ts.SortCol, sortDesc: ts.SortDesc}
+
+	rc.mu.Lock()
+	if rc.aliasesValid && rc.aliasesKey == key {
+		out := rc.aliases
+		rc.mu.Unlock()
+		return out
 	}
+	rc.mu.Unlock()
+
+	cf := compileFilter(f)
+	writeCounts := d.writeAliasCounts
 
 	out := make([]client.AliasInfo, 0, len(m.aliases))
 	for _, a := range m.aliases {
-		wTag := "read"
-		if a.IsWriteIndex {
-			if writeCounts[a.Alias] > 1 {
-				wTag = "write multi collision"
-			} else {
-				wTag = "write"
+		if !cf.empty {
+			wTag := "read"
+			if a.IsWriteIndex {
+				if writeCounts[a.Alias] > 1 {
+					wTag = "write multi collision"
+				} else {
+					wTag = "write"
+				}
 			}
-		}
-		fltTag := ""
-		if a.HasFilter {
-			fltTag = "filtered"
-		}
-		if !matchesFilter(f, a.Alias, a.Index, wTag, fltTag, a.RoutingIndex, a.RoutingSearch) {
-			continue
+			fltTag := ""
+			if a.HasFilter {
+				fltTag = "filtered"
+			}
+			if !cf.matches(a.Alias, a.Index, wTag, fltTag, a.RoutingIndex, a.RoutingSearch) {
+				continue
+			}
 		}
 		out = append(out, a)
 	}
 
+	sortAliasesSlice(out, ts.SortCol, ts.SortDesc, writeCounts)
+
+	rc.mu.Lock()
+	rc.aliasesKey = key
+	rc.aliases = out
+	rc.aliasesValid = true
+	rc.mu.Unlock()
+	return out
+}
+
+func sortAliasesSlice(out []client.AliasInfo, sortCol int, sortDesc bool, writeCounts map[string]int) {
 	aliasRank := func(a client.AliasInfo) int {
 		if a.IsWriteIndex && writeCounts[a.Alias] > 1 {
 			return 0 // multi-write collision first!
@@ -2555,11 +2844,9 @@ func (m Model) filteredAliases() []client.AliasInfo {
 		}
 		return 2
 	}
-
-	ts := m.tableStates[ViewAliases]
 	sort.SliceStable(out, func(i, j int) bool {
 		var c int
-		switch ts.SortCol {
+		switch sortCol {
 		case 1:
 			c = cmp.Compare(out[i].Index, out[j].Index)
 		case 2:
@@ -2573,15 +2860,22 @@ func (m Model) filteredAliases() []client.AliasInfo {
 				c = cmp.Compare(out[i].Index, out[j].Index)
 			}
 		}
-		if ts.SortDesc {
+		if sortDesc {
 			return c > 0
 		}
 		return c < 0
 	})
-	return out
 }
 
 func severityRank(health string) int {
+	switch health {
+	case "red":
+		return 0
+	case "yellow":
+		return 1
+	case "green":
+		return 2
+	}
 	switch strings.ToLower(strings.TrimSpace(health)) {
 	case "red":
 		return 0

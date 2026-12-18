@@ -31,9 +31,13 @@ func newInspectCmd(rt *cliRuntime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "inspect <index>",
 		Short: "Inspect flattened mappings, settings, and sample documents for an index",
+		Long: `Inspect index summary metadata, deduplicated dot-flattened field mappings (including
+vector dimensions and cross-index type conflict warnings), index settings, and sample
+documents. Targets may be a single index, alias, or wildcard pattern; multi-index targets
+aggregate shard, doc, and store totals across matched backing indices.`,
 		Example: `  es9s inspect logs-checkout
   es9s inspect payments-read --mappings --json
-  es9s inspect payments-2026 --settings --sample 3
+  es9s inspect "payments-*" --settings --sample 3
   es9s inspect audit-2024-closed --sample 0`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -180,7 +184,45 @@ func lookupIndexSummary(ctx context.Context, c *client.Client, index string) (*c
 	if len(indices) == 1 {
 		return &indices[0], allClosed
 	}
-	return nil, allClosed
+	return aggregateIndexSummary(index, indices, allClosed), allClosed
+}
+
+func aggregateIndexSummary(target string, indices []client.IndexInfo, allClosed bool) *client.IndexInfo {
+	status := "open"
+	if allClosed {
+		status = "close"
+	}
+	agg := &client.IndexInfo{
+		Index:  fmt.Sprintf("%s (%d indices)", target, len(indices)),
+		Status: status,
+	}
+	bestRank := 0
+	for _, idx := range indices {
+		agg.Primary += idx.Primary
+		agg.Replica += idx.Replica
+		agg.DocsCount += idx.DocsCount
+		agg.DocsDeleted += idx.DocsDeleted
+		agg.StoreBytes += idx.StoreBytes
+		agg.PriStoreBytes += idx.PriStoreBytes
+		if r := healthSeverityRank(idx.Health); r > bestRank {
+			bestRank = r
+			agg.Health = strings.ToLower(strings.TrimSpace(idx.Health))
+		}
+	}
+	return agg
+}
+
+func healthSeverityRank(h string) int {
+	switch strings.ToLower(strings.TrimSpace(h)) {
+	case "red":
+		return 3
+	case "yellow":
+		return 2
+	case "green":
+		return 1
+	default:
+		return 0
+	}
 }
 
 func writeInspectResult(rt *cliRuntime, res *render.InspectResult) error {

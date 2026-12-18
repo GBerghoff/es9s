@@ -5,10 +5,12 @@ package doctor
 import (
 	"fmt"
 	"net/url"
+	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/redact"
 )
 
 // Severity classifies diagnostic urgency.
@@ -36,13 +38,14 @@ type Finding struct {
 // SafeIndexTarget escapes and shell-quotes index names containing shell metacharacters
 // before interpolating them into recommended CLI commands.
 func SafeIndexTarget(target string) (pathSeg string, quoted bool) {
-	if target == "" || target == "<index>" {
+	clean := redact.SanitizeInline(target)
+	if clean == "" || clean == "<index>" {
 		return "<index>", false
 	}
-	if isPlainIndexList(target) {
-		return target, false
+	if isPlainIndexList(clean) {
+		return clean, false
 	}
-	parts := strings.Split(target, ",")
+	parts := strings.Split(clean, ",")
 	for i, p := range parts {
 		parts[i] = url.PathEscape(strings.TrimSpace(p))
 	}
@@ -52,26 +55,64 @@ func SafeIndexTarget(target string) (pathSeg string, quoted bool) {
 func formatSettingsPutCmd(target, body string) string {
 	seg, quote := SafeIndexTarget(target)
 	if quote {
-		return fmt.Sprintf("es9s req PUT '/%s/_settings' --allow-write -d '%s'", seg, body)
+		return fmt.Sprintf("es9s req PUT %s --allow-write -d '%s'", formatCLIArg("/"+seg+"/_settings"), body)
 	}
 	return fmt.Sprintf("es9s req PUT /%s/_settings --allow-write -d '%s'", seg, body)
 }
 
 func formatCLIArg(arg string) string {
-	if isPlainIndexList(arg) {
-		return arg
+	return formatCLIArgForOS(arg, runtime.GOOS)
+}
+
+func formatCLIArgForOS(arg, goos string) string {
+	clean := redact.SanitizeInline(arg)
+	if isPlainIndexList(clean) {
+		return clean
 	}
-	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+	if goos == "windows" {
+		return "'" + strings.ReplaceAll(clean, "'", "''") + "'"
+	}
+	return "'" + strings.ReplaceAll(clean, "'", `'\''`) + "'"
+}
+
+func formatInspectSettingsCmd(index string) string {
+	clean := strings.TrimSpace(redact.SanitizeInline(index))
+	safeIdx := formatCLIArg(clean)
+	if strings.HasPrefix(clean, "-") {
+		return fmt.Sprintf("es9s inspect --settings -- %s", safeIdx)
+	}
+	return fmt.Sprintf("es9s inspect %s --settings", safeIdx)
+}
+
+func formatAliasesCmd(alias string) string {
+	clean := strings.TrimSpace(redact.SanitizeInline(alias))
+	safeAlias := formatCLIArg(clean)
+	if strings.HasPrefix(clean, "-") {
+		return fmt.Sprintf("es9s aliases -- %s", safeAlias)
+	}
+	return fmt.Sprintf("es9s aliases %s", safeAlias)
+}
+
+func formatFlagArg(flag, val string) string {
+	clean := strings.TrimSpace(redact.SanitizeInline(val))
+	safeVal := formatCLIArg(clean)
+	if strings.HasPrefix(clean, "-") {
+		return fmt.Sprintf("%s=%s", flag, safeVal)
+	}
+	return fmt.Sprintf("%s %s", flag, safeVal)
 }
 
 func isPlainIndexList(s string) bool {
-	if s == "" {
+	if s == "" || s[0] == '-' {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if c == ',' && i+1 < len(s) && s[i+1] == '-' {
+			return false
+		}
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '_' || c == '.' || c == '-' || c == '*' || c == ',' {
+			c == '_' || c == '.' || c == '-' || c == ',' {
 			continue
 		}
 		return false
@@ -185,6 +226,23 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			RawDecider:  decider,
 		}
 
+	case "enable":
+		sev := SeverityWarning
+		if exp.Primary {
+			sev = SeverityCritical
+		}
+		return Finding{
+			Code:        "ALLOCATION_DISABLED",
+			Severity:    sev,
+			Title:       "Shard allocation is disabled by cluster or index settings",
+			Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "Shard allocation is disabled via cluster.routing.allocation.enable or index.routing.allocation.enable."),
+			Fix:         `Re-enable shard allocation: es9s req PUT /_cluster/settings --allow-write -d '{"transient":{"cluster.routing.allocation.enable":null}}'`,
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  decider,
+		}
+
 	case "max_retry":
 		sev := SeverityWarning
 		if exp.Primary {
@@ -275,7 +333,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 		Severity:    sev,
 		Title:       "Unassigned shard could not be allocated",
 		Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "Cluster allocation deciders prevented shard placement."),
-		Fix:         fmt.Sprintf("Run detailed explain: es9s explain --index %s --json", formatCLIArg(idxArg)),
+		Fix:         fmt.Sprintf("Run detailed explain: es9s explain %s --json", formatFlagArg("--index", idxArg)),
 		Indices:     indices,
 		Nodes:       deniedNodes,
 		ShardCount:  shardCount,
@@ -285,13 +343,14 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 
 var deciderPriority = map[string]int{
 	"disk_threshold": 100,
+	"enable":         98,
 	"max_retry":      95,
 	"node_version":   90,
 	"data_tier":      85,
 	"filter":         80,
 	"awareness":      75,
 	"shards_limit":   70,
-	"same_shard":     65,
+	"same_shard":     5,
 }
 
 func pickPrimaryDecider(exp *client.AllocationExplain) (decider string, expl string, nodes []string) {
@@ -344,11 +403,11 @@ func routingMismatchFix(index, lowerDecider, expl string) string {
 		body := fmt.Sprintf(`{"index":{"routing":{"allocation":{"%s":{"%s":null}}}}}`, op, attr)
 		return "Check node attrs (es9s req GET /_cat/nodeattrs) or clear filter: " + formatSettingsPutCmd(index, body)
 	}
-	safeIdx := formatCLIArg(index)
+	inspectCmd := formatInspectSettingsCmd(index)
 	if lowerDecider == "filter" || lowerDecider == "awareness" {
-		return fmt.Sprintf("Inspect index routing settings (es9s inspect %s --settings) and node attrs (es9s req GET /_cat/nodeattrs).", safeIdx)
+		return fmt.Sprintf("Inspect index routing settings (%s) and node attrs (es9s req GET /_cat/nodeattrs).", inspectCmd)
 	}
-	return fmt.Sprintf("Inspect index tier/routing settings: es9s inspect %s --settings", safeIdx)
+	return fmt.Sprintf("Inspect index tier/routing settings: %s", inspectCmd)
 }
 
 func parseRoutingAllocationFilter(expl string) (op string, attr string, ok bool) {

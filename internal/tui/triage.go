@@ -46,22 +46,69 @@ type TriageItem struct {
 }
 
 func (m Model) unfilteredTriageCount() int {
-	return len(m.buildTriageItemsFiltered(""))
+	_, stamp := m.derivedSnapshot()
+	rc := m.activeRuntimeCache()
+	rc.mu.Lock()
+	if rc.triageUnfilteredValid && rc.triageUnfilteredStamp == stamp {
+		n := len(rc.triageUnfiltered)
+		rc.mu.Unlock()
+		return n
+	}
+	rc.mu.Unlock()
+
+	items := m.buildTriageItemsFiltered("")
+	rc.mu.Lock()
+	rc.triageUnfilteredStamp = stamp
+	rc.triageUnfiltered = items
+	rc.triageUnfilteredValid = true
+	rc.mu.Unlock()
+	return len(items)
 }
 
 func (m Model) buildTriageItems() []TriageItem {
-	return m.buildTriageItemsFiltered(m.filters[ViewTriage])
-}
+	flt := m.filters[ViewTriage]
+	_, stamp := m.derivedSnapshot()
+	rc := m.activeRuntimeCache()
+	key := triageCacheKey{stamp: stamp, filter: flt}
 
-func (m Model) buildTriageItemsFiltered(flt string) []TriageItem {
-	items := m.buildLivePressureTriageItems(flt)
-	items = append(items, m.buildMultiWriteAliasTriageItems(flt)...)
-	items = append(items, m.buildDoctorTriageItems(flt)...)
-	items = append(items, m.buildTaskTriageItems(flt)...)
+	rc.mu.Lock()
+	if flt == "" && rc.triageUnfilteredValid && rc.triageUnfilteredStamp == stamp {
+		items := rc.triageUnfiltered
+		rc.mu.Unlock()
+		return items
+	}
+	if rc.triageValid && rc.triageKey == key {
+		items := rc.triageItems
+		rc.mu.Unlock()
+		return items
+	}
+	rc.mu.Unlock()
+
+	items := m.buildTriageItemsFiltered(flt)
+
+	rc.mu.Lock()
+	rc.triageKey = key
+	rc.triageItems = items
+	rc.triageValid = true
+	if flt == "" {
+		rc.triageUnfilteredStamp = stamp
+		rc.triageUnfiltered = items
+		rc.triageUnfilteredValid = true
+	}
+	rc.mu.Unlock()
 	return items
 }
 
-func (m Model) buildLivePressureTriageItems(flt string) []TriageItem {
+func (m Model) buildTriageItemsFiltered(flt string) []TriageItem {
+	cf := compileFilter(flt)
+	items := m.buildLivePressureTriageItems(cf)
+	items = append(items, m.buildMultiWriteAliasTriageItems(cf)...)
+	items = append(items, m.buildDoctorTriageItems(cf)...)
+	items = append(items, m.buildTaskTriageItems(cf)...)
+	return items
+}
+
+func (m Model) buildLivePressureTriageItems(cf compiledFilter) []TriageItem {
 	if len(m.nodePressure) == 0 {
 		return nil
 	}
@@ -79,6 +126,7 @@ func (m Model) buildLivePressureTriageItems(flt string) []TriageItem {
 			continue
 		}
 		cleanNode := s(n)
+		quotedNode := shellQuoteSafe(n)
 		var it TriageItem
 		if np.TotalRejDelta > 0 {
 			// Put node name at tail so middle-truncation preserves node ordinal (-01 vs -11)!
@@ -90,7 +138,7 @@ func (m Model) buildLivePressureTriageItems(flt string) []TriageItem {
 				Subject:    fmt.Sprintf("REJECTING_REQUESTS (%s)", cleanNode),
 				Summary:    fmt.Sprintf("search %.0f/s (q:%d) · write %.0f/s (q:%d)", np.SearchRejPerSec, np.SearchQueue, np.WriteRejPerSec, np.WriteQueue),
 				Impact:     fmt.Sprintf("+%.0f rej/s", max(1.0, np.TotalRejPerSec)),
-				Fix:        fmt.Sprintf("es9s nodes --node %s --thread-pools --hot-threads", cleanNode),
+				Fix:        fmt.Sprintf("es9s nodes --node=%s --thread-pools --hot-threads", quotedNode),
 				Pivot:      PivotNode,
 				TargetNode: n,
 			}
@@ -103,47 +151,32 @@ func (m Model) buildLivePressureTriageItems(flt string) []TriageItem {
 				Subject:    fmt.Sprintf("QUEUE_ELEVATED (%s)", cleanNode),
 				Summary:    fmt.Sprintf("search queue %d · write queue %d", np.SearchQueue, np.WriteQueue),
 				Impact:     fmt.Sprintf("queue %d", np.TotalQueue),
-				Fix:        fmt.Sprintf("es9s nodes --node %s --thread-pools", cleanNode),
+				Fix:        fmt.Sprintf("es9s nodes --node=%s --thread-pools", quotedNode),
 				Pivot:      PivotNode,
 				TargetNode: n,
 			}
 		}
-		if matchesFilter(flt, it.Badge, it.Code, it.Subject, it.Summary, it.Impact) {
+		if cf.matches(it.Badge, it.Code, it.Subject, it.Summary, it.Impact) {
 			items = append(items, it)
 		}
 	}
 	return items
 }
 
-func (m Model) buildMultiWriteAliasTriageItems(flt string) []TriageItem {
-	if len(m.aliases) == 0 {
+func (m Model) buildMultiWriteAliasTriageItems(cf compiledFilter) []TriageItem {
+	d, _ := m.derivedSnapshot()
+	if len(d.multiWriteAliases) == 0 {
 		return nil
 	}
 	s := redact.SanitizeInline
-	writeTargets := make(map[string][]string)
-	for _, a := range m.aliases {
-		if a.IsWriteIndex {
-			writeTargets[a.Alias] = append(writeTargets[a.Alias], s(a.Index))
-		}
-	}
-	if len(writeTargets) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(writeTargets))
-	for al, targets := range writeTargets {
-		if len(targets) > 1 {
-			names = append(names, al)
-		}
-	}
-	sort.Strings(names)
-
-	items := make([]TriageItem, 0, len(names))
-	for _, al := range names {
-		targets := writeTargets[al]
+	items := make([]TriageItem, 0, len(d.multiWriteAliases))
+	for _, mw := range d.multiWriteAliases {
+		al := mw.alias
+		targets := mw.sanitizedTargets
 		cleanAlias := s(al)
 		subj := fmt.Sprintf("MULTI_WRITE_ALIAS (%s)", cleanAlias)
 		sum := fmt.Sprintf("alias has %d is_write_index:true targets (%s) — writes will fail", len(targets), strings.Join(targets, ", "))
-		if !matchesFilter(flt, "✖ CRIT", "MULTI_WRITE_ALIAS", subj, sum) {
+		if !cf.matches("✖ CRIT", "MULTI_WRITE_ALIAS", subj, sum) {
 			continue
 		}
 		items = append(items, TriageItem{
@@ -154,7 +187,7 @@ func (m Model) buildMultiWriteAliasTriageItems(flt string) []TriageItem {
 			Subject:     subj,
 			Summary:     sum,
 			Impact:      fmt.Sprintf("%d write idx", len(targets)),
-			Fix:         fmt.Sprintf("es9s aliases %s --write-only", cleanAlias),
+			Fix:         fmt.Sprintf("es9s aliases --write-only -- %s", shellQuoteSafe(al)),
 			Pivot:       PivotAliases,
 			TargetAlias: al,
 		})
@@ -162,7 +195,17 @@ func (m Model) buildMultiWriteAliasTriageItems(flt string) []TriageItem {
 	return items
 }
 
-func (m Model) buildDoctorTriageItems(flt string) []TriageItem {
+func boundedKeySlice(vals []string, limit int) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	if len(vals) <= limit {
+		return strings.Join(vals, ",")
+	}
+	return fmt.Sprintf("%s+%d", strings.Join(vals[:limit], ","), len(vals))
+}
+
+func (m Model) buildDoctorTriageItems(cf compiledFilter) []TriageItem {
 	if m.doctorRep == nil {
 		return nil
 	}
@@ -193,10 +236,10 @@ func (m Model) buildDoctorTriageItems(flt string) []TriageItem {
 		if summary == "" {
 			summary = s(f.Title)
 		}
-		if !matchesFilter(flt, badge, f.Code, subject, summary, f.Fix) {
+		if !cf.matches(badge, f.Code, subject, summary, f.Fix) {
 			continue
 		}
-		baseKey := fmt.Sprintf("doc:%s:%s:%s", f.Code, strings.Join(f.Nodes, ","), strings.Join(f.Indices, ","))
+		baseKey := fmt.Sprintf("doc:%s:%s:%s", f.Code, boundedKeySlice(f.Nodes, 3), boundedKeySlice(f.Indices, 3))
 		seenKeys[baseKey]++
 		stableKey := baseKey
 		if seenKeys[baseKey] > 1 {
@@ -256,11 +299,11 @@ func (m Model) PivotTriageToIndices(it TriageItem) (tea.Model, tea.Cmd) {
 	ts := m.tableStates[ViewIndices]
 	ts.SelectedKey = it.TargetIndex
 	m.tableStates[ViewIndices] = ts
-	m.syncAllTableSelections()
+	m.syncTableSelection(ViewIndices)
 	return m, nil
 }
 
-func (m Model) buildTaskTriageItems(flt string) []TriageItem {
+func (m Model) buildTaskTriageItems(cf compiledFilter) []TriageItem {
 	s := redact.SanitizeInline
 	var items []TriageItem
 	for _, t := range m.tasks {
@@ -278,24 +321,32 @@ func (m Model) buildTaskTriageItems(flt string) []TriageItem {
 		if t.Description != "" {
 			desc += " · " + s(t.Description)
 		}
-		if !matchesFilter(flt, badge, t.TaskID, t.Node, subj, desc, t.RunningTime) {
+		if !cf.matches(badge, t.TaskID, t.Node, subj, desc, t.RunningTime) {
 			continue
 		}
 		items = append(items, TriageItem{
-			Key:        "task:" + t.TaskID,
+			Key:        "task:" + s(t.TaskID),
 			Badge:      badge,
 			Tone:       tone,
 			Code:       "LONG_RUNNING_TASK",
 			Subject:    subj,
 			Summary:    desc,
 			Impact:     s(t.RunningTime),
-			Fix:        fmt.Sprintf("es9s req POST '/_tasks/%s/_cancel' --allow-write", s(t.TaskID)),
+			Fix:        fmt.Sprintf("es9s req POST '/_tasks/%s/_cancel' --allow-write", safeTaskPathID(t.TaskID)),
 			Pivot:      PivotTask,
 			TargetNode: t.Node,
 			TargetTask: t.TaskID,
 		})
 	}
 	return items
+}
+
+func (m Model) activePrecomputedMatrix() precomputedMatrix {
+	d, _ := m.derivedSnapshot()
+	if m.showSystem {
+		return d.matrixAll
+	}
+	return d.matrixUser
 }
 
 func (m Model) renderTriageViewWidth(w, bodyHeight int) []string {
@@ -322,9 +373,10 @@ func (m Model) renderTriageViewWidth(w, bodyHeight int) []string {
 	}
 
 	items := m.buildTriageItems()
-
 	matrixNodes := m.sortedNodesByPressure()
-	hotIndices := m.pickMatrixHotIndices(3)
+	pm := m.activePrecomputedMatrix()
+	hotIndices := pm.hotIndices
+
 	wantMatrixRows := 0
 	if len(matrixNodes) > 0 && len(hotIndices) > 0 && bodyHeight >= 9 {
 		unassignedExtra := 0
@@ -358,20 +410,30 @@ func (m Model) renderTriageViewWidth(w, bodyHeight int) []string {
 			{Title: "EXPLANATION / CONTEXT", MinWidth: 22, Weight: 3},
 			{Title: "IMPACT", MinWidth: 11, Weight: 0, RightAlign: true},
 		}
-		tRows := make([]TableRow, 0, len(items))
-		for _, it := range items {
-			tRows = append(tRows, TableRow{
-				Key: it.Key,
-				Cells: []Cell{
-					{Text: it.Badge, Tone: it.Tone},
-					{Text: it.Subject, Tone: ToneBright, TruncMiddle: true},
-					{Text: it.Summary, Tone: ToneDefault},
-					{Text: it.Impact, Tone: it.Tone},
-				},
-			})
-		}
 		ts := m.tableStates[ViewTriage]
-		rendered := renderStyledTable(cols, tRows, &ts, w, findingsHeight, "No matching findings", st)
+		rendered := renderVirtualStyledTable(
+			cols,
+			len(items),
+			func(i int) string { return items[i].Key },
+			nil,
+			func(i int) TableRow {
+				it := items[i]
+				return TableRow{
+					Key: it.Key,
+					Cells: []Cell{
+						{Text: it.Badge, Tone: it.Tone},
+						{Text: it.Subject, Tone: ToneBright, TruncMiddle: true},
+						{Text: it.Summary, Tone: ToneDefault},
+						{Text: it.Impact, Tone: it.Tone},
+					},
+				}
+			},
+			&ts,
+			w,
+			findingsHeight,
+			"No matching findings",
+			st,
+		)
 		m.tableStates[ViewTriage] = ts
 		out = append(out, rendered...)
 	}
@@ -388,107 +450,37 @@ func (m Model) renderTriageViewWidth(w, bodyHeight int) []string {
 
 	if wantMatrixRows > 0 && len(out) < bodyHeight {
 		rem := bodyHeight - len(out)
-		out = append(out, m.renderTopologyMatrix(matrixNodes, hotIndices, w, rem)...)
+		out = append(out, m.renderTopologyMatrix(matrixNodes, pm, w, rem)...)
 	}
 
 	return padLinesToHeight(out, bodyHeight)
 }
 
 func (m Model) sortedNodesByPressure() []client.NodeInfo {
-	cp := make([]client.NodeInfo, len(m.nodes))
-	copy(cp, m.nodes)
-	sort.SliceStable(cp, func(i, j int) bool {
-		pi := m.nodeScore(cp[i])
-		pj := m.nodeScore(cp[j])
-		if pi != pj {
-			return pi > pj
-		}
-		return cp[i].Name < cp[j].Name
-	})
-	return cp
+	return m.cachedFilteredNodes("", 0, true)
 }
 
 func (m Model) nodeScore(n client.NodeInfo) float64 {
 	np := m.nodePressure[n.Name]
-	score := max(n.HeapPercent, max(n.DiskUsedPercent, n.CPUPercent))
+	diskPct := 0.0
+	if isDataNodeRole(n.Role) {
+		diskPct = n.DiskUsedPercent
+	}
+	score := max(n.HeapPercent, max(diskPct, n.CPUPercent))
 	if np.TotalRejDelta > 0 {
 		score += 1000 + np.TotalRejPerSec
 	}
-	if n.DiskUsedPercent >= 90 || n.HeapPercent >= 92 {
+	if diskPct >= 90 || n.HeapPercent >= 92 {
 		score += 200
-	} else if n.DiskUsedPercent >= 85 || n.HeapPercent >= 85 {
+	} else if diskPct >= 85 || n.HeapPercent >= 85 {
 		score += 100
 	}
 	return score
 }
 
-func (m Model) pickMatrixHotIndices(limit int) []string {
-	if limit <= 0 {
-		return nil
-	}
-	unassignedCount := make(map[string]int)
-	for _, sh := range m.shards {
-		if !m.showSystem && isSystemIndex(sh.Index) {
-			continue
-		}
-		if !strings.EqualFold(sh.State, "STARTED") {
-			unassignedCount[sh.Index]++
-		}
-	}
-
-	type cand struct {
-		name       string
-		unassigned int
-		sev        int
-		bytes      int64
-	}
-	seen := make(map[string]bool)
-	var cands []cand
-	for _, idx := range m.indices {
-		if !m.showSystem && isSystemIndex(idx.Index) {
-			continue
-		}
-		seen[idx.Index] = true
-		cands = append(cands, cand{
-			name:       idx.Index,
-			unassigned: unassignedCount[idx.Index],
-			sev:        severityRank(idx.Health),
-			bytes:      idx.StoreBytes,
-		})
-	}
-	for name, u := range unassignedCount {
-		if !seen[name] {
-			cands = append(cands, cand{name: name, unassigned: u, sev: 0})
-		}
-	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		if (cands[i].unassigned > 0) != (cands[j].unassigned > 0) {
-			return cands[i].unassigned > 0
-		}
-		if cands[i].sev != cands[j].sev {
-			return cands[i].sev < cands[j].sev
-		}
-		if cands[i].unassigned != cands[j].unassigned {
-			return cands[i].unassigned > cands[j].unassigned
-		}
-		if cands[i].bytes != cands[j].bytes {
-			return cands[i].bytes > cands[j].bytes
-		}
-		return cands[i].name < cands[j].name
-	})
-
-	if len(cands) > limit {
-		cands = cands[:limit]
-	}
-	out := make([]string, len(cands))
-	for i, c := range cands {
-		out[i] = c.name
-	}
-	return out
-}
-
-func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, hotIndices []string, w, maxRows int) []string {
-	if maxRows <= 1 {
+func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, pm precomputedMatrix, w, maxRows int) []string {
+	hotIndices := pm.hotIndices
+	if maxRows <= 1 || len(hotIndices) == 0 {
 		return nil
 	}
 	st := m.styles
@@ -507,30 +499,8 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, hotIndices []string
 	sepTotal := max(0, len(hotIndices)-1) * 3
 	colW := max(8, min(18, (remW-sepTotal)/max(1, len(hotIndices))))
 
-	type key struct{ node, idx string }
-	byCell := make(map[key][]client.ShardInfo)
-	unassignedByIdx := make(map[string][]client.ShardInfo)
-	hotSet := make(map[string]bool, len(hotIndices))
-	for _, h := range hotIndices {
-		hotSet[h] = true
-	}
-	for _, sh := range m.shards {
-		if !hotSet[sh.Index] {
-			continue
-		}
-		if strings.EqualFold(sh.State, "UNASSIGNED") || strings.TrimSpace(sh.Node) == "" {
-			unassignedByIdx[sh.Index] = append(unassignedByIdx[sh.Index], sh)
-			continue
-		}
-		nodeName := strings.TrimSpace(sh.Node)
-		if arrow := strings.Index(nodeName, " -> "); arrow > 0 {
-			nodeName = strings.TrimSpace(nodeName[:arrow])
-		}
-		byCell[key{node: nodeName, idx: sh.Index}] = append(byCell[key{node: nodeName, idx: sh.Index}], sh)
-	}
-
 	reserveUnassigned := 0
-	if len(unassignedByIdx) > 0 && maxRows >= 3 {
+	if len(pm.unassignedByIdx) > 0 && maxRows >= 3 {
 		reserveUnassigned = 1
 	}
 	nodeLimit := min(len(nodes), maxRows-1-reserveUnassigned)
@@ -552,14 +522,15 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, hotIndices []string
 
 	for i := 0; i < nodeLimit; i++ {
 		n := nodes[i]
+		isData := isDataNodeRole(n.Role)
 		name := s(n.Name)
 		if n.Master {
 			name += " ★"
 		}
 		nameCol := padPlainCell(name, nodeW, false, true)
-		if n.HeapPercent >= 90 || n.DiskUsedPercent >= 90 {
+		if n.HeapPercent >= 90 || (isData && n.DiskUsedPercent >= 90) {
 			nameCol = applyCellTone(nameCol, ToneFail, st)
-		} else if n.HeapPercent >= 85 || n.DiskUsedPercent >= 85 {
+		} else if n.HeapPercent >= 85 || (isData && n.DiskUsedPercent >= 85) {
 			nameCol = applyCellTone(nameCol, ToneWarn, st)
 		} else {
 			nameCol = applyCellTone(nameCol, ToneBright, st)
@@ -568,7 +539,10 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, hotIndices []string
 		meterStr := ""
 		if showMeters {
 			hTone := percentTone(n.HeapPercent, 85, 92)
-			dTone := percentTone(n.DiskUsedPercent, 85, 90)
+			dTone := ToneDim
+			if isData {
+				dTone = percentTone(n.DiskUsedPercent, 85, 90)
+			}
 			hCell := applyCellTone(fmt.Sprintf("heap %s %3.0f%%", microMeter(n.HeapPercent), n.HeapPercent), hTone, st)
 			dCell := applyCellTone(fmt.Sprintf("disk %s %3.0f%%", microMeter(n.DiskUsedPercent), n.DiskUsedPercent), dTone, st)
 			meterStr = "  " + hCell + "  " + dCell
@@ -576,7 +550,7 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, hotIndices []string
 
 		groups := make([]string, len(hotIndices))
 		for gIdx, hIdx := range hotIndices {
-			groups[gIdx] = formatShardCellGroupFixed(byCell[key{node: n.Name, idx: hIdx}], false, colW, st)
+			groups[gIdx] = formatShardCellGroupPreSorted(pm.byCell[matrixCellKey{node: n.Name, idx: hIdx}], false, colW, st)
 		}
 		line := " " + nameCol + meterStr + "  " + strings.Join(groups, st.Dim.Render(" │ "))
 		out = append(out, render.Truncate(line, w))
@@ -590,7 +564,7 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, hotIndices []string
 		}
 		groups := make([]string, len(hotIndices))
 		for gIdx, hIdx := range hotIndices {
-			groups[gIdx] = formatShardCellGroupFixed(unassignedByIdx[hIdx], true, colW, st)
+			groups[gIdx] = formatShardCellGroupPreSorted(pm.unassignedByIdx[hIdx], true, colW, st)
 		}
 		line := " " + uCol + padMeters + "  " + strings.Join(groups, st.Dim.Render(" │ "))
 		out = append(out, render.Truncate(line, w))
@@ -599,18 +573,10 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, hotIndices []string
 	return out
 }
 
-func formatShardCellGroupFixed(shards []client.ShardInfo, unassigned bool, colW int, st ui.Styles) string {
-	if len(shards) == 0 {
+func formatShardCellGroupPreSorted(cp []client.ShardInfo, unassigned bool, colW int, st ui.Styles) string {
+	if len(cp) == 0 {
 		return st.Dim.Render(padPlainCell("·", colW, false, false))
 	}
-	cp := make([]client.ShardInfo, len(shards))
-	copy(cp, shards)
-	sort.SliceStable(cp, func(i, j int) bool {
-		if cp[i].Primary != cp[j].Primary {
-			return cp[i].Primary
-		}
-		return cp[i].Shard < cp[j].Shard
-	})
 
 	var badges []string
 	usedW := 0

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
 )
@@ -123,6 +124,9 @@ func verifyLiveSnapshotsDiffAndPipe(t *testing.T, cfgPath, liveURL, wantFlavor s
 	if code != 0 || !strings.Contains(out, `"repositories"`) {
 		t.Fatalf("snapshots failed (code=%d):\n%s", code, out)
 	}
+	if _, errOut, missingCode := runTestCLI(cfgPath, false, "snapshots", "nonexistent-repo", "--url", liveURL, "--json"); missingCode != exitcode.BadRequest || !strings.Contains(errOut, "not found") {
+		t.Fatalf("expected exit 5 for nonexistent snapshot repo, got code=%d err=%q", missingCode, errOut)
+	}
 	out, _, code = runTestCLI(cfgPath, false, "diff", "payments-2026", "payments-2026", "--url", liveURL, "--json")
 	if code != 0 || !strings.Contains(out, `"identical": true`) {
 		t.Fatalf("diff identical failed (code=%d):\n%s", code, out)
@@ -131,16 +135,48 @@ func verifyLiveSnapshotsDiffAndPipe(t *testing.T, cfgPath, liveURL, wantFlavor s
 	if code != exitcode.Warning || !strings.Contains(out, `"identical": false`) {
 		t.Fatalf("diff drift failed (code=%d):\n%s", code, out)
 	}
+
+	esURL := strings.TrimSpace(os.Getenv("ES9S_LIVE_ES_URL"))
+	osURL := strings.TrimSpace(os.Getenv("ES9S_LIVE_OS_URL"))
+	if esURL != "" && osURL != "" {
+		out, _, code = runTestCLI(cfgPath, false, "diff", "payments-2026", "payments-2026", "--left-url", esURL, "--right-url", osURL, "--json")
+		if code != exitcode.Warning || !strings.Contains(out, `"identical": false`) || !strings.Contains(out, "dense_vector[64]") || !strings.Contains(out, "knn_vector[64]") {
+			t.Fatalf("cross-cluster ES vs OpenSearch diff failed (code=%d):\n%s", code, out)
+		}
+		shortDiff, _, code := runTestCLI(cfgPath, false, "diff", "payments-2026", "payments-2026", "--left-url", esURL, "--right-url", osURL, "--mappings-only", "--exit-zero", "--short", "--no-color")
+		if code != exitcode.OK || !strings.Contains(shortDiff, "embedding") {
+			t.Fatalf("cross-cluster diff --mappings-only --exit-zero --short failed (code=%d):\n%s", code, shortDiff)
+		}
+	}
+
 	switch wantFlavor {
 	case "elasticsearch":
 		out, _, code = runTestCLI(cfgPath, false, "query", "--url", liveURL, "--esql", "FROM payments-2026 | STATS c = COUNT(*) BY service", "--json")
 		if code != 0 || !strings.Contains(out, "payments-api") {
 			t.Fatalf("query --esql failed (code=%d):\n%s", code, out)
 		}
+		assertLiveILMErrorDetected(t, cfgPath, liveURL)
 	case "opensearch":
 		out, _, code = runTestCLI(cfgPath, false, "query", "--url", liveURL, "--ppl", "source=payments-2026 | stats count() by service", "--json")
 		if code != 0 || !strings.Contains(out, "payments-api") {
 			t.Fatalf("query --ppl failed (code=%d):\n%s", code, out)
 		}
+		if _, errOut, esqlCode := runTestCLI(cfgPath, false, "query", "--url", liveURL, "--esql", "FROM payments-2026 | LIMIT 1", "--json"); esqlCode != exitcode.BadRequest || !strings.Contains(errOut, "--ppl") {
+			t.Fatalf("expected OpenSearch --esql error to suggest --ppl, got code=%d err=%q", esqlCode, errOut)
+		}
 	}
+}
+
+func assertLiveILMErrorDetected(t *testing.T, cfgPath, liveURL string) {
+	t.Helper()
+	var lastOut string
+	for range 8 {
+		out, _, _ := runTestCLI(cfgPath, false, "doctor", "--url", liveURL, "--json")
+		lastOut = out
+		if strings.Contains(out, "ILM_POLICY_ERROR") && strings.Contains(out, "ilm-broken-2026") {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("expected live es9s doctor to report ILM_POLICY_ERROR on ilm-broken-2026:\n%s", lastOut)
 }

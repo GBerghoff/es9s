@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Flavor identifies the backing search engine distribution.
@@ -28,6 +29,13 @@ func (f *FlexString) UnmarshalJSON(data []byte) error {
 		*f = ""
 		return nil
 	}
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		inner := trimmed[1 : len(trimmed)-1]
+		if bytes.IndexByte(inner, '\\') == -1 && isCleanJSONStringInner(inner) {
+			*f = FlexString(inner)
+			return nil
+		}
+	}
 	if trimmed[0] == '"' {
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err != nil {
@@ -38,6 +46,19 @@ func (f *FlexString) UnmarshalJSON(data []byte) error {
 	}
 	*f = FlexString(string(trimmed))
 	return nil
+}
+
+func isCleanJSONStringInner(b []byte) bool {
+	hasHigh := false
+	for _, c := range b {
+		if c < 0x20 || c == '"' {
+			return false
+		}
+		if c >= 0x80 {
+			hasHigh = true
+		}
+	}
+	return !hasHigh || utf8.Valid(b)
 }
 
 // ClusterInfo describes root `/` metadata and detected cluster flavor.

@@ -277,8 +277,8 @@ func (m *Model) resolveInspectorTarget(forceNetwork bool) (string, func(cacheKey
 func (m Model) buildTaskInspectorEntry(t client.TaskInfo) inspectorCacheEntry {
 	st := m.styles
 	s := redact.SanitizeInline
-	rawBytes, _ := json.MarshalIndent(t, "", "  ")
-	cancelCmd := fmt.Sprintf("es9s req POST '/_tasks/%s/_cancel' --allow-write", s(t.TaskID))
+	rawJSON := marshalPrettySafe(t)
+	cancelCmd := fmt.Sprintf("es9s req POST '/_tasks/%s/_cancel' --allow-write", safeTaskPathID(t.TaskID))
 
 	lines := []string{
 		fmt.Sprintf(" %s %s", st.Key.Render("Task ID:    "), st.Title.Render(s(t.TaskID))),
@@ -304,7 +304,7 @@ func (m Model) buildTaskInspectorEntry(t client.TaskInfo) inspectorCacheEntry {
 	return inspectorCacheEntry{
 		title:   "Task " + s(t.TaskID),
 		lines:   lines,
-		rawJSON: string(rawBytes),
+		rawJSON: rawJSON,
 	}
 }
 
@@ -409,7 +409,11 @@ func formatMappingsInspectorLines(flat []render.FieldMapping, rawJSON string, st
 			badges = append(badges, st.Warn.Render("nested!"))
 		}
 		if len(f.Subfields) > 0 {
-			badges = append(badges, st.Dim.Render("."+strings.Join(f.Subfields, ", .")))
+			cleanSubs := make([]string, len(f.Subfields))
+			for i, sf := range f.Subfields {
+				cleanSubs[i] = s(sf)
+			}
+			badges = append(badges, st.Dim.Render("."+strings.Join(cleanSubs, ", .")))
 		}
 		if f.Meta != "" {
 			badges = append(badges, st.Dim.Render(s(f.Meta)))
@@ -426,8 +430,12 @@ func formatMappingsInspectorLines(flat []render.FieldMapping, rawJSON string, st
 	}
 	if rawJSON != "" {
 		lines = append(lines, "", " "+st.Section.Render("RAW MAPPING JSON"))
-		formatted := render.FormatJSON([]byte(rawJSON), st)
-		lines = append(lines, strings.Split(strings.TrimRight(formatted, "\n"), "\n")...)
+		if len(flat) > 1000 {
+			lines = append(lines, st.Dim.Render(" (raw mapping JSON omitted for >1,000 fields — press y j to copy full JSON)"))
+		} else {
+			formatted := render.FormatJSON([]byte(rawJSON), st)
+			lines = append(lines, strings.Split(strings.TrimRight(formatted, "\n"), "\n")...)
+		}
 	}
 	return lines
 }
@@ -594,6 +602,20 @@ func (m Model) fetchShardExplainInspectorCmd(cacheKey string, sh client.ShardInf
 	}
 }
 
+func formatPointDocSearchMsg(gen int, ck, index, docID string, sr *client.SearchResponse, st ui.Styles) detailResultMsg {
+	compacted := render.CompactJSONBytes(sr.RawResponse)
+	formatted := render.FormatJSON(compacted, st)
+	return detailResultMsg{
+		profileGen: gen,
+		cacheKey:   ck,
+		tab:        InspCustom,
+		targetKey:  index,
+		title:      fmt.Sprintf("Doc Lookup · %s id=%s (%d hits)", redact.SanitizeInline(index), redact.SanitizeInline(docID), sr.TotalHits),
+		lines:      strings.Split(strings.TrimRight(formatted, "\n"), "\n"),
+		rawJSON:    string(redact.EscapeJSONControls(compacted)),
+	}
+}
+
 func (m Model) fetchPointDocCmd(index, docID string) tea.Cmd {
 	c := m.client
 	st := m.styles
@@ -602,35 +624,40 @@ func (m Model) fetchPointDocCmd(index, docID string) tea.Cmd {
 
 	return func() tea.Msg {
 		if c == nil {
-			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, err: fmt.Errorf("no cluster client")}
+			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, targetKey: index, err: fmt.Errorf("no cluster client")}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
 		defer cancel()
 
-		seg, _ := doctor.SafeIndexTarget(strings.TrimLeft(index, "/"))
-		reqPath := "/" + seg + "/_doc/" + url.PathEscape(docID)
-		res, err := c.RawRequest(ctx, "GET", reqPath, nil)
-		if err != nil && res != nil && res.StatusCode == 400 {
-			// Multi-index alias fallback: query via _search ids filter!
+		cleanIdx := strings.TrimLeft(strings.TrimSpace(index), "/")
+		searchByID := func() (*client.SearchResponse, error) {
 			dsl, _ := json.Marshal(map[string]any{
-				"size":  1,
+				"size":  10,
 				"query": map[string]any{"ids": map[string]any{"values": []string{docID}}},
 			})
-			if sr, serr := c.Search(ctx, index, "", dsl, 1, "", nil); serr == nil {
-				compacted := render.CompactJSONBytes(sr.RawResponse)
-				formatted := render.FormatJSON(compacted, st)
-				return detailResultMsg{
-					profileGen: gen,
-					cacheKey:   ck,
-					tab:        InspCustom,
-					title:      fmt.Sprintf("Doc Lookup · %s id=%s (%d hits)", redact.SanitizeInline(index), redact.SanitizeInline(docID), sr.TotalHits),
-					lines:      strings.Split(strings.TrimRight(formatted, "\n"), "\n"),
-					rawJSON:    string(redact.EscapeJSONControls(compacted)),
+			return c.Search(ctx, cleanIdx, "", dsl, 10, "", nil)
+		}
+
+		if strings.Contains(docID, "/") || strings.ContainsAny(cleanIdx, "*,") {
+			sr, serr := searchByID()
+			if serr != nil {
+				return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, targetKey: index, err: serr}
+			}
+			return formatPointDocSearchMsg(gen, ck, index, docID, sr, st)
+		}
+
+		seg, _ := doctor.SafeIndexTarget(cleanIdx)
+		reqPath := "/" + seg + "/_doc/" + url.PathEscape(docID)
+		res, err := c.RawRequest(ctx, "GET", reqPath, nil)
+		if err != nil && res != nil && (res.StatusCode == 400 || res.StatusCode == 404) {
+			if sr, serr := searchByID(); serr == nil {
+				if res.StatusCode == 400 || len(sr.Hits) > 0 || sr.TotalHits > 0 {
+					return formatPointDocSearchMsg(gen, ck, index, docID, sr, st)
 				}
 			}
 		}
 		if err != nil && (res == nil || len(res.Body) == 0) {
-			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, err: err}
+			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, targetKey: index, err: err}
 		}
 		compacted := render.CompactJSONBytes(res.Body)
 		formatted := render.FormatJSON(compacted, st)
@@ -638,6 +665,7 @@ func (m Model) fetchPointDocCmd(index, docID string) tea.Cmd {
 			profileGen: gen,
 			cacheKey:   ck,
 			tab:        InspCustom,
+			targetKey:  index,
 			title:      fmt.Sprintf("GET /%s/_doc/%s (HTTP %d)", redact.SanitizeInline(index), redact.SanitizeInline(docID), res.StatusCode),
 			lines:      strings.Split(strings.TrimRight(formatted, "\n"), "\n"),
 			rawJSON:    string(redact.EscapeJSONControls(compacted)),
@@ -645,15 +673,102 @@ func (m Model) fetchPointDocCmd(index, docID string) tea.Cmd {
 	}
 }
 
+func isClosedIndexStatus(status string) bool {
+	return strings.EqualFold(status, "close") || strings.EqualFold(status, "closed")
+}
+
+func (m Model) resolveMultiIndexAliasTarget(target string) string {
+	if target == "" || target == "_all" || len(m.aliases) == 0 {
+		return target
+	}
+	var matching []client.AliasInfo
+	for _, a := range m.aliases {
+		if a.Alias == target {
+			matching = append(matching, a)
+		}
+	}
+	if len(matching) <= 1 {
+		return target
+	}
+	closed := make(map[string]bool)
+	for _, idx := range m.indices {
+		if isClosedIndexStatus(idx.Status) {
+			closed[idx.Index] = true
+		}
+	}
+	bestOpenWrite := ""
+	bestOpenAny := ""
+	bestFallback := ""
+	for _, a := range matching {
+		if bestFallback == "" || a.IsWriteIndex || a.Index > bestFallback {
+			if a.IsWriteIndex || bestFallback == "" {
+				bestFallback = a.Index
+			}
+		}
+		if closed[a.Index] {
+			continue
+		}
+		if a.IsWriteIndex && a.Index > bestOpenWrite {
+			bestOpenWrite = a.Index
+		}
+		if a.Index > bestOpenAny {
+			bestOpenAny = a.Index
+		}
+	}
+	switch {
+	case bestOpenWrite != "":
+		return bestOpenWrite
+	case bestOpenAny != "":
+		return bestOpenAny
+	case bestFallback != "":
+		return bestFallback
+	default:
+		return target
+	}
+}
+
+func isMultiIndexAnalyzeErr(body []byte, err error) bool {
+	combined := strings.ToLower(string(body))
+	if err != nil {
+		combined += " " + strings.ToLower(err.Error())
+	}
+	return strings.Contains(combined, "more than one index") ||
+		strings.Contains(combined, "data stream") ||
+		strings.Contains(combined, "single index") ||
+		strings.Contains(combined, "concrete index")
+}
+
+func pickOpenConcreteCatIndex(list []client.IndexInfo) string {
+	bestOpen := ""
+	bestAny := ""
+	for _, ci := range list {
+		if ci.Index == "" {
+			continue
+		}
+		if ci.Index > bestAny {
+			bestAny = ci.Index
+		}
+		if !isClosedIndexStatus(ci.Status) && ci.Index > bestOpen {
+			bestOpen = ci.Index
+		}
+	}
+	if bestOpen != "" {
+		return bestOpen
+	}
+	return bestAny
+}
+
 func (m Model) fetchAnalyzeCmd(index, fieldOrAnalyzer string, isAnalyzer bool, text string) tea.Cmd {
 	c := m.client
 	st := m.styles
 	gen := m.profileGen
 	ck := fmt.Sprintf("%d:analyze:%s:%s:%v:%s", gen, index, fieldOrAnalyzer, isAnalyzer, text)
+	cleanOrig := strings.TrimLeft(strings.TrimSpace(index), "/")
+	resolvedTarget := m.resolveMultiIndexAliasTarget(cleanOrig)
 
 	return func() tea.Msg {
 		if c == nil {
-			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, err: fmt.Errorf("no cluster client")}
+			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, targetKey: index, err: fmt.Errorf("no cluster client")}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
 		defer cancel()
@@ -671,19 +786,29 @@ func (m Model) fetchAnalyzeCmd(index, fieldOrAnalyzer string, isAnalyzer bool, t
 		}
 		payload, _ := json.Marshal(bodyMap)
 		reqPath := "/_analyze"
-		if index != "" && index != "_all" {
-			seg, _ := doctor.SafeIndexTarget(strings.TrimLeft(index, "/"))
+		if resolvedTarget != "" && resolvedTarget != "_all" {
+			seg, _ := doctor.SafeIndexTarget(resolvedTarget)
 			reqPath = "/" + seg + "/_analyze"
 		}
 		res, err := c.RawRequest(ctx, "POST", reqPath, payload)
+		if err != nil && res != nil && res.StatusCode == 400 && cleanOrig != "" && cleanOrig != "_all" && isMultiIndexAnalyzeErr(res.Body, err) {
+			if catList, cerr := c.CatIndices(ctx, cleanOrig); cerr == nil && len(catList) > 0 {
+				if concrete := pickOpenConcreteCatIndex(catList); concrete != "" && concrete != resolvedTarget {
+					seg, _ := doctor.SafeIndexTarget(concrete)
+					reqPath = "/" + seg + "/_analyze"
+					res, err = c.RawRequest(ctx, "POST", reqPath, payload)
+				}
+			}
+		}
 		if err != nil && (res == nil || len(res.Body) == 0) {
-			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, err: err}
+			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, targetKey: index, err: err}
 		}
 		formatted := render.FormatJSON(res.Body, st)
 		return detailResultMsg{
 			profileGen: gen,
 			cacheKey:   ck,
 			tab:        InspCustom,
+			targetKey:  index,
 			title:      fmt.Sprintf("Analyze · %s [%s] (HTTP %d)", redact.SanitizeInline(reqPath), redact.SanitizeInline(targetTag), res.StatusCode),
 			lines:      strings.Split(strings.TrimRight(formatted, "\n"), "\n"),
 			rawJSON:    string(redact.EscapeJSONControls(res.Body)),
@@ -747,6 +872,44 @@ func stripANSISimple(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+func (m Model) activeInspectorMatchLine() int {
+	if len(m.inspectorMatches) > 0 && m.inspectorMatchIdx < len(m.inspectorMatches) {
+		return m.inspectorMatches[m.inspectorMatchIdx]
+	}
+	return -1
+}
+
+func (m Model) cachedSoftWrapInspectorLines(width, activeMatchLine int) []string {
+	if width <= 0 || len(m.inspectorLines) == 0 {
+		return nil
+	}
+	rc := m.activeRuntimeCache()
+	key := inspectorWrapCacheKey{
+		cacheKey:        m.inspectorCacheKey,
+		firstLinePtr:    sliceFirstPtr(m.inspectorLines),
+		linesLen:        len(m.inspectorLines),
+		width:           width,
+		activeMatchLine: activeMatchLine,
+		hasColor:        m.styles.Color,
+	}
+	rc.mu.Lock()
+	if rc.inspWrapValid && rc.inspWrapKey == key {
+		wrapped := rc.inspWrapped
+		rc.mu.Unlock()
+		return wrapped
+	}
+	rc.mu.Unlock()
+
+	wrapped := softWrapStyledLines(m.inspectorLines, width, activeMatchLine, m.styles)
+
+	rc.mu.Lock()
+	rc.inspWrapKey = key
+	rc.inspWrapped = wrapped
+	rc.inspWrapValid = true
+	rc.mu.Unlock()
+	return wrapped
 }
 
 func (m Model) shouldSoftWrapInspector() bool {
@@ -821,18 +984,15 @@ func (m Model) renderInspectorPane(width, height int) []string {
 		return padLinesToHeight([]string{bar, render.Truncate(msg, width)}, height)
 	}
 
-	activeMatchLine := -1
-	if len(m.inspectorMatches) > 0 && m.inspectorMatchIdx < len(m.inspectorMatches) {
-		activeMatchLine = m.inspectorMatches[m.inspectorMatchIdx]
-	}
+	activeMatchLine := m.activeInspectorMatchLine()
 
-	var displayLines []string
+	var visible []string
 	if m.shouldSoftWrapInspector() {
-		displayLines = softWrapStyledLines(m.inspectorLines, width, activeMatchLine, st)
+		displayLines := m.cachedSoftWrapInspectorLines(width, activeMatchLine)
+		visible = sliceLinesFixed(displayLines, m.inspectorScroll, contentH)
 	} else {
-		displayLines = wrapOrClampLines(m.inspectorLines, width, activeMatchLine, st)
+		visible = sliceAndClampLines(m.inspectorLines, m.inspectorScroll, contentH, width, activeMatchLine, st)
 	}
-	visible := sliceLinesFixed(displayLines, m.inspectorScroll, contentH)
 	out := make([]string, 0, height)
 	out = append(out, bar)
 	out = append(out, visible...)
@@ -908,6 +1068,31 @@ func (m Model) composeAdaptiveSplit(
 	out = append(out, topLines...)
 	out = append(out, botLines...)
 	return padLinesToHeight(out, height)
+}
+
+// sliceAndClampLines slices the visible [offset : offset+height] viewport window FIRST
+// before truncating/highlighting lines, reducing 100k-line inspector/JSON scroll to O(height).
+func sliceAndClampLines(lines []string, offset, height, width, highlightIdx int, st ui.Styles) []string {
+	if height <= 0 {
+		return nil
+	}
+	if len(lines) == 0 || width <= 0 {
+		return make([]string, height)
+	}
+	maxOff := max(0, len(lines)-height)
+	if offset > maxOff {
+		offset = maxOff
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	end := min(len(lines), offset+height)
+	relHighlight := -1
+	if highlightIdx >= offset && highlightIdx < end {
+		relHighlight = highlightIdx - offset
+	}
+	clamped := wrapOrClampLines(lines[offset:end], width, relHighlight, st)
+	return padLinesToHeight(clamped, height)
 }
 
 func wrapOrClampLines(lines []string, width, highlightIdx int, st ui.Styles) []string {

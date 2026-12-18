@@ -92,6 +92,9 @@ func (c *Client) Info(ctx context.Context) (*ClusterInfo, error) {
 	case raw.Version.Number != "":
 		flavor = FlavorElasticsearch
 	}
+	if flavor == FlavorOpenSearch && !strings.HasPrefix(strings.TrimSpace(raw.Version.Number), "1.") {
+		c.useClusterManager.Store(true)
+	}
 
 	return &ClusterInfo{
 		Name:         raw.Name,
@@ -123,6 +126,7 @@ func isMasterTimeoutError(status int, body []byte, err error) bool {
 			"cluster_manager_timeout",
 			"cluster_block_exception",
 			"no_master",
+			"no_cluster_manager",
 			"gateway_timeout",
 		} {
 			if strings.Contains(lowerBody, kw) || strings.Contains(lowerErr, kw) {
@@ -419,24 +423,29 @@ func catNodesPath(useClusterManager bool) string {
 	return "/_cat/nodes?format=json&bytes=b&h=name,ip,node.role," + col + ",cpu,load_1m,heap.percent,ram.percent,disk.used_percent,disk.avail,disk.total"
 }
 
-func isCatNodesMasterError(status int, body []byte, err error) bool {
+func isCatNodesColumnError(status int, body []byte, err error, col string) bool {
 	if status != http.StatusBadRequest {
 		var ce *exitcode.CodedError
 		if !errors.As(err, &ce) || ce == nil || ce.Code != exitcode.BadRequest {
 			return false
 		}
 	}
-	return strings.Contains(strings.ToLower(string(body)), "master") ||
-		strings.Contains(strings.ToLower(err.Error()), "master")
+	return strings.Contains(strings.ToLower(string(body)), col) ||
+		strings.Contains(strings.ToLower(err.Error()), col)
 }
 
 // CatNodes queries `/_cat/nodes` across Elasticsearch and OpenSearch clusters.
 func (c *Client) CatNodes(ctx context.Context) ([]NodeInfo, error) {
 	useCM := c.useClusterManager.Load()
 	status, body, err := c.Do(ctx, "GET", catNodesPath(useCM), nil)
-	if err != nil && !useCM && isCatNodesMasterError(status, body, err) {
-		c.useClusterManager.Store(true)
-		_, body, err = c.Do(ctx, "GET", catNodesPath(true), nil)
+	if err != nil {
+		if !useCM && isCatNodesColumnError(status, body, err, "master") {
+			c.useClusterManager.Store(true)
+			_, body, err = c.Do(ctx, "GET", catNodesPath(true), nil)
+		} else if useCM && isCatNodesColumnError(status, body, err, "cluster_manager") {
+			c.useClusterManager.Store(false)
+			_, body, err = c.Do(ctx, "GET", catNodesPath(false), nil)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -595,15 +604,28 @@ func (c *Client) AllocationExplain(ctx context.Context, req *ExplainRequest) (*A
 	return &exp, nil
 }
 
+func needsExpandWildcardsAll(trimmed string) bool {
+	if strings.HasPrefix(trimmed, ".") || strings.Contains(trimmed, "*") || strings.Contains(trimmed, ",.") {
+		return true
+	}
+	for _, part := range strings.Split(trimmed, ",") {
+		if strings.HasPrefix(strings.TrimSpace(part), ".") {
+			return true
+		}
+	}
+	return false
+}
+
 // IndexMappings returns the decoded `/<index>/_mapping` response.
 func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]any, error) {
-	escaped := escapeIndexPattern(index)
+	trimmed := strings.TrimSpace(index)
+	escaped := escapeIndexPattern(trimmed)
 	if escaped == "" {
 		return nil, exitcode.New(exitcode.BadRequest, "index name or pattern is required", nil)
 	}
 	reqPath := "/" + escaped + "/_mapping"
-	if strings.Contains(index, "*") || strings.HasPrefix(strings.TrimSpace(index), ".") {
-		reqPath += "?expand_wildcards=open,closed,hidden"
+	if needsExpandWildcardsAll(trimmed) {
+		reqPath += "?expand_wildcards=all"
 	}
 	_, body, err := c.Do(ctx, "GET", reqPath, nil)
 	if err != nil {
@@ -618,13 +640,14 @@ func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]an
 
 // IndexSettings returns the decoded `/<index>/_settings` response.
 func (c *Client) IndexSettings(ctx context.Context, index string) (map[string]any, error) {
-	escaped := escapeIndexPattern(index)
+	trimmed := strings.TrimSpace(index)
+	escaped := escapeIndexPattern(trimmed)
 	if escaped == "" {
 		return nil, exitcode.New(exitcode.BadRequest, "index name or pattern is required", nil)
 	}
 	reqPath := "/" + escaped + "/_settings"
-	if strings.Contains(index, "*") || strings.HasPrefix(strings.TrimSpace(index), ".") {
-		reqPath += "?expand_wildcards=open,closed,hidden"
+	if needsExpandWildcardsAll(trimmed) {
+		reqPath += "?expand_wildcards=all"
 	}
 	_, body, err := c.Do(ctx, "GET", reqPath, nil)
 	if err != nil {
@@ -663,6 +686,28 @@ func (c *Client) Search(ctx context.Context, index, q string, dsl []byte, size i
 	})
 }
 
+func hasDotOrDataStreamTarget(trimmedIdx string) bool {
+	if strings.HasPrefix(trimmedIdx, ".") || strings.Contains(trimmedIdx, ",.") || strings.Contains(trimmedIdx, ".ds-") {
+		return true
+	}
+	for _, part := range strings.Split(trimmedIdx, ",") {
+		if strings.HasPrefix(strings.TrimSpace(part), ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func isClosedIndexSearchError(status int, body []byte, err error) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	if strings.Contains(strings.ToLower(string(body)), "index_closed_exception") {
+		return true
+	}
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "index_closed_exception")
+}
+
 // SearchWithOptions executes a read-only query with explicit size/zero-hit support.
 func (c *Client) SearchWithOptions(ctx context.Context, opts SearchOptions) (*SearchResponse, error) {
 	size := opts.Size
@@ -677,8 +722,8 @@ func (c *Client) SearchWithOptions(ctx context.Context, opts SearchOptions) (*Se
 	}
 
 	params := url.Values{}
-	hasDotOrDataStream := strings.HasPrefix(trimmedIdx, ".") || strings.Contains(trimmedIdx, ",.") || strings.Contains(trimmedIdx, ".ds-")
-	if trimmedIdx == "" || trimmedIdx == "_all" || strings.Contains(trimmedIdx, "*") || hasDotOrDataStream {
+	hasDotOrDataStream := hasDotOrDataStreamTarget(trimmedIdx)
+	if trimmedIdx == "" || trimmedIdx == "_all" || strings.Contains(trimmedIdx, "*") || strings.Contains(trimmedIdx, ",") || hasDotOrDataStream {
 		params.Set("ignore_unavailable", "true")
 		if hasDotOrDataStream {
 			params.Set("expand_wildcards", "open,hidden")
@@ -696,27 +741,9 @@ func (c *Client) SearchWithOptions(ctx context.Context, opts SearchOptions) (*Se
 		params.Set("_source_includes", strings.Join(opts.Fields, ","))
 	}
 
-	var reqBody []byte
-	method := "GET"
-	if len(bytes.TrimSpace(opts.DSL)) > 0 {
-		method = "POST"
-		var payload map[string]any
-		if err := unmarshalJSONUseNumber(opts.DSL, &payload); err != nil {
-			return nil, exitcode.New(exitcode.BadRequest, "invalid JSON DSL query body", err)
-		}
-		if payload == nil {
-			return nil, exitcode.New(exitcode.BadRequest, "JSON DSL query body must be an object", nil)
-		}
-		if _, hasSize := payload["size"]; !hasSize || opts.SizeExplicit {
-			payload["size"] = size
-		}
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return nil, exitcode.New(exitcode.BadRequest, "encode search DSL body", err)
-		}
-		reqBody = encoded
-	} else {
-		params.Set("size", strconv.Itoa(size))
+	method, reqBody, err := buildSearchMethodAndBody(opts, size, params)
+	if err != nil {
+		return nil, err
 	}
 
 	fullPath := basePath
@@ -724,7 +751,19 @@ func (c *Client) SearchWithOptions(ctx context.Context, opts SearchOptions) (*Se
 		fullPath += "?" + encodedParams
 	}
 
-	_, respBytes, err := c.Do(ctx, method, fullPath, reqBody)
+	status, respBytes, err := c.Do(ctx, method, fullPath, reqBody)
+	retriedClosed := false
+	origErr := err
+	if err != nil && params.Get("ignore_unavailable") != "true" && isClosedIndexSearchError(status, respBytes, err) {
+		retriedClosed = true
+		params.Set("ignore_unavailable", "true")
+		params.Set("expand_wildcards", "open,hidden")
+		retryPath := basePath + "?" + params.Encode()
+		_, respBytes, err = c.Do(ctx, method, retryPath, reqBody)
+		if err != nil {
+			return nil, origErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -735,6 +774,9 @@ func (c *Client) SearchWithOptions(ctx context.Context, opts SearchOptions) (*Se
 	}
 
 	totalHits, totalRel := parseSearchTotal(raw.Hits.Total)
+	if retriedClosed && raw.Shards.Total == 0 && len(raw.Hits.Hits) == 0 && totalHits == 0 {
+		return nil, origErr
+	}
 	shardHealth := c.extractSearchShards(&raw.Shards)
 
 	return &SearchResponse{
@@ -750,6 +792,28 @@ func (c *Client) SearchWithOptions(ctx context.Context, opts SearchOptions) (*Se
 		ShardFailed:  raw.Shards.Failed,
 		ShardSkipped: raw.Shards.Skipped,
 	}, nil
+}
+
+func buildSearchMethodAndBody(opts SearchOptions, size int, params url.Values) (string, []byte, error) {
+	if len(bytes.TrimSpace(opts.DSL)) == 0 {
+		params.Set("size", strconv.Itoa(size))
+		return "GET", nil, nil
+	}
+	var payload map[string]any
+	if err := unmarshalJSONUseNumber(opts.DSL, &payload); err != nil {
+		return "", nil, exitcode.New(exitcode.BadRequest, "invalid JSON DSL query body", err)
+	}
+	if payload == nil {
+		return "", nil, exitcode.New(exitcode.BadRequest, "JSON DSL query body must be an object", nil)
+	}
+	if _, hasSize := payload["size"]; !hasSize || opts.SizeExplicit {
+		payload["size"] = size
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return "", nil, exitcode.New(exitcode.BadRequest, "encode search DSL body", err)
+	}
+	return "POST", encoded, nil
 }
 
 type rawSearchShards struct {

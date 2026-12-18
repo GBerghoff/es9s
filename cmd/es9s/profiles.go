@@ -189,7 +189,11 @@ func newProfileAddCmd(rt *cliRuntime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "add <name>",
 		Short: "Save or update a cluster profile using connection flags (--url, --cloud-id, --api-key-env, etc.)",
-		Args:  cobra.ExactArgs(1),
+		Example: `  es9s profile add prod --url https://es.internal:9200 -u elastic --password-env ES_PROD_PASSWORD --use
+  es9s profile add cloud --cloud-id "prod:dXMtZWFzdC0x..." --api-key-env ES_CLOUD_API_KEY
+  es9s profile add sso --url https://es-gateway.internal:9200 --bearer-env ES_BEARER_TOKEN
+  es9s profile add aws-es --url https://search-logs.us-east-1.es.amazonaws.com --aws-sigv4 --aws-profile prod`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
 			prof, err := rt.buildProfileForSave(cmd, opts)

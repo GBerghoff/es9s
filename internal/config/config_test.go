@@ -168,9 +168,20 @@ func TestResolveErrors(t *testing.T) {
 		t.Fatalf("expected BadRequest on conflicting auth flags, got %v", err)
 	}
 
-	// Base URL ending in /_doc or containing # fragment rejected.
+	// Base URL ending in /_doc, mutating GET suffixes, or containing # fragment rejected.
 	for _, badBase := range []string{
 		"http://localhost:9200/my-index/_doc",
+		"http://localhost:9200/_flush",
+		"http://localhost:9200/_refresh",
+		"http://localhost:9200/my-index/_refresh/",
+		"http://localhost:9200/_synced_flush",
+		"http://localhost:9200/_flush/synced",
+		"http://localhost:9200/my-index/_flush//synced",
+		"http://localhost:9200/%5frefresh",
+		"http://localhost:9200/_forcemerge",
+		"http://localhost:9200/_cache/clear",
+		"http://localhost:9200/_search/scroll",
+		"http://localhost:9200/_search/scroll/DXF1ZXJ5QW5kRmV0Y2gB",
 		"http://localhost:9200/#frag",
 		"http://localhost:9200/?scroll=1m",
 	} {
@@ -371,6 +382,20 @@ func TestCloudIDDecodingAndPrecedence(t *testing.T) {
 		makeCloudID("prod", "found.io$", false, true),
 		makeCloudID("prod", "found.io:notaport$esuuid", false, true),
 		makeCloudID("prod", "found.io/evil$esuuid", false, true),
+		makeCloudID("prod", "0.0.1:9200$127", false, true),
+		makeCloudID("prod", "0.0.1$esuuid", false, true),
+		makeCloudID("prod", "us-east-1.aws.found.io$1234567890", false, true),
+		makeCloudID("prod", "us-east-1.aws.found.io$-leading", false, true),
+		makeCloudID("prod", "us-east-1.aws.found.io$trailing-", false, true),
+		makeCloudID("prod", "us-east-1.aws.found.io$"+strings.Repeat("a", 64), false, true),
+		makeCloudID("prod", "localhost$esuuid1", false, true),
+		makeCloudID("prod", "-bad.found.io$esuuid1", false, true),
+		makeCloudID("prod", "bad-.found.io$esuuid1", false, true),
+		makeCloudID("prod", "evil'sub.found.io$esuuid1", false, true),
+		makeCloudID("prod", "evil;sub.found.io$esuuid1", false, true),
+		makeCloudID("prod", "evil_sub.found.io$esuuid1", false, true),
+		makeCloudID("prod", "[::1]:9200$esuuid1", false, true),
+		makeCloudID("prod", "found.io:+443$esuuid1", false, true),
 		"prod:\x1b[31m" + base64.StdEncoding.EncodeToString([]byte("found.io$uuid")),
 	} {
 		if _, err := Resolve(nil, nil, Overrides{CloudID: bad}); bad != "" && exitcode.CodeOf(err) != exitcode.BadRequest {
@@ -617,5 +642,65 @@ func TestProfileEnvSecretsAndStdinReader(t *testing.T) {
 	}
 	if _, err := ReadStdinSecret(strings.NewReader("line1\nline2\n"), "api-key-stdin", true); exitcode.CodeOf(err) != exitcode.BadRequest {
 		t.Fatalf("expected BadRequest for multi-line stdin secret, got %v", err)
+	}
+}
+
+func TestLoadScrubsMalformedYAMLSecretsAndCapsFileSize(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Malformed YAML values on secret fields must never leak in parse errors.
+	malformedCases := []struct {
+		name   string
+		yaml   string
+		secret string
+	}{
+		{
+			name:   "scalar into headers map",
+			yaml:   "profiles:\n  prod:\n    password: SuperSecretPassword123\n    headers: \"RawCustomHeaderSecret999\"\n",
+			secret: "RawCustomHeaderSecret999",
+		},
+		{
+			name:   "url with credentials in wrong type",
+			yaml:   "profiles:\n  prod:\n    insecure: \"https://elastic:UrlPassSecret777@es.prod.internal:9200?api_key=QueryKeySecret888\"\n",
+			secret: "UrlPassSecret777",
+		},
+		{
+			name:   "auth bearer in scalar type error",
+			yaml:   "profiles: \"Authorization: Bearer JwtSuperSecret555\\x1b[31m\"\n",
+			secret: "JwtSuperSecret555",
+		},
+	}
+
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(p)
+			if exitcode.CodeOf(err) != exitcode.BadRequest {
+				t.Fatalf("expected BadRequest on malformed YAML, got %v", err)
+			}
+			msg := err.Error()
+			if strings.Contains(msg, tc.secret) || strings.Contains(msg, "SuperSecretPassword123") || strings.Contains(msg, "QueryKeySecret888") {
+				t.Fatalf("Load YAML error leaked secret: %q", msg)
+			}
+			if strings.ContainsAny(msg, "\r\n\x1b") {
+				t.Fatalf("Load YAML error contained unsanitized control/newline bytes: %q", msg)
+			}
+		})
+	}
+
+	// 2. Oversized > 4 MiB config and AWS config files are bounded without OOM.
+	oversizedCfg := filepath.Join(dir, "huge-config.yaml")
+	hugePayload := "[default]\nregion = us-west-2\n#" + strings.Repeat("x", (4<<20)+64)
+	if err := os.WriteFile(oversizedCfg, []byte(hugePayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(oversizedCfg); exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), "4 MiB") {
+		t.Fatalf("expected BadRequest mentioning 4 MiB limit for oversized config, got %v", err)
+	}
+	if reg := LookupAWSConfigRegion(oversizedCfg, "default"); reg != "" {
+		t.Fatalf("expected empty region for oversized >4 MiB AWS config file, got %q", reg)
 	}
 }

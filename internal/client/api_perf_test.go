@@ -2,9 +2,11 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -227,5 +229,107 @@ func BenchmarkCatThreadPool1400Pools(b *testing.B) {
 		if err != nil || len(pools) != 1400 {
 			b.Fatalf("unexpected err=%v len=%d", err, len(pools))
 		}
+	}
+}
+
+func TestNoClusterManagerFallbackFlexStringFastPathAndCachedScrub(t *testing.T) {
+	// 1. HTTP 503 mentioning "no_cluster_manager" triggers local=true fallback.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := []byte(`{"cluster_name":"os-cm","status":"yellow","number_of_nodes":2}`)
+		if r.URL.Query().Get("local") != "true" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"type":"no_cluster_manager_block_exception","reason":"no_cluster_manager"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{
+		URL:      srv.URL,
+		User:     "admin",
+		Password: "my-super-secret-password",
+		APIKey:   "kid:my-api-key-secret",
+		Headers:  map[string]string{"X-Proxy-Secret": "proxy-secret-val"},
+		Timeout:  5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	h, usedLocal, err := c.HealthResilient(context.Background())
+	if err != nil || !usedLocal || h.ClusterName != "os-cm" {
+		t.Fatalf("expected no_cluster_manager 503 to fallback to local=true, got (%+v, local=%v, err=%v)", h, usedLocal, err)
+	}
+
+	// 2. FlexString.UnmarshalJSON fast-path matches json.Unmarshal across unescaped, escaped, numeric, null, and invalid inputs.
+	cases := []struct {
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{`"logs-app-2026.12.18-000042"`, "logs-app-2026.12.18-000042", false},
+		{`""`, "", false},
+		{`"données-éèê"`, "données-éèê", false},
+		{`"line1\nline2\"quoted\"\u0041"`, "line1\nline2\"quoted\"A", false},
+		{`null`, "", false},
+		{`9876543210`, "9876543210", false},
+		{`true`, "true", false},
+		{`"unterminated`, "", true},
+		{"\"raw\ncontrol\"", "", true},
+	}
+	for _, tc := range cases {
+		var fs FlexString
+		err := fs.UnmarshalJSON([]byte(tc.raw))
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("FlexString.UnmarshalJSON(%q) expected error, got %q", tc.raw, fs)
+			}
+			continue
+		}
+		if err != nil || string(fs) != tc.want {
+			t.Fatalf("FlexString.UnmarshalJSON(%q) = (%q, %v), want (%q, nil)", tc.raw, fs, err, tc.want)
+		}
+	}
+
+	// Fast-path unescaped JSON string must allocate at most 1 time (the resulting string) vs multiple reflection allocs.
+	sample := []byte(`"logs-app-2026.12.18-000042"`)
+	var sink FlexString
+	allocs := testing.AllocsPerRun(200, func() {
+		if err := sink.UnmarshalJSON(sample); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("expected FlexString fast-path <= 1 alloc/op, got %.1f", allocs)
+	}
+
+	// Verify decodeCatShards works cleanly via json.Unmarshal with FlexString fast-path.
+	var rows []ShardInfo
+	shardsJSON := []byte(`[{"index":"logs-1","shard":"0","prirep":"p","state":"STARTED","docs":"1250","store":"65536","node":"es-data-01","unassigned.reason":null}]`)
+	rows, err = decodeCatShards(shardsJSON)
+	if err != nil || len(rows) != 1 || rows[0].Docs != 1250 || rows[0].Node != "es-data-01" {
+		t.Fatalf("decodeCatShards failed: rows=%+v err=%v", rows, err)
+	}
+
+	// 3. Cached secretReplacer on Client scrubs raw + base64 secrets without re-compiling replacer each call.
+	if c.secretReplacer == nil {
+		t.Fatal("expected Client.secretReplacer to be pre-compiled at construction time")
+	}
+	msg := "err my-super-secret-password and proxy-secret-val and kid:my-api-key-secret"
+	scrubbed := c.Scrub(msg)
+	if strings.Contains(scrubbed, "my-super-secret-password") || strings.Contains(scrubbed, "proxy-secret-val") || strings.Contains(scrubbed, "my-api-key-secret") {
+		t.Fatalf("cached Client.Scrub leaked secret: %q", scrubbed)
+	}
+
+	// Ensure struct-literal JSON roundtrip with FlexString still works.
+	var wrapper struct {
+		Val FlexString `json:"val"`
+	}
+	if err := json.Unmarshal([]byte(`{"val":"fast-value"}`), &wrapper); err != nil || wrapper.Val != "fast-value" {
+		t.Fatalf("json.Unmarshal into FlexString struct failed: val=%q err=%v", wrapper.Val, err)
 	}
 }

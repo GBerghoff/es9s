@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"strings"
 
@@ -45,20 +46,25 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			repos, err := c.SnapshotRepos(ctx)
+			allRepos, err := c.SnapshotRepos(ctx)
 			if err != nil {
 				return err
 			}
 
-			var snaps []client.SnapshotInfo
+			repos := allRepos
 			if targetRepo != "" {
-				repos = filterSnapshotRepos(repos, targetRepo)
-				snaps, err = c.Snapshots(ctx, targetRepo)
-			} else {
-				snaps, err = c.SnapshotsForRepos(ctx, repos)
+				repos = filterSnapshotRepos(allRepos, targetRepo)
+				if isExplicitSingleRepo(targetRepo) && len(repos) == 0 {
+					return exitcode.New(exitcode.BadRequest, fmt.Sprintf("snapshot repository %q not found", targetRepo), nil)
+				}
 			}
-			if err != nil {
-				return err
+
+			var snaps []client.SnapshotInfo
+			if len(repos) > 0 {
+				snaps, err = c.SnapshotsForRepos(ctx, repos)
+				if err != nil {
+					return err
+				}
 			}
 
 			if failedOnly {
@@ -93,6 +99,11 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 	cmd.Flags().BoolVar(&failedOnly, "failed", false, "Show only FAILED, PARTIAL, or INCOMPATIBLE snapshots")
 	cmd.Flags().IntVar(&limit, "limit", 25, "Maximum snapshots to return (0 for all)")
 	return cmd
+}
+
+func isExplicitSingleRepo(target string) bool {
+	trimmed := strings.TrimSpace(target)
+	return trimmed != "" && trimmed != "_all" && !strings.ContainsAny(trimmed, "*?[,")
 }
 
 func filterSnapshotRepos(repos []client.SnapshotRepo, target string) []client.SnapshotRepo {
