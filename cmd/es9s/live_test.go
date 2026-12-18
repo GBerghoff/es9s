@@ -127,7 +127,7 @@ func verifyLiveSnapshotsDiffAndPipe(t *testing.T, cfgPath, liveURL, wantFlavor s
 	if code != 0 || !strings.Contains(out, `"identical": true`) {
 		t.Fatalf("diff identical failed (code=%d):\n%s", code, out)
 	}
-	out, _, code = runTestCLI(cfgPath, false, "diff", "payments-2026", ".ds-logs-app-000001", "--url", liveURL, "--json")
+	out, _, code = runTestCLI(cfgPath, false, "diff", "payments-2026", "logs-app", "--url", liveURL, "--json")
 	if code != exitcode.Warning || !strings.Contains(out, `"identical": false`) {
 		t.Fatalf("diff drift failed (code=%d):\n%s", code, out)
 	}
