@@ -87,6 +87,22 @@ func TestLiveClusterCLI(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "payments-api") || !strings.Contains(out, "[<numeric_array len=64>]") {
 		t.Fatalf("query failed (code=%d):\n%s", code, out)
 	}
+	out, _, code = runTestCLI(cfgPath, false, "req", "GET", "/payments-2026/_search", "--url", liveURL, "--compact", "--json")
+	if code != 0 || !strings.Contains(out, "[<numeric_array len=64>]") {
+		t.Fatalf("req --compact failed (code=%d):\n%s", code, out)
+	}
+	switch wantFlavor {
+	case "elasticsearch":
+		out, _, code = runTestCLI(cfgPath, false, "query", "--url", liveURL, "--esql", "FROM payments-2026 | STATS c = COUNT(*) BY service", "--json")
+		if code != 0 || !strings.Contains(out, "payments-api") {
+			t.Fatalf("query --esql failed (code=%d):\n%s", code, out)
+		}
+	case "opensearch":
+		out, _, code = runTestCLI(cfgPath, false, "query", "--url", liveURL, "--ppl", "source=payments-2026 | stats count() by service", "--json")
+		if code != 0 || !strings.Contains(out, "payments-api") {
+			t.Fatalf("query --ppl failed (code=%d):\n%s", code, out)
+		}
+	}
 
 	// 7. Read-only guard blocks DELETE without --allow-write; verify write cycle on a temporary index.
 	_, _, code = runTestCLI(cfgPath, false, "req", "DELETE", "/payments-2026", "--url", liveURL, "--json")

@@ -3,10 +3,17 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +25,7 @@ import (
 
 	"github.com/GBerghoff/es9s/internal/config"
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
 )
 
 func TestWriteGuard(t *testing.T) {
@@ -658,5 +666,310 @@ func TestPrecisionPreservationAndRawPathRedaction(t *testing.T) {
 	}
 	if strings.Contains(rawResp.Path, "topsecret123") || !strings.Contains(rawResp.Path, "[REDACTED]") {
 		t.Fatalf("RawResponse.Path leaked query secret: %q", rawResp.Path)
+	}
+}
+
+type ephemeralMTLSFiles struct {
+	caCertPath     string
+	clientCertPath string
+	clientKeyPath  string
+	serverCert     tls.Certificate
+	caPool         *x509.CertPool
+}
+
+func generateEphemeralMTLS(t *testing.T) ephemeralMTLSFiles {
+	t.Helper()
+	dir := t.TempDir()
+	now := time.Now()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "es9s-test-ca"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPath := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caPEM)
+
+	// Sign server certificate for 127.0.0.1 and localhost.
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvKeyBytes, err := x509.MarshalECPrivateKey(srvKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvPair, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: srvKeyBytes}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sign client certificate.
+	cliKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "es9s-mtls-operator"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	cliDER, err := x509.CreateCertificate(rand.Reader, cliTmpl, caCert, &cliKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliKeyBytes, err := x509.MarshalECPrivateKey(cliKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCertPath := filepath.Join(dir, "client.crt")
+	cliKeyPath := filepath.Join(dir, "client.key")
+	if err := os.WriteFile(cliCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cliDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cliKeyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: cliKeyBytes}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return ephemeralMTLSFiles{
+		caCertPath:     caPath,
+		clientCertPath: cliCertPath,
+		clientKeyPath:  cliKeyPath,
+		serverCert:     srvPair,
+		caPool:         caPool,
+	}
+}
+
+func TestMTLSHandshakeWithEphemeralCA(t *testing.T) {
+	ctx := context.Background()
+	pki := generateEphemeralMTLS(t)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.TLS.PeerCertificates[0].Subject.CommonName != "es9s-mtls-operator" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"mtls-node","cluster_name":"es9s-mtls-operator","version":{"number":"8.17.0"}}`))
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    pki.caPool,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// 1. Asymmetric Cert without Key must fail immediately with BadRequest.
+	if _, err := New(config.Resolved{URL: srv.URL, Cert: pki.clientCertPath, Timeout: 5 * time.Second}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for asymmetric Cert without Key, got %v", err)
+	}
+
+	// 2. Client with CACert only (no client cert) must fail mTLS handshake with Connection exit code.
+	noClientCert, err := New(config.Resolved{
+		URL:     srv.URL,
+		CACert:  pki.caCertPath,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noClientCert.Close()
+	if _, err := noClientCert.Info(ctx); exitcode.CodeOf(err) != exitcode.Connection {
+		t.Fatalf("expected Connection exit 3 when mTLS client cert is omitted, got %d (%v)", exitcode.CodeOf(err), err)
+	}
+
+	// 3. Full verified mTLS (CACert + Cert + Key) succeeds.
+	strictMTLS, err := New(config.Resolved{
+		URL:     srv.URL,
+		CACert:  pki.caCertPath,
+		Cert:    pki.clientCertPath,
+		Key:     pki.clientKeyPath,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("strict mTLS client init failed: %v", err)
+	}
+	defer strictMTLS.Close()
+	info, err := strictMTLS.Info(ctx)
+	if err != nil || info.ClusterName != "es9s-mtls-operator" {
+		t.Fatalf("strict mTLS Info failed: info=%+v err=%v", info, err)
+	}
+
+	// 4. Insecure=true + Cert + Key MUST still load and present client certificates to mTLS servers!
+	insecureMTLS, err := New(config.Resolved{
+		URL:      srv.URL,
+		Insecure: true,
+		Cert:     pki.clientCertPath,
+		Key:      pki.clientKeyPath,
+		Timeout:  5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("insecure mTLS client init failed: %v", err)
+	}
+	defer insecureMTLS.Close()
+	info2, err := insecureMTLS.Info(ctx)
+	if err != nil || info2.ClusterName != "es9s-mtls-operator" {
+		t.Fatalf("insecure mTLS failed to send client cert: info=%+v err=%v", info2, err)
+	}
+}
+
+func TestCustomHeadersCloudIDEnvSecretsAndStdin(t *testing.T) {
+	ctx := context.Background()
+	const (
+		proxySecret = "cf-access-token-xyz-98765"
+		envAPIKey   = "keyid:env-api-secret-value"
+		stdinAPIKey = "stdinid:stdin-api-secret-value"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("CF-Access-Token") != proxySecret || r.Header.Get("X-Tenant") != "override-tenant" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"reason":"bad proxy header ` + proxySecret + `"}}`))
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		wantEnvAuth := "ApiKey " + base64.StdEncoding.EncodeToString([]byte(envAPIKey))
+		wantStdinAuth := "ApiKey " + base64.StdEncoding.EncodeToString([]byte(stdinAPIKey))
+		if auth != wantEnvAuth && auth != wantStdinAuth {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"reason":"bad api key ` + proxySecret + `"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"n1","cluster_name":"enterprise-es","version":{"number":"8.17.0"}}`))
+	}))
+	defer srv.Close()
+
+	// 1. Profile with APIKeyEnv + custom headers + CLI -H override.
+	cfgFile := &config.File{
+		Profiles: map[string]config.Profile{
+			"ent": {
+				URL:       srv.URL,
+				APIKeyEnv: "ENT_ES_API_KEY",
+				Headers: map[string]string{
+					"CF-Access-Token": proxySecret,
+					"x-tenant":        "initial-tenant",
+				},
+			},
+		},
+	}
+	resolved, err := config.Resolve(cfgFile, func(k string) string {
+		if k == "ENT_ES_API_KEY" {
+			return envAPIKey
+		}
+		return ""
+	}, config.Overrides{
+		Profile: "ent",
+		Headers: []string{"X-Tenant: override-tenant"},
+	})
+	if err != nil {
+		t.Fatalf("config.Resolve failed: %v", err)
+	}
+
+	c, err := New(resolved)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	defer c.Close()
+
+	if c.Config().Headers["CF-Access-Token"] != redact.RedactedValue || c.Config().Headers["X-Tenant"] != redact.RedactedValue {
+		t.Fatalf("Client.Config() failed to redact custom headers: %+v", c.Config().Headers)
+	}
+	if scrubbed := c.Scrub("failed with " + proxySecret + " and " + envAPIKey); strings.Contains(scrubbed, proxySecret) || strings.Contains(scrubbed, "env-api-secret-value") {
+		t.Fatalf("Client.Scrub leaked custom header or APIKeyEnv secret: %q", scrubbed)
+	}
+	if info, err := c.Info(ctx); err != nil || info.ClusterName != "enterprise-es" {
+		t.Fatalf("Info with custom headers + APIKeyEnv failed: info=%+v err=%v", info, err)
+	}
+
+	// 2. --api-key-stdin flow via config.ReadStdinSecret -> Overrides{APIKeySet: true} -> Client.
+	readKey, err := config.ReadStdinSecret(strings.NewReader(stdinAPIKey+"\n"), "api-key-stdin", true)
+	if err != nil {
+		t.Fatalf("ReadStdinSecret failed: %v", err)
+	}
+	resolvedStdin, err := config.Resolve(cfgFile, nil, config.Overrides{
+		Profile:   "ent",
+		APIKey:    readKey,
+		APIKeySet: true,
+		Headers:   []string{"X-Tenant: override-tenant"},
+	})
+	if err != nil {
+		t.Fatalf("Resolve with stdin API key override failed: %v", err)
+	}
+	cStdin, err := New(resolvedStdin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cStdin.Close()
+	if info, err := cStdin.Info(ctx); err != nil || info.ClusterName != "enterprise-es" {
+		t.Fatalf("Info with --api-key-stdin failed: info=%+v err=%v", info, err)
+	}
+	if strings.Contains(cStdin.Scrub("key="+stdinAPIKey), "stdin-api-secret-value") {
+		t.Fatal("Client.Scrub leaked stdin API key")
+	}
+
+	// 3. Cloud ID resolved into Client baseURL cleanly.
+	cloudPayload := base64.StdEncoding.EncodeToString([]byte("us-east-1.aws.found.io$4aaf36e15f90474394c1652ccb4bb7e5$41f18cddee104227b6ca4d413e5c900b"))
+	resolvedCloud, err := config.Resolve(nil, nil, config.Overrides{
+		CloudID: "staging:" + cloudPayload,
+		APIKey:  "id:cloudsecret",
+	})
+	if err != nil {
+		t.Fatalf("Resolve CloudID failed: %v", err)
+	}
+	cCloud, err := New(resolvedCloud)
+	if err != nil {
+		t.Fatalf("New CloudID client failed: %v", err)
+	}
+	defer cCloud.Close()
+	if cCloud.Config().URL != "https://4aaf36e15f90474394c1652ccb4bb7e5.us-east-1.aws.found.io:443" {
+		t.Fatalf("unexpected CloudID client URL: %q", cCloud.Config().URL)
 	}
 }

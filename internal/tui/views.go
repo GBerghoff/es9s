@@ -123,6 +123,12 @@ func (m Model) renderMasthead() (string, string) {
 		status = m.health.Status
 	}
 	left1 = append(left1, st.HealthBadge(status))
+	if m.client != nil {
+		cfg := m.client.Config()
+		if cfg.Insecure && strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.URL)), "https://") {
+			left1 = append(left1, st.Warn.Render("[TLS-INSECURE]"))
+		}
+	}
 	left1Str := strings.Join(left1, " ")
 
 	right1Str := m.buildMastheadVitals(w - lipgloss.Width(left1Str) - 3)

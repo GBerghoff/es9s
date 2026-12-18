@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -462,5 +464,292 @@ func TestCLIErgonomicsAndResilience(t *testing.T) {
 	}
 	if _, _, code = runTestCLIWithStdin(cfgPath, "   ", false, "query", "app-logs", "-d", "-", "--url", srv.URL); code != exitcode.BadRequest {
 		t.Fatalf("expected empty -d - stdin to exit 5 rather than running match_all, got %d", code)
+	}
+}
+
+func runTestCLIComplete(args ...string) (stdout string, code int) {
+	var outBuf, errBuf bytes.Buffer
+	rt := &cliRuntime{
+		stdin:  strings.NewReader(""),
+		stdout: &outBuf,
+		stderr: &errBuf,
+		env:    func(string) string { return "" },
+		isTTY:  func(any) bool { return false },
+	}
+	err := executeCLI(rt, args)
+	return outBuf.String(), exitcode.CodeOf(err)
+}
+
+func TestCLIQueryESQLModesAndValidation(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	vec := make([]string, 64)
+	for i := range vec {
+		vec[i] = fmt.Sprintf("0.%02d", i+1)
+	}
+	var lastQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/_query" || r.URL.RawQuery != "format=json" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(body, &req)
+		lastQuery = req.Query
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"took": 4,
+			"columns": [
+				{"name": "service", "type": "keyword"},
+				{"name": "errors", "type": "long"},
+				{"name": "trace_id", "type": "long"},
+				{"name": "embedding", "type": "double"}
+			],
+			"values": [
+				["checkout", 12, 9007199254740993, [` + strings.Join(vec, ",") + `]],
+				["billing", 3, 9007199254740995, null]
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	// --json output with vector compaction and 64-bit integer precision.
+	out, errOut, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--esql", "FROM logs-* | LIMIT 2")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("esql --json failed: code=%d err=%q out=%q", code, errOut, out)
+	}
+	if lastQuery != "FROM logs-* | LIMIT 2" {
+		t.Fatalf("unexpected query body sent: %q", lastQuery)
+	}
+	for _, want := range []string{`"dialect": "esql"`, `"took": 4`, `"row_count": 2`, "9007199254740993", "[<numeric_array len=64>]"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("esql JSON missing %q:\n%s", want, out)
+		}
+	}
+
+	// --raw keeps full vector array; --size 1 truncates emitted rows.
+	rawOut, _, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--esql", "FROM logs-*", "--raw", "--size", "1")
+	if code != exitcode.OK || !strings.Contains(rawOut, "0.64") || !strings.Contains(rawOut, `"truncated": true`) || !strings.Contains(rawOut, `"total_rows": 2`) {
+		t.Fatalf("esql --raw --size 1 unexpected output (code=%d):\n%s", code, rawOut)
+	}
+
+	// --text and --short modes.
+	textOut, _, code := runTestCLI(cfgPath, true, "query", "--url", srv.URL, "--esql", "FROM logs-*", "--text", "--no-color")
+	if code != exitcode.OK || !strings.Contains(textOut, "esql · 2 rows (took 4ms)") || !strings.Contains(textOut, "SERVICE") || !strings.Contains(textOut, "ERRORS") {
+		t.Fatalf("esql --text unexpected output (code=%d):\n%s", code, textOut)
+	}
+	shortOut, _, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--esql", "FROM logs-*", "--short", "--no-color")
+	if code != exitcode.OK || !strings.Contains(shortOut, "esql: 2 rows cols=[service, errors, trace_id, embedding] took=4ms") {
+		t.Fatalf("esql --short unexpected output (code=%d):\n%s", code, shortOut)
+	}
+
+	// @file and - stdin with UTF-8 BOM.
+	esqlFile := filepath.Join(t.TempDir(), "q.esql")
+	if err := os.WriteFile(esqlFile, []byte("\xef\xbb\xbfFROM logs-* | STATS COUNT(*)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, code = runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--esql", "@"+esqlFile); code != exitcode.OK || lastQuery != "FROM logs-* | STATS COUNT(*)" {
+		t.Fatalf("esql @file failed: code=%d lastQuery=%q", code, lastQuery)
+	}
+	if _, _, code = runTestCLIWithStdin(cfgPath, "\xef\xbb\xbfFROM stdin-logs | LIMIT 5", false, "query", "--url", srv.URL, "--esql", "-"); code != exitcode.OK || lastQuery != "FROM stdin-logs | LIMIT 5" {
+		t.Fatalf("esql stdin BOM failed: code=%d lastQuery=%q", code, lastQuery)
+	}
+}
+
+func TestCLIQueryMutualExclusivityErrors(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	badCases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"query", "--esql", "FROM a", "--ppl", "source=a"}, "cannot be combined"},
+		{[]string{"query", "--esql", "FROM a", "-q", "status:500"}, "cannot be combined"},
+		{[]string{"query", "--esql", "FROM a", "-d", `{}`}, "cannot be combined"},
+		{[]string{"query", "--ppl", "source=a", "-q", "*"}, "cannot be combined"},
+		{[]string{"query", "app-logs", "--esql", "FROM app-logs"}, "index argument is not used with --esql/--ppl"},
+		{[]string{"query", "--index", "app-logs", "--ppl", "source=app-logs"}, "index argument is not used with --esql/--ppl"},
+		{[]string{"query", "--esql", "FROM app-logs", "--sort", "ts:desc"}, "cannot be combined with --esql/--ppl"},
+		{[]string{"query", "--esql", "   "}, "cannot be empty"},
+	}
+
+	for _, tc := range badCases {
+		_, errOut, code := runTestCLI(cfgPath, false, tc.args...)
+		if code != exitcode.BadRequest || !strings.Contains(errOut, tc.want) {
+			t.Fatalf("args=%v: expected exit 5 containing %q, got code=%d err=%q", tc.args, tc.want, code, errOut)
+		}
+	}
+}
+
+func TestCLIQueryPPLAndEndpointFallbacks(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	pplResp := `{"schema":[{"name":"service","type":"string"},{"name":"errors","type":"bigint"}],"datarows":[["checkout",9],["search",2]],"total":2,"size":2}`
+
+	t.Run("primary _plugins/_ppl endpoint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "POST" && r.URL.Path == "/_plugins/_ppl" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(pplResp))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		out, _, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-* | stats count() as errors by service")
+		if code != exitcode.OK || !strings.Contains(out, `"dialect": "ppl"`) || !strings.Contains(out, `"row_count": 2`) || strings.Contains(out, `"took"`) {
+			t.Fatalf("unexpected PPL JSON output (code=%d):\n%s", code, out)
+		}
+		shortOut, _, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-*", "--short", "--no-color")
+		if code != exitcode.OK || !strings.Contains(shortOut, "ppl: 2 rows cols=[service, errors]") {
+			t.Fatalf("unexpected PPL --short output (code=%d):\n%s", code, shortOut)
+		}
+	})
+
+	t.Run("fallback on 400 no handler found to _opendistro/_ppl", func(t *testing.T) {
+		calls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/_plugins/_ppl" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"no handler found for uri [/_plugins/_ppl] and method [POST]"}`))
+				return
+			}
+			if r.URL.Path == "/_opendistro/_ppl" {
+				_, _ = w.Write([]byte(pplResp))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		out, _, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-*")
+		if code != exitcode.OK || calls != 2 || !strings.Contains(out, `"checkout"`) {
+			t.Fatalf("expected fallback to _opendistro/_ppl in 2 calls, got code=%d calls=%d out=%s", code, calls, out)
+		}
+	})
+
+	t.Run("fallback on 404 to _ppl and no fallback on syntax 400", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/_ppl" {
+				_, _ = w.Write([]byte(pplResp))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"type":"index_not_found_exception","reason":"no such index"}}`))
+		}))
+		defer srv.Close()
+
+		out, _, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-*")
+		if code != exitcode.OK || !strings.Contains(out, `"dialect": "ppl"`) {
+			t.Fatalf("expected fallback to /_ppl, got code=%d out=%s", code, out)
+		}
+
+		syntaxCalls := 0
+		syntaxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			syntaxCalls++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"type":"SyntaxCheckException","reason":"Invalid Query","details":"offending symbol"}}`))
+		}))
+		defer syntaxSrv.Close()
+
+		_, errOut, code := runTestCLI(cfgPath, false, "query", "--url", syntaxSrv.URL, "--ppl", "source=")
+		if code != exitcode.BadRequest || syntaxCalls != 1 || !strings.Contains(errOut, "Invalid Query") {
+			t.Fatalf("expected syntax 400 to stop immediately (calls=%d code=%d err=%q)", syntaxCalls, code, errOut)
+		}
+	})
+}
+
+func TestCLIReqCompact(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	vec := make([]string, 64)
+	for i := range vec {
+		vec[i] = fmt.Sprintf("0.%03d", i+1)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_nodes/hot_threads" {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("::: {n1}\n  42% cpu\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"took":2,"hits":{"hits":[{"_id":"1","seq_no":9007199254740993,"_explanation":{"value":1.5},"_source":{"title":"vec-doc","embedding":[` + strings.Join(vec, ",") + `]}}]}}`))
+	}))
+	defer srv.Close()
+
+	out, errOut, code := runTestCLI(cfgPath, false, "req", "POST", "/vectors/_search", "--url", srv.URL, "--compact")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("req --compact failed: code=%d err=%q", code, errOut)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("req --compact emitted invalid JSON:\n%s", out)
+	}
+	if !strings.Contains(out, "[<numeric_array len=64>]") || strings.Contains(out, "0.064") {
+		t.Fatalf("req --compact did not collapse 64-float vector:\n%s", out)
+	}
+	if !strings.Contains(out, "9007199254740993") || !strings.Contains(out, `"_explanation"`) {
+		t.Fatalf("req --compact lost 64-bit int precision or JSON keys:\n%s", out)
+	}
+
+	// Short flag -c works identically; non-JSON plain text passes through safely.
+	shortFlagOut, _, code := runTestCLI(cfgPath, true, "req", "POST", "/vectors/_search", "--url", srv.URL, "-c", "--text", "--no-color")
+	if code != exitcode.OK || !strings.Contains(shortFlagOut, "[<numeric_array len=64>]") {
+		t.Fatalf("req -c --text failed (code=%d):\n%s", code, shortFlagOut)
+	}
+	plainOut, _, code := runTestCLI(cfgPath, true, "req", "GET", "/_nodes/hot_threads", "--url", srv.URL, "--compact", "--text", "--no-color")
+	if code != exitcode.OK || !strings.Contains(plainOut, "42% cpu") {
+		t.Fatalf("req --compact on plain text failed (code=%d):\n%s", code, plainOut)
+	}
+}
+
+func TestCLIShellCompletionsAndDynamicProfiles(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	for _, sh := range []string{"bash", "zsh", "fish", "powershell"} {
+		out, errOut, code := runTestCLI(cfgPath, false, "completion", sh)
+		if code != exitcode.OK || errOut != "" || !strings.Contains(out, "es9s") {
+			t.Fatalf("completion %s failed: code=%d err=%q len(out)=%d", sh, code, errOut, len(out))
+		}
+	}
+
+	if _, errOut, code := runTestCLI(cfgPath, false, "completion", "tcsh"); code != exitcode.BadRequest || !strings.Contains(errOut, "unsupported shell") {
+		t.Fatalf("expected exit 5 for unsupported shell, got code=%d err=%q", code, errOut)
+	}
+
+	// Save two profiles (including credentials in URL) and verify offline dynamic completion + redaction.
+	if _, _, code := runTestCLI(cfgPath, false, "profile", "add", "prod", "--url", "https://admin:topsecret@es-prod.internal:9200"); code != exitcode.OK {
+		t.Fatalf("profile add prod failed: code=%d", code)
+	}
+	if _, _, code := runTestCLI(cfgPath, false, "profile", "add", "staging", "--url", "http://es-staging.internal:9200"); code != exitcode.OK {
+		t.Fatalf("profile add staging failed: code=%d", code)
+	}
+
+	compOut, code := runTestCLIComplete("__complete", "--config", cfgPath, "--profile", "")
+	if code != exitcode.OK {
+		t.Fatalf("__complete --profile failed with code=%d out=%q", code, compOut)
+	}
+	if !strings.Contains(compOut, "prod\t") || !strings.Contains(compOut, "staging\t") {
+		t.Fatalf("expected prod and staging in __complete output:\n%s", compOut)
+	}
+	if strings.Contains(compOut, "topsecret") {
+		t.Fatalf("profile URL credentials leaked in shell completion output:\n%s", compOut)
+	}
+
+	filteredOut, code := runTestCLIComplete("__complete", "--config", cfgPath, "-P", "pr")
+	if code != exitcode.OK || !strings.Contains(filteredOut, "prod") || strings.Contains(filteredOut, "staging") {
+		t.Fatalf("unexpected prefix-filtered completion output (code=%d):\n%s", code, filteredOut)
+	}
+
+	subCompOut, code := runTestCLIComplete("__complete", "--config", cfgPath, "profile", "use", "")
+	if code != exitcode.OK || !strings.Contains(subCompOut, "prod") || !strings.Contains(subCompOut, "staging") {
+		t.Fatalf("unexpected 'profile use' arg completion output (code=%d):\n%s", code, subCompOut)
 	}
 }

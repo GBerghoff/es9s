@@ -8,12 +8,16 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 )
 
 func newReqCmd(rt *cliRuntime) *cobra.Command {
-	var bodyRaw string
+	var (
+		bodyRaw string
+		compact bool
+	)
 
 	cmd := &cobra.Command{
 		Use:   "req <METHOD> <PATH>",
@@ -21,6 +25,7 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 		Example: `  es9s req GET /_cluster/settings
   es9s req POST /_query -d @esql.json
   es9s req POST /_plugins/_ppl -d @ppl.json
+  es9s req POST /vectors/_search --compact -d '{"size":5}'
   echo '{"index":{"number_of_replicas":0}}' | es9s req PUT /billing-ledger/_settings --allow-write -d -`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -41,52 +46,69 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 			defer cancel()
 
 			resp, reqErr := c.RawRequest(ctx, method, path, bodyBytes)
-			if resp != nil && len(bytes.TrimSpace(resp.Body)) > 0 {
-				if rt.useJSON() {
-					trimmed := bytes.TrimSpace(resp.Body)
-					if json.Valid(trimmed) {
-						var indented bytes.Buffer
-						if ierr := json.Indent(&indented, trimmed, "", "  "); ierr == nil {
-							indented.WriteByte('\n')
-							_, _ = rt.output().Write(redact.EscapeJSONControls(indented.Bytes()))
-						}
-					} else {
-						_ = render.WriteJSON(rt.output(), map[string]any{
-							"status_code": resp.StatusCode,
-							"body":        string(trimmed),
-						})
-					}
-				} else {
-					var werr error
-					if rt.shortFlag {
-						_, werr = rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
-					} else {
-						_, werr = rt.output().Write([]byte(render.RawText(resp, rt.styles())))
-					}
-					if reqErr == nil {
-						return werr
-					}
-				}
-			}
-
-			if reqErr != nil {
-				return reqErr
-			}
-			if resp != nil && len(bytes.TrimSpace(resp.Body)) == 0 {
-				if rt.useJSON() {
-					return render.WriteJSON(rt.output(), resp)
-				}
-				if rt.shortFlag {
-					_, werr := rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
-					return werr
-				}
-				_, werr := rt.output().Write([]byte(render.RawText(resp, rt.styles())))
-				return werr
-			}
-			return nil
+			return writeReqResult(rt, resp, reqErr, compact)
 		},
 	}
 
 	cmd.Flags().StringVarP(&bodyRaw, "data", "d", "", "JSON request body, @file path, or - for stdin")
+	cmd.Flags().BoolVarP(&compact, "compact", "c", false, "Collapse numeric vector arrays (len > 32) in JSON responses")
 	return cmd
+}
+
+func writeReqResult(rt *cliRuntime, resp *client.RawResponse, reqErr error, compact bool) error {
+	if resp != nil && len(bytes.TrimSpace(resp.Body)) > 0 {
+		if compact {
+			if trimmedBody := bytes.TrimSpace(resp.Body); json.Valid(trimmedBody) {
+				resp.Body = render.CompactJSONBytes(trimmedBody)
+			}
+		}
+		werr := writeNonEmptyRawResponse(rt, resp)
+		if reqErr == nil {
+			return werr
+		}
+	}
+	if reqErr != nil {
+		return reqErr
+	}
+	if resp != nil && len(bytes.TrimSpace(resp.Body)) == 0 {
+		return writeEmptyRawResponse(rt, resp)
+	}
+	return nil
+}
+
+func writeNonEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
+	if rt.useJSON() {
+		trimmed := bytes.TrimSpace(resp.Body)
+		if json.Valid(trimmed) {
+			var indented bytes.Buffer
+			if ierr := json.Indent(&indented, trimmed, "", "  "); ierr == nil {
+				indented.WriteByte('\n')
+				_, werr := rt.output().Write(redact.EscapeJSONControls(indented.Bytes()))
+				return werr
+			}
+			return nil
+		}
+		return render.WriteJSON(rt.output(), map[string]any{
+			"status_code": resp.StatusCode,
+			"body":        string(trimmed),
+		})
+	}
+	if rt.shortFlag {
+		_, werr := rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
+		return werr
+	}
+	_, werr := rt.output().Write([]byte(render.RawText(resp, rt.styles())))
+	return werr
+}
+
+func writeEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
+	if rt.useJSON() {
+		return render.WriteJSON(rt.output(), resp)
+	}
+	if rt.shortFlag {
+		_, werr := rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
+		return werr
+	}
+	_, werr := rt.output().Write([]byte(render.RawText(resp, rt.styles())))
+	return werr
 }

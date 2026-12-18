@@ -1,7 +1,9 @@
 package render
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -497,5 +499,121 @@ func TestShortRenderers(t *testing.T) {
 	}, plain)
 	if !strings.Contains(partialSearch, "partial results: 1 of 5 shard(s) failed") || !strings.Contains(partialSearch, "AGGREGATIONS") {
 		t.Fatalf("expected shard failure warning and AGGREGATIONS in SearchText:\n%s", partialSearch)
+	}
+}
+
+func TestTabularResultESQLAndPPL(t *testing.T) {
+	plain := ui.NewStyles(false)
+
+	vec := make([]string, 64)
+	for i := range vec {
+		vec[i] = fmt.Sprintf("0.%02d", i+1)
+	}
+	esqlPayload := []byte(`{
+		"took": 4,
+		"columns": [
+			{"name": "service", "type": "keyword"},
+			{"name": "errors", "type": "long"},
+			{"name": "trace_id", "type": "long"},
+			{"name": "embedding", "type": "double"}
+		],
+		"values": [
+			["checkout\u001b[31m", 42, 9007199254740993, [` + strings.Join(vec, ",") + `]],
+			["billing service", 7, 9007199254740995, null]
+		]
+	}`)
+
+	res, err := ParseTabularResult("esql", esqlPayload, true, 0)
+	if err != nil {
+		t.Fatalf("ParseTabularResult(esql) error: %v", err)
+	}
+	if res.Dialect != "esql" || res.Took == nil || *res.Took != 4 || res.RowCount != 2 || res.Truncated {
+		t.Fatalf("unexpected TabularResult metadata: %+v", res)
+	}
+	if res.Rows[0][3] != "[<numeric_array len=64>]" {
+		t.Fatalf("expected vector cell compaction, got %v", res.Rows[0][3])
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := WriteJSON(&jsonBuf, res); err != nil {
+		t.Fatalf("WriteJSON(TabularResult) error: %v", err)
+	}
+	jsonOut := jsonBuf.String()
+	if !strings.Contains(jsonOut, "9007199254740993") || !strings.Contains(jsonOut, "[<numeric_array len=64>]") {
+		t.Fatalf("expected 64-bit integer precision and compacted vector in JSON:\n%s", jsonOut)
+	}
+
+	rawRes, err := ParseTabularResult("esql", esqlPayload, false, 1)
+	if err != nil {
+		t.Fatalf("ParseTabularResult(raw, maxRows=1) error: %v", err)
+	}
+	if rawRes.RowCount != 1 || !rawRes.Truncated || rawRes.TotalRows != 2 {
+		t.Fatalf("expected maxRows=1 truncation metadata, got %+v", rawRes)
+	}
+	if arr, ok := rawRes.Rows[0][3].([]any); !ok || len(arr) != 64 {
+		t.Fatalf("expected raw 64-elem vector slice, got %T", rawRes.Rows[0][3])
+	}
+
+	textOut := TabularText(res, plain)
+	if strings.Contains(textOut, "\x1b") {
+		t.Fatalf("terminal escape leaked into TabularText:\n%q", textOut)
+	}
+	for _, want := range []string{"esql · 2 rows (took 4ms)", "SERVICE", "ERRORS", "keyword", "long", "9007199254740993", "[<numeric_array len=64>]"} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("TabularText missing %q:\n%s", want, textOut)
+		}
+	}
+
+	shortOut := TabularShort(res, plain)
+	if strings.Contains(shortOut, "\x1b") {
+		t.Fatalf("terminal escape leaked into TabularShort:\n%q", shortOut)
+	}
+	for _, want := range []string{"esql: 2 rows cols=[service, errors, trace_id, embedding] took=4ms", `service="billing service"`, "9007199254740993"} {
+		if !strings.Contains(shortOut, want) {
+			t.Fatalf("TabularShort missing %q:\n%s", want, shortOut)
+		}
+	}
+
+	// OpenSearch PPL schema + datarows with >10 rows exercises +N more row(s) in TabularShort.
+	var datarows []string
+	for i := 1; i <= 12; i++ {
+		datarows = append(datarows, fmt.Sprintf(`["svc-%d", %d]`, i, i*10))
+	}
+	pplPayload := []byte(`{"schema":[{"name":"service","type":"string"},{"name":"cnt","type":"bigint"}],"datarows":[` + strings.Join(datarows, ",") + `],"total":12,"size":12}`)
+	pplRes, err := ParseTabularResult("ppl", pplPayload, true, 0)
+	if err != nil {
+		t.Fatalf("ParseTabularResult(ppl) error: %v", err)
+	}
+	if pplRes.Took != nil || pplRes.RowCount != 12 {
+		t.Fatalf("unexpected PPL result: %+v", pplRes)
+	}
+	pplShort := TabularShort(pplRes, plain)
+	if !strings.Contains(pplShort, "ppl: 12 rows cols=[service, cnt]") || !strings.Contains(pplShort, "+2 more row(s)") {
+		t.Fatalf("unexpected PPL TabularShort:\n%s", pplShort)
+	}
+
+	if _, err := ParseTabularResult("ppl", []byte(`{"error":{"reason":"Invalid PPL query","details":"syntax error"}}`), true, 0); err == nil || !strings.Contains(err.Error(), "Invalid PPL query") {
+		t.Fatalf("expected inline error extraction, got %v", err)
+	}
+}
+
+func TestCompactJSONBytesInt64AndVectorCompaction(t *testing.T) {
+	vec := make([]string, 64)
+	for i := range vec {
+		vec[i] = fmt.Sprintf("0.%03d", i+1)
+	}
+	raw := []byte(`{"id":9007199254740993,"nested":{"vec":[` + strings.Join(vec, ",") + `],"keep":[1,2,3]}}`)
+	compacted := CompactJSONBytes(raw)
+	if !json.Valid(compacted) {
+		t.Fatalf("CompactJSONBytes emitted invalid JSON:\n%s", string(compacted))
+	}
+	got := string(compacted)
+	if !strings.Contains(got, "9007199254740993") || !strings.Contains(got, `"[<numeric_array len=64>]"`) || strings.Contains(got, "0.064") {
+		t.Fatalf("unexpected CompactJSONBytes output:\n%s", got)
+	}
+
+	nonJSON := []byte("123 plain text response")
+	if out := CompactJSONBytes(nonJSON); string(out) != string(nonJSON) {
+		t.Fatalf("expected non-JSON bytes unchanged, got %q", string(out))
 	}
 }

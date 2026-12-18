@@ -43,6 +43,7 @@ es9s doctor --short --no-color                             # compact 4-8 line cl
 es9s doctor --json                                         # full JSON diagnostics
 es9s inspect payments-2026 --mappings --json               # flattened field schema (with vector dims)
 es9s query payments-write -q 'status:500' --size 10 --json # bounded search
+es9s query --esql 'FROM payments-2026 | STATS count=COUNT(*) BY status'
 es9s shards --unassigned --short                           # unassigned shard summary
 es9s req POST /_query -d '{"query":"FROM payments-2026 | LIMIT 10"}' --json
 ```
@@ -71,11 +72,12 @@ fix:     Set replicas to 0 for single-node clusters: es9s req PUT /payments-2026
 | `es9s tasks` | List active cluster tasks (`--node` name or glob, `--action`) |
 | `es9s explain [index]` | Explain unassigned shard allocation (`--index`, `--shard`, `--primary`, `--raw`) |
 | `es9s inspect <index>` | Show summary, flattened `--mappings`, `--settings`, and `--sample N` docs (`0` skips search; `--raw` keeps vectors) |
-| `es9s query [index]` | Search via Lucene (`-q`) or JSON DSL (`-d`, `@file`, or `-`), with `--size` (`0` for aggs), `--sort`, `--fields`, `--raw` |
-| `es9s req <METHOD> <PATH>` | Send a REST request (`-d`); mutating requests blocked unless `--allow-write` is set |
-| `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add --use`, `use`, `rm`) |
+| `es9s query [index]` | Search via Lucene (`-q`), JSON DSL (`-d`, `@file`, `-`), ES\|QL (`--esql`), or OpenSearch PPL (`--ppl`), with `--size`, `--sort`, `--fields`, `--raw` |
+| `es9s req <METHOD> <PATH>` | Send a REST request (`-d`, `--compact` to collapse vector arrays); mutating requests blocked unless `--allow-write` is set |
+| `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add --use`, `use`, `rm`; supports zero-plaintext `--api-key-env` / `--password-env`) |
+| `es9s completion <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`) with dynamic `-P` profile completion |
 
-Global flags: `-P`/`--profile`, `--url`, `-u`/`--user`, `-p`/`--password`, `--api-key`, `--bearer`, `--cacert`, `-k`/`--insecure`, `--timeout`, `--config`, `--allow-write`, `--short` (`-s`), `--json`, `--text`, `--no-color`. Stdout switches to JSON automatically when piped unless `--text` or `--short` is passed.
+Global flags: `-P`/`--profile`, `--url`, `--cloud-id`, `-u`/`--user`, `-p`/`--password` (`--password-stdin`), `--api-key` (`--api-key-stdin`), `--bearer` (`--bearer-stdin`), `--aws-sigv4` (`--aws-region`, `--aws-service`, `--aws-profile`), `--cacert`, `--cert`/`--key`, `-H`/`--header`, `-k`/`--insecure`, `--timeout`, `--config`, `--allow-write`, `--short` (`-s`), `--json`, `--text`, `--no-color`. Stdout switches to JSON automatically when piped unless `--text` or `--short` is passed.
 
 ### Connection Precedence & Exit Codes
 
@@ -87,7 +89,9 @@ Supported environment variables:
 - `ES9S_PASSWORD`, `ES_PASSWORD`, `ELASTICSEARCH_PASSWORD`, `OPENSEARCH_PASSWORD`
 - `ES9S_API_KEY`, `ES_API_KEY`, `ELASTICSEARCH_API_KEY`, `OPENSEARCH_API_KEY`
 - `ES9S_BEARER_TOKEN`, `ES_BEARER_TOKEN`, `ELASTICSEARCH_BEARER_TOKEN`, `OPENSEARCH_BEARER_TOKEN`
-- `ES9S_CACERT`, `ES_CACERT`, `ELASTICSEARCH_CACERT`, `OPENSEARCH_CACERT`
+- `ES9S_CACERT`, `ES_CACERT`, `ELASTICSEARCH_CACERT`, `OPENSEARCH_CACERT`, `ES9S_CERT`, `ES9S_KEY`
+- `ES9S_CLOUD_ID`, `ELASTIC_CLOUD_ID`
+- `ES9S_AWS_SIGV4`, `ES9S_AWS_REGION`, `ES9S_AWS_SERVICE`, `ES9S_AWS_PROFILE` (`AWS_REGION`, `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`)
 - `ES9S_INSECURE`, `ES_INSECURE`, `ELASTICSEARCH_INSECURE`, `OPENSEARCH_INSECURE`
 - `ES9S_PROFILE`, `ES9S_CONFIG`, `ES9S_TIMEOUT`, `XDG_CONFIG_HOME`, `NO_COLOR`
 
