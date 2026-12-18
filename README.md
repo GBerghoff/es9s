@@ -44,6 +44,7 @@ es9s doctor --json                                         # full JSON diagnosti
 es9s inspect payments-2026 --mappings --json               # flattened field schema (with vector dims)
 es9s query payments-write -q 'status:500' --size 10 --json # bounded search
 es9s query --esql 'FROM payments-2026 | STATS count=COUNT(*) BY status'
+es9s diff staging:payments-write prod:payments-write --short
 es9s shards --unassigned --short                           # unassigned shard summary
 es9s req POST /_query -d '{"query":"FROM payments-2026 | LIMIT 10"}' --json
 ```
@@ -64,7 +65,7 @@ fix:     Set replicas to 0 for single-node clusters: es9s req PUT /payments-2026
 | Command | Purpose |
 |---------|---------|
 | `es9s` | Launch interactive TUI (requires a TTY) |
-| `es9s doctor` | Diagnose cluster health, node thresholds, and unassigned shards with fixes |
+| `es9s doctor` | Diagnose cluster health, node thresholds, unassigned shards, ILM/ISM errors, and JVM circuit breakers |
 | `es9s indices [pattern]` | List indices (`--unhealthy`, `--sort name\|docs\|size\|health`, `--include-system`; keeps `.ds-*` by default) |
 | `es9s shards [index]` | List shard states and unassigned reasons (`--index`, `--unassigned`, `--include-system`) |
 | `es9s aliases [pattern]` | List alias-to-index mappings (`--pattern` matches alias or index, `--write-only`) |
@@ -74,6 +75,8 @@ fix:     Set replicas to 0 for single-node clusters: es9s req PUT /payments-2026
 | `es9s inspect <index>` | Show summary, flattened `--mappings`, `--settings`, and `--sample N` docs (`0` skips search; `--raw` keeps vectors) |
 | `es9s query [index]` | Search via Lucene (`-q`), JSON DSL (`-d`, `@file`, `-`), ES\|QL (`--esql`), or OpenSearch PPL (`--ppl`), with `--size`, `--sort`, `--fields`, `--raw` |
 | `es9s req <METHOD> <PATH>` | Send a REST request (`-d`, `--compact` to collapse vector arrays); mutating requests blocked unless `--allow-write` is set |
+| `es9s diff <left> <right>` | Compare field mappings, analyzers, vector dims, and settings across indices or profiles (`staging:idx prod:idx`) |
+| `es9s snapshots [repo]` | List snapshot repositories and recent/failed snapshots (`--failed`, `--limit`) |
 | `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add --use`, `use`, `rm`; supports zero-plaintext `--api-key-env` / `--password-env`) |
 | `es9s completion <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`) with dynamic `-P` profile completion |
 

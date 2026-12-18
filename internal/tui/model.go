@@ -1271,6 +1271,9 @@ func (m Model) pivotFromTriageItem(it TriageItem) (tea.Model, tea.Cmd) {
 		m.resetTableSelection(ViewAliases)
 		m.syncAllTableSelections()
 		return m, nil
+
+	case PivotIndices:
+		return m.PivotTriageToIndices(it)
 	}
 	return m, nil
 }
