@@ -284,6 +284,9 @@ func DiagnoseSnapshot(ctx context.Context, c *client.Client, snap Snapshot) (*Re
 			return nil, snap.ShardsErr
 		}
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query _cat/shards: %v", snap.ShardsErr))
+		if exitcode.CodeOf(snap.ShardsErr) == exitcode.Auth {
+			rep.benignWarnings++
+		}
 	}
 
 	if err := explainUnassignedShards(ctx, c, snap.Health, snap.Shards, rep); err != nil {
@@ -370,12 +373,15 @@ func explainUnassignedShards(ctx context.Context, c *client.Client, health *clie
 	if health.UnassignedShards > 0 {
 		exp, eerr := c.AllocationExplain(ctx, nil)
 		if eerr == nil && exp != nil {
-			rep.Findings = append(rep.Findings, TranslateExplain(exp, health.NumberOfDataNodes, health.UnassignedShards, []string{exp.Index}))
+			rep.Findings = append(rep.Findings, TranslateExplain(exp, health.NumberOfDataNodes, 1, []string{exp.Index}))
 		} else if eerr != nil && !errors.Is(eerr, client.ErrNoUnassignedShards) {
 			if exitcode.CodeOf(eerr) == exitcode.Connection {
 				return eerr
 			}
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("allocation explain unavailable: %v", eerr))
+			if exitcode.CodeOf(eerr) == exitcode.Auth {
+				rep.benignWarnings++
+			}
 		}
 	}
 	return nil
@@ -606,10 +612,15 @@ func groupUnassignedShards(shards []client.ShardInfo) []unassignedGroup {
 	for _, g := range idxMap {
 		out = append(out, *g)
 	}
-	// Prioritize primary shards first, then highest count, then index name.
+	// Prioritize primary shards first, user indices ahead of system indices, then highest count, then index name.
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Primary != out[j].Primary {
 			return out[i].Primary
+		}
+		sysI := client.IsSystemIndex(out[i].Index)
+		sysJ := client.IsSystemIndex(out[j].Index)
+		if sysI != sysJ {
+			return !sysI
 		}
 		if out[i].Count != out[j].Count {
 			return out[i].Count > out[j].Count
@@ -676,10 +687,19 @@ func mergeFixSignature(f Finding) string {
 
 func rebuildMergedFindingFix(existing Finding, nextFix string) string {
 	if existing.Code == "SINGLE_NODE_REPLICA" {
-		return "Set replicas to 0 on affected indices: " + formatCappedSettingsPutCmd(existing.Indices, `{"index":{"number_of_replicas":0}}`)
+		return formatSingleNodeReplicaFix(existing.Indices, "<index>", true)
 	}
 	if prefix, body, ok := splitIndexSettingsPutFix(existing.Fix); ok {
-		return prefix + formatCappedSettingsPutCmd(existing.Indices, body)
+		if existing.Code == "EXCESS_REPLICAS" {
+			if maxRep, okRep := extractReplicaCountFromBody(body); okRep {
+				return formatExcessReplicasFix(existing.Indices, "<index>", maxRep, body)
+			}
+		}
+		targets := existing.Indices
+		if userIdx, sysIdx := partitionSystemIndices(existing.Indices); len(userIdx) > 0 && len(sysIdx) > 0 {
+			targets = userIdx
+		}
+		return prefix + formatCappedSettingsPutCmd(targets, body)
 	}
 	if nextFix != "" && existing.Fix == "" {
 		return nextFix
@@ -687,7 +707,23 @@ func rebuildMergedFindingFix(existing Finding, nextFix string) string {
 	return existing.Fix
 }
 
+func extractReplicaCountFromBody(body string) (string, bool) {
+	const pref = `{"index":{"number_of_replicas":`
+	const suf = `}}`
+	if !strings.HasPrefix(body, pref) || !strings.HasSuffix(body, suf) {
+		return "", false
+	}
+	val := strings.TrimSpace(body[len(pref) : len(body)-len(suf)])
+	if val == "" {
+		return "", false
+	}
+	return val, true
+}
+
 func splitIndexSettingsPutFix(fix string) (prefix string, body string, ok bool) {
+	if tail := strings.LastIndex(fix, "' (first "); tail > 0 && strings.HasSuffix(fix, " indices)") {
+		fix = fix[:tail+1]
+	}
 	if strings.Contains(fix, "/_cluster/settings") || !strings.HasSuffix(fix, "'") {
 		return "", "", false
 	}

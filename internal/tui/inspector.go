@@ -68,49 +68,36 @@ func defaultInspectorTabForView(v ViewID) InspectorTab {
 	}
 }
 
-func inspectorSubTabsForView(v ViewID, active InspectorTab) []struct {
+type inspectorSubTab struct {
 	key   string
 	tab   InspectorTab
 	label string
-} {
+	short string
+}
+
+func inspectorSubTabsForView(v ViewID, active InspectorTab) []inspectorSubTab {
 	if active == InspCustom {
 		return nil
 	}
 	switch v {
 	case ViewIndices, ViewAliases:
-		return []struct {
-			key   string
-			tab   InspectorTab
-			label string
-		}{
-			{"m", InspIndexMappings, "Mappings"},
-			{"d", InspIndexDocs, "Sample Docs"},
-			{"i", InspIndexSettings, "Settings"},
+		return []inspectorSubTab{
+			{"m", InspIndexMappings, "Mappings", "Map"},
+			{"d", InspIndexDocs, "Sample Docs", "Docs"},
+			{"i", InspIndexSettings, "Settings", "Set"},
 		}
 	case ViewNodes:
-		return []struct {
-			key   string
-			tab   InspectorTab
-			label string
-		}{
-			{"p", InspNodePools, "Thread Pools"},
-			{"H", InspNodeHot, "Hot Threads"},
+		return []inspectorSubTab{
+			{"p", InspNodePools, "Thread Pools", "Pools"},
+			{"H", InspNodeHot, "Hot Threads", "Hot"},
 		}
 	case ViewShards:
-		return []struct {
-			key   string
-			tab   InspectorTab
-			label string
-		}{
-			{"e", InspShardExplain, "Allocation Explain"},
+		return []inspectorSubTab{
+			{"e", InspShardExplain, "Allocation Explain", "Explain"},
 		}
 	case ViewTasks:
-		return []struct {
-			key   string
-			tab   InspectorTab
-			label string
-		}{
-			{"d", InspTaskDetail, "Task Detail"},
+		return []inspectorSubTab{
+			{"d", InspTaskDetail, "Task Detail", "Task"},
 		}
 	default:
 		return nil
@@ -599,7 +586,7 @@ func (m Model) fetchShardExplainInspectorCmd(cacheKey string, sh client.ShardInf
 			tab:        InspShardExplain,
 			targetKey:  sh.Index,
 			title:      fmt.Sprintf("Explain · %s [%d%s]", redact.SanitizeInline(sh.Index), sh.Shard, pr),
-			lines:      strings.Split(txt, "\n"),
+			lines:      indentNonEmptyLines(strings.Split(txt, "\n")),
 			rawJSON:    marshalPrettySafe(res),
 		}
 	}
@@ -819,6 +806,72 @@ func (m Model) fetchAnalyzeCmd(index, fieldOrAnalyzer string, isAnalyzer bool, t
 	}
 }
 
+func indentNonEmptyLines(raw []string) []string {
+	out := make([]string, len(raw))
+	for i, l := range raw {
+		if l != "" {
+			out[i] = " " + l
+		}
+	}
+	return out
+}
+
+func (m *Model) storeRestyledInspectorLines(lines []string, prev inspectorCacheEntry, cache bool) {
+	m.inspectorLines = lines
+	if cache && m.inspectorCacheKey != "" {
+		prev.title = m.inspectorTitle
+		prev.lines = lines
+		prev.rawJSON = m.inspectorRawJSON
+		m.inspectorCache[m.inspectorCacheKey] = prev
+	}
+	m.recomputeInspectorMatches()
+}
+
+func (m *Model) restyleInspectorForTheme() tea.Cmd {
+	prevEntry, hadPrev := m.inspectorCache[m.inspectorCacheKey]
+	m.inspectorCache = map[string]inspectorCacheEntry{}
+	if !m.inspectorOpen && len(m.inspectorLines) == 0 {
+		return nil
+	}
+	switch {
+	case m.inspectorTab == InspIndexMappings && hadPrev && len(prevEntry.mappings) > 0:
+		lines := formatMappingsInspectorLines(prevEntry.mappings, prevEntry.rawJSON, m.styles)
+		m.storeRestyledInspectorLines(lines, prevEntry, true)
+		return nil
+	case m.inspectorTab == InspShardExplain && m.inspectorRawJSON != "":
+		var expRes render.ExplainResult
+		if json.Unmarshal([]byte(m.inspectorRawJSON), &expRes) == nil && expRes.Raw != nil {
+			txt := strings.TrimRight(render.ExplainText(&expRes, m.styles), "\n")
+			m.storeRestyledInspectorLines(indentNonEmptyLines(strings.Split(txt, "\n")), prevEntry, true)
+			return nil
+		}
+	case m.inspectorTab == InspIndexDocs && m.inspectorRawJSON != "":
+		formatted := render.FormatJSON([]byte(m.inspectorRawJSON), m.styles)
+		body := strings.Split(strings.TrimRight(formatted, "\n"), "\n")
+		if len(m.inspectorLines) > 0 {
+			hdr := m.styles.Dim.Render(ansi.Strip(m.inspectorLines[0]))
+			body = append([]string{hdr}, body...)
+		}
+		m.storeRestyledInspectorLines(body, prevEntry, true)
+		return nil
+	case (m.inspectorTab == InspIndexSettings || m.inspectorTab == InspCustom) && m.inspectorRawJSON != "":
+		formatted := render.FormatJSON([]byte(m.inspectorRawJSON), m.styles)
+		lines := strings.Split(strings.TrimRight(formatted, "\n"), "\n")
+		m.storeRestyledInspectorLines(lines, prevEntry, m.inspectorTab != InspCustom)
+		return nil
+	case m.inspectorOpen && (m.inspectorTab == InspNodePools || m.inspectorTab == InspTaskDetail):
+		return m.syncInspectorForSelection(false)
+	case m.inspectorRawJSON != "" && json.Valid([]byte(m.inspectorRawJSON)):
+		formatted := render.FormatJSON([]byte(m.inspectorRawJSON), m.styles)
+		m.storeRestyledInspectorLines(strings.Split(strings.TrimRight(formatted, "\n"), "\n"), prevEntry, false)
+		return nil
+	}
+	if m.inspectorOpen && m.client != nil {
+		return m.syncInspectorForSelection(true)
+	}
+	return nil
+}
+
 func marshalPrettySafe(v any) string {
 	var buf bytes.Buffer
 	if err := render.WriteJSON(&buf, v); err != nil {
@@ -872,6 +925,7 @@ func (m Model) cachedSoftWrapInspectorLines(width, activeMatchLine int) []string
 		width:           width,
 		activeMatchLine: activeMatchLine,
 		hasColor:        m.styles.Color,
+		darkBg:          m.styles.DarkBg,
 	}
 	rc.mu.Lock()
 	if rc.inspWrapValid && rc.inspWrapKey == key {
@@ -906,53 +960,116 @@ func (m Model) shouldSoftWrapInspector() bool {
 	}
 }
 
-func (m Model) renderInspectorPane(width, height int) []string {
-	if width <= 0 || height <= 0 {
-		return nil
+func stripRedundantInspectorTitlePrefix(title string, tab InspectorTab) string {
+	if tab == InspTaskDetail && strings.HasPrefix(title, "Task ") {
+		return strings.TrimSpace(strings.TrimPrefix(title, "Task "))
 	}
+	sep := strings.Index(title, " · ")
+	if sep <= 0 {
+		return title
+	}
+	switch strings.ToLower(strings.TrimSpace(title[:sep])) {
+	case "mappings", "sample docs", "settings", "thread pools", "hot threads", "allocation explain", "explain", "task detail":
+		return strings.TrimSpace(title[sep+len(" · "):])
+	default:
+		return title
+	}
+}
+
+func (m Model) formatInspectorHeaderLeft(subTabs []inspectorSubTab, shortTabs bool) (string, int) {
 	st := m.styles
 	s := redact.SanitizeInline
-
-	subTabs := inspectorSubTabsForView(m.activeView, m.inspectorTab)
-	var leftParts []string
-	if len(subTabs) > 0 {
-		for _, tb := range subTabs {
-			lbl := fmt.Sprintf("%s %s", tb.key, tb.label)
-			if tb.tab == m.inspectorTab {
-				leftParts = append(leftParts, st.Title.Render("["+lbl+"]"))
-			} else {
-				leftParts = append(leftParts, st.Dim.Render(lbl))
-			}
+	if len(subTabs) == 0 {
+		parts := []string{st.Title.Render(s(m.inspectorTitle))}
+		if m.inspectorLoading {
+			parts = append(parts, st.Warn.Render("↻ loading…"))
 		}
-	} else {
-		leftParts = append(leftParts, st.Title.Render(s(m.inspectorTitle)))
-	}
-	if m.inspectorLoading {
-		leftParts = append(leftParts, st.Warn.Render("↻ loading…"))
-	} else if len(subTabs) > 0 && m.inspectorTitle != "" {
-		leftParts = append(leftParts, st.Dim.Render("· "+s(m.inspectorTitle)))
+		joined := strings.Join(parts, "  ")
+		return joined, lipgloss.Width(joined)
 	}
 
-	var rightParts []string
+	tabParts := make([]string, 0, len(subTabs))
+	for _, tb := range subTabs {
+		name := tb.label
+		if shortTabs {
+			name = tb.short
+		}
+		lbl := fmt.Sprintf("%s %s", tb.key, name)
+		if tb.tab == m.inspectorTab {
+			tabParts = append(tabParts, st.Title.Render("["+lbl+"]"))
+		} else {
+			tabParts = append(tabParts, st.Dim.Render(lbl))
+		}
+	}
+	tabGap := "  "
+	if shortTabs {
+		tabGap = " "
+	}
+	tabsJoined := strings.Join(tabParts, tabGap)
+	tabsW := lipgloss.Width(tabsJoined)
+
+	parts := []string{tabsJoined}
+	if m.inspectorLoading {
+		parts = append(parts, st.Warn.Render("↻ loading…"))
+	} else if clean := stripRedundantInspectorTitlePrefix(s(m.inspectorTitle), m.inspectorTab); clean != "" {
+		parts = append(parts, st.Dim.Render("· "+clean))
+	}
+	return strings.Join(parts, tabGap), tabsW
+}
+
+func (m Model) buildInspectorHeaderBar(width int) string {
+	st := m.styles
+	s := redact.SanitizeInline
+	subTabs := inspectorSubTabsForView(m.activeView, m.inspectorTab)
+
+	var searchChip string
 	if m.inspectorSearch != "" {
 		if len(m.inspectorMatches) > 0 {
-			rightParts = append(rightParts, st.Accent.Render(fmt.Sprintf("/%s %d/%d", s(m.inspectorSearch), m.inspectorMatchIdx+1, len(m.inspectorMatches))))
+			searchChip = st.Accent.Render(fmt.Sprintf("/%s %d/%d", s(m.inspectorSearch), m.inspectorMatchIdx+1, len(m.inspectorMatches)))
 		} else {
-			rightParts = append(rightParts, st.Fail.Render(fmt.Sprintf("/%s 0/0", s(m.inspectorSearch))))
+			searchChip = st.Fail.Render(fmt.Sprintf("/%s 0/0", s(m.inspectorSearch)))
 		}
 	}
-	if m.inspectorFocused {
-		rightParts = append(rightParts, st.Key.Render("FOCUSED"))
-	} else {
-		rightParts = append(rightParts, st.Dim.Render("Tab focus"))
+
+	var rightFullParts []string
+	var rightCompactParts []string
+	if searchChip != "" {
+		rightFullParts = append(rightFullParts, searchChip)
+		rightCompactParts = append(rightCompactParts, searchChip)
 	}
 	zoomHint := "z zoom"
 	if m.inspectorZoom {
 		zoomHint = "z split"
 	}
-	rightParts = append(rightParts, st.Dim.Render(zoomHint))
+	if m.inspectorFocused {
+		rightFullParts = append(rightFullParts, st.Key.Render("FOCUSED"), st.Dim.Render(zoomHint))
+		rightCompactParts = append(rightCompactParts, st.Key.Render("FOCUSED"), st.Dim.Render("z"))
+	} else {
+		rightFullParts = append(rightFullParts, st.Dim.Render("Tab focus"), st.Dim.Render(zoomHint))
+		rightCompactParts = append(rightCompactParts, st.Dim.Render("Tab·z"))
+	}
+	rightFull := strings.Join(rightFullParts, " · ")
+	rightCompact := strings.Join(rightCompactParts, " · ")
 
-	bar := renderBandBetween(strings.Join(leftParts, "  "), strings.Join(rightParts, " · "), width, st)
+	leftFull, tabsFullW := m.formatInspectorHeaderLeft(subTabs, false)
+	if 1+lipgloss.Width(leftFull)+2+lipgloss.Width(rightFull)+1 <= width {
+		return composeBarRightPriority(" "+leftFull, rightFull+" ", width, st.BandHeader, st.Color)
+	}
+
+	leftChosen := leftFull
+	availLeft := width - lipgloss.Width(rightCompact) - 3
+	if len(subTabs) > 0 && tabsFullW > availLeft {
+		leftChosen, _ = m.formatInspectorHeaderLeft(subTabs, true)
+	}
+	return composeBarRightPriority(" "+leftChosen, rightCompact+" ", width, st.BandHeader, st.Color)
+}
+
+func (m Model) renderInspectorPane(width, height int) []string {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	st := m.styles
+	bar := m.buildInspectorHeaderBar(width)
 	if height == 1 {
 		return []string{bar}
 	}
@@ -981,6 +1098,16 @@ func (m Model) renderInspectorPane(width, height int) []string {
 	return padLinesToHeight(out, height)
 }
 
+func markPlainActiveMatch(plain string, width int, hasColor bool) string {
+	if hasColor || width <= 0 {
+		return render.Truncate(plain, width)
+	}
+	if strings.HasPrefix(plain, " ") {
+		return render.Truncate(">"+plain[1:], width)
+	}
+	return render.Truncate("> "+plain, width)
+}
+
 func softWrapStyledLines(lines []string, width, highlightIdx int, st ui.Styles) []string {
 	if width <= 0 {
 		return nil
@@ -991,9 +1118,12 @@ func softWrapStyledLines(lines []string, width, highlightIdx int, st ui.Styles) 
 		if len(segments) == 0 {
 			segments = []string{""}
 		}
-		for _, seg := range segments {
+		for segIdx, seg := range segments {
 			if i == highlightIdx {
 				plain := render.Truncate(ansi.Strip(seg), width)
+				if segIdx == 0 {
+					plain = markPlainActiveMatch(ansi.Strip(seg), width, st.Color)
+				}
 				out = append(out, renderSurfaceLine(plain, width, st.SelectedRow, st.Color))
 			} else {
 				out = append(out, render.Truncate(seg, width))
@@ -1085,7 +1215,7 @@ func wrapOrClampLines(lines []string, width, highlightIdx int, st ui.Styles) []s
 	for i, line := range lines {
 		clipped := render.Truncate(line, width)
 		if i == highlightIdx {
-			plain := render.Truncate(ansi.Strip(line), width)
+			plain := markPlainActiveMatch(ansi.Strip(line), width, st.Color)
 			clipped = renderSurfaceLine(plain, width, st.SelectedRow, st.Color)
 		}
 		out = append(out, clipped)

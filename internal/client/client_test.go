@@ -447,12 +447,13 @@ func TestClientHelpers(t *testing.T) {
 		".ds-.logs-deprecation.elasticsearch-default-2026.01.01-000001",
 		".ds-.slm-history-7-2026.01.01-000001",
 		".ds-ilm-history-5-2026.01.01-000001",
+		"top_queries-2026.04.19-01234",
 	} {
 		if !IsSystemIndex(sysDS) {
 			t.Fatalf("expected IsSystemIndex(%q) = true", sysDS)
 		}
 	}
-	if IsSystemIndex(".ds-logs-2026.01.01-000001") || IsSystemIndex("app-logs") {
+	if IsSystemIndex(".ds-logs-2026.01.01-000001") || IsSystemIndex("app-logs") || IsSystemIndex("top_queries") {
 		t.Fatal("unexpected IsSystemIndex=true for data stream or normal index")
 	}
 	encoded, err := json.Marshal(HotThreadsResult{
@@ -1408,4 +1409,116 @@ func TestLightweightClientMethodsAndRawRequestMetadataRedaction(t *testing.T) {
 	if err != nil || !strings.Contains(string(searchResp.Body), "user-doc-value-untouched") || !strings.Contains(string(searchResp.Body), "user-doc-secret-untouched") {
 		t.Fatalf("RawRequest GET /logs/_search unexpectedly altered user documents: body=%s err=%v", searchResp.Body, err)
 	}
+}
+
+func TestLeastPrivilegeRBACCatIndicesAndShardsFallbacks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("Role A with cluster:monitor and read,view_index_metadata falls back from 403 _cat to _resolve/index and level=shards", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/_cat/indices"), strings.HasPrefix(r.URL.Path, "/_cat/shards"):
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"action [indices:monitor/stats] is unauthorized"}}`))
+			case r.URL.Path == "/_resolve/index/*" && r.URL.Query().Get("expand_wildcards") == "open,closed":
+				_, _ = w.Write([]byte(`{"indices":[
+					{"name":"payments-000001","attributes":["open"]},
+					{"name":"payments-closed","attributes":["closed"]}
+				],"aliases":[],"data_streams":[]}`))
+			case r.URL.Path == "/_resolve/index/payments-read":
+				_, _ = w.Write([]byte(`{"indices":[],"aliases":[{"name":"payments-read","indices":["payments-000001"]}],"data_streams":[]}`))
+			case r.URL.Path == "/_resolve/index/payments-000001":
+				_, _ = w.Write([]byte(`{"indices":[{"name":"payments-000001","attributes":["open"]}],"aliases":[],"data_streams":[]}`))
+			case r.URL.Path == "/*/_settings" || r.URL.Path == "/payments-read/_settings":
+				_, _ = w.Write([]byte(`{
+					"payments-000001":{"settings":{"index.number_of_shards":"2","index.number_of_replicas":"1"}},
+					"payments-closed":{"settings":{"index.number_of_shards":"1","index.number_of_replicas":"0"}}
+				}`))
+			case (r.URL.Path == "/_cluster/health/*" || r.URL.Path == "/_cluster/health/payments-read") && r.URL.Query().Get("level") == "indices":
+				_, _ = w.Write([]byte(`{"status":"yellow","indices":{
+					"payments-000001":{"status":"yellow","number_of_shards":2,"number_of_replicas":1},
+					"payments-closed":{"status":"green","number_of_shards":1,"number_of_replicas":0}
+				}}`))
+			case (r.URL.Path == "/_cluster/health" || r.URL.Path == "/_cluster/health/payments-000001") && r.URL.Query().Get("level") == "shards":
+				_, _ = w.Write([]byte(`{"status":"red","indices":{"payments-000001":{"shards":{
+					"1":{"status":"red","primary_active":false,"active_shards":0,"relocating_shards":0,"initializing_shards":0,"unassigned_shards":2},
+					"0":{"status":"yellow","primary_active":true,"active_shards":2,"relocating_shards":0,"initializing_shards":0,"unassigned_shards":1}
+				}}}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		idxList, err := c.CatIndices(ctx, "")
+		if err != nil || len(idxList) != 2 {
+			t.Fatalf("CatIndices RBAC fallback failed: list=%+v err=%v", idxList, err)
+		}
+		if idxList[0].Index != "payments-000001" || idxList[0].Status != "open" || idxList[0].Health != "yellow" || idxList[0].Primary != 2 || idxList[0].Replica != 1 {
+			t.Fatalf("unexpected open index from fallback: %+v", idxList[0])
+		}
+		if idxList[1].Index != "payments-closed" || idxList[1].Status != "close" || idxList[1].Health != "" || idxList[1].Primary != 1 || idxList[1].Replica != 0 {
+			t.Fatalf("unexpected closed index from fallback: %+v", idxList[1])
+		}
+
+		aliasIdx, err := c.CatIndices(ctx, "payments-read")
+		if err != nil || len(aliasIdx) != 1 || aliasIdx[0].Index != "payments-000001" || aliasIdx[0].Primary != 2 {
+			t.Fatalf("expected alias pattern to resolve backing index via fallback, got %+v err=%v", aliasIdx, err)
+		}
+
+		shards, err := c.CatShardsRouting(ctx, "payments-000001")
+		if err != nil || len(shards) != 5 {
+			t.Fatalf("expected 5 synthesized shards (3 on shard 0 + 2 on shard 1), got len=%d shards=%+v err=%v", len(shards), shards, err)
+		}
+		// Shard 0: 1 STARTED primary + 1 STARTED replica + 1 UNASSIGNED replica.
+		if shards[0].Shard != 0 || !shards[0].Primary || shards[0].State != "STARTED" ||
+			shards[1].Shard != 0 || shards[1].Primary || shards[1].State != "STARTED" ||
+			shards[2].Shard != 0 || shards[2].Primary || shards[2].State != "UNASSIGNED" {
+			t.Fatalf("unexpected shard 0 synthesis: %+v", shards[:3])
+		}
+		// Shard 1 (primary_active=false, unassigned=2): 1 UNASSIGNED primary + 1 UNASSIGNED replica.
+		if shards[3].Shard != 1 || !shards[3].Primary || shards[3].State != "UNASSIGNED" ||
+			shards[4].Shard != 1 || shards[4].Primary || shards[4].State != "UNASSIGNED" {
+			t.Fatalf("unexpected shard 1 synthesis: %+v", shards[3:])
+		}
+	})
+
+	t.Run("Role B without cluster:monitor succeeds on CatIndices with empty Health and returns original 403 on CatShards", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/_resolve/index/payments-*":
+				_, _ = w.Write([]byte(`{"indices":[{"name":"payments-000001","attributes":["open"]}],"aliases":[],"data_streams":[]}`))
+			case "/payments-*/_settings":
+				_, _ = w.Write([]byte(`{"payments-000001":{"settings":{"index.number_of_shards":"1","index.number_of_replicas":"1"}}}`))
+			default:
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"unauthorized"}}`))
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		idxList, err := c.CatIndices(ctx, "payments-*")
+		if err != nil || len(idxList) != 1 || idxList[0].Status != "open" || idxList[0].Health != "" || idxList[0].Primary != 1 || idxList[0].Replica != 1 {
+			t.Fatalf("expected Role B CatIndices to succeed with Health='', got %+v err=%v", idxList, err)
+		}
+
+		_, serr := c.CatShards(ctx, "payments-*")
+		if !IsHTTPForbidden(serr) || !strings.Contains(serr.Error(), "/_cat/shards") {
+			t.Fatalf("expected original _cat/shards 403 error when level=shards is also forbidden, got %v", serr)
+		}
+	})
 }

@@ -824,4 +824,56 @@ func TestIndexOperationalStatesLightweightScopedAndLegacyFallbacks(t *testing.T)
 	if err != nil || len(legSnap.Aliases) != 1 || len(legSnap.WriteBlocks["app-1"]) != 1 {
 		t.Fatalf("expected legacy /* 404 fallback to succeed, got snap=%+v err=%v", legSnap, err)
 	}
+
+	// 4. ES 9 Role A: /_cat/indices returns 403, /_resolve/index/* returns open + closed authorized indices,
+	// and /*/_settings returns 200 auto-scoped -> snap.Indices and WriteBlocks populate cleanly while ignoring top_queries-*.
+	es9RoleASrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_cat/indices":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"action [indices:monitor/stats] is unauthorized"}}`))
+		case "/_resolve/index/*":
+			_, _ = w.Write([]byte(`{"indices":[
+				{"name":"payments-000001","attributes":["open"]},
+				{"name":"payments-archive","attributes":["closed"]},
+				{"name":"top_queries-2026.04.19-00001","attributes":["open"]}
+			],"aliases":[],"data_streams":[]}`))
+		case "/*/_settings":
+			_, _ = w.Write([]byte(`{
+				"payments-000001":{"settings":{"index":{"number_of_shards":"1","number_of_replicas":"1","blocks":{"read_only_allow_delete":"true"}}}},
+				"payments-archive":{"settings":{"index":{"number_of_shards":"1","number_of_replicas":"0"}}},
+				"top_queries-2026.04.19-00001":{"settings":{"index":{"blocks":{"read_only_allow_delete":"true"}}}}
+			}`))
+		case "/*/_alias":
+			_, _ = w.Write([]byte(`{"payments-archive":{"aliases":{"payments-hist":{}}}}`))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	defer es9RoleASrv.Close()
+
+	cRoleA, err := New(config.Resolved{URL: es9RoleASrv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cRoleA.Close()
+
+	roleASnap, err := cRoleA.IndexOperationalStates(ctx, FlavorElasticsearch)
+	if err != nil {
+		t.Fatalf("Role A IndexOperationalStates failed: %v", err)
+	}
+	if len(roleASnap.Indices) != 3 {
+		t.Fatalf("expected 3 resolved indices in snap.Indices, got %+v", roleASnap.Indices)
+	}
+	statusByName := make(map[string]string, len(roleASnap.Indices))
+	for _, idx := range roleASnap.Indices {
+		statusByName[idx.Index] = idx.Status
+	}
+	if statusByName["payments-000001"] != "open" || statusByName["payments-archive"] != "close" {
+		t.Fatalf("expected open/close statuses populated via _resolve/index fallback, got %+v", statusByName)
+	}
+	if len(roleASnap.WriteBlocks["payments-000001"]) != 1 || len(roleASnap.WriteBlocks["top_queries-2026.04.19-00001"]) != 0 {
+		t.Fatalf("expected write block recorded on payments-000001 and skipped on top_queries-*, got %+v", roleASnap.WriteBlocks)
+	}
 }

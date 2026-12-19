@@ -1497,3 +1497,107 @@ func TestTieredReplicaExplainRemediationAndMergeFindings(t *testing.T) {
 		t.Fatalf("expected distinct routing filter attributes (rack vs zone) not to merge into misleading Fix, got %+v", mergedRouting)
 	}
 }
+
+func TestDoctorRBAC403BenignScopedExplainAndSystemReplicaTargets(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("HTTP 403 ShardsErr is benign on GREEN cluster", func(t *testing.T) {
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Info:      &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "9.0.0"},
+			Health:    &client.ClusterHealth{ClusterName: "es9-rbac", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
+			ShardsErr: exitcode.New(exitcode.Auth, "authorization failed on /_cat/shards (HTTP 403)", nil),
+		})
+		if err != nil {
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
+		}
+		if len(rep.Warnings) != 1 || rep.ExitCode != exitcode.OK {
+			t.Fatalf("expected 1 benign warning and ExitCode=0 on green cluster with 403 _cat/shards, got exit=%d warnings=%v", rep.ExitCode, rep.Warnings)
+		}
+	})
+
+	t.Run("unscoped fallback AllocationExplain reports ShardCount=1 instead of cluster-wide health.UnassignedShards", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/_cluster/allocation/explain" {
+				_, _ = w.Write([]byte(`{
+					"index":"payments-000001","shard":0,"primary":false,"current_state":"unassigned","can_allocate":"no",
+					"node_allocation_decisions":[{"node_name":"n1","node_decision":"no","deciders":[{"decider":"same_shard","decision":"NO","explanation":"already allocated"}]}]
+				}`))
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+
+		c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 3 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		rep, err := DiagnoseSnapshot(ctx, c, Snapshot{
+			Info:      &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "9.0.0"},
+			Health:    &client.ClusterHealth{ClusterName: "multi-tenant-es9", Status: "yellow", NumberOfNodes: 1, NumberOfDataNodes: 1, UnassignedShards: 9},
+			ShardsErr: exitcode.New(exitcode.Auth, "authorization failed on /_cat/shards (HTTP 403)", nil),
+		})
+		if err != nil {
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
+		}
+		if len(rep.Findings) != 1 || rep.Findings[0].Code != "SINGLE_NODE_REPLICA" || rep.Findings[0].ShardCount != 1 {
+			t.Fatalf("expected ShardCount=1 for single unscoped explain (not cluster-wide 9), got %+v", rep.Findings)
+		}
+	})
+
+	t.Run("SINGLE_NODE_REPLICA and EXCESS_REPLICAS exclude .system and top_queries-* from PUT Fix when user indices are present", func(t *testing.T) {
+		mkSingleNode := func(idx string) Finding {
+			return TranslateExplain(&client.AllocationExplain{
+				Index: idx, Shard: 0, Primary: false, CurrentState: "unassigned",
+				NodeAllocationDecisions: []client.NodeAllocationDecision{
+					{NodeName: "os1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "same_shard", Decision: "NO", Explanation: "already allocated"}}},
+				},
+			}, 1, 1, []string{idx})
+		}
+		// Put system indices first to verify order independence.
+		mergedSingle := mergeFindings([]Finding{
+			mkSingleNode(".opendistro-ism-config"),
+			mkSingleNode("top_queries-2026.04.19-00123"),
+			mkSingleNode("payments-2026"),
+		})
+		if len(mergedSingle) != 1 || mergedSingle[0].ShardCount != 3 || len(mergedSingle[0].Indices) != 3 {
+			t.Fatalf("expected 1 merged SINGLE_NODE_REPLICA across 3 indices, got %+v", mergedSingle)
+		}
+		fixSingle := mergedSingle[0].Fix
+		if !strings.Contains(fixSingle, "PUT /payments-2026/_settings") ||
+			strings.Contains(fixSingle, "PUT /.opendistro-ism-config") ||
+			strings.Contains(fixSingle, "payments-2026,top_queries-") ||
+			!strings.Contains(fixSingle, ".system") {
+			t.Fatalf("expected SINGLE_NODE_REPLICA Fix to target only payments-2026 while noting .system indices, got %q", fixSingle)
+		}
+
+		// EXCESS_REPLICAS with system index first and user index second.
+		mkExcess := func(idx string) Finding {
+			return TranslateExplain(&client.AllocationExplain{
+				Index: idx, Shard: 0, Primary: false, CurrentState: "unassigned",
+				NodeAllocationDecisions: []client.NodeAllocationDecision{
+					{NodeName: "n1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "same_shard", Decision: "NO"}}},
+					{NodeName: "n2", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "same_shard", Decision: "NO"}}},
+				},
+			}, 2, 1, []string{idx})
+		}
+		mergedExcess := mergeFindings([]Finding{
+			mkExcess(".opendistro-ism-config"),
+			mkExcess("orders-2026"),
+		})
+		if len(mergedExcess) != 1 || !strings.Contains(mergedExcess[0].Fix, "PUT /orders-2026/_settings") ||
+			strings.Contains(mergedExcess[0].Fix, "PUT /.opendistro-ism-config") ||
+			!strings.Contains(mergedExcess[0].Fix, ".system") {
+			t.Fatalf("expected EXCESS_REPLICAS Fix to target only orders-2026 while noting .system index, got %+v", mergedExcess)
+		}
+
+		// System-only affected indices clearly note .system while keeping the settings target.
+		sysOnly := mkSingleNode(".opendistro-ism-config")
+		if !strings.Contains(sysOnly.Fix, ".system") || !strings.Contains(sysOnly.Fix, "PUT /.opendistro-ism-config/_settings") {
+			t.Fatalf("expected system-only SINGLE_NODE_REPLICA Fix to note .system and retain target, got %q", sysOnly.Fix)
+		}
+	})
+}

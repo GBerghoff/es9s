@@ -739,17 +739,27 @@ func (m Model) overlayBottomRightCard(bodyLines []string, title string, cardRows
 	}
 	innerW := min(max(24, maxContentW), max(20, m.width-6))
 
-	var boxLines []string
+	borderStyle := st.Accent
+	if st.Color {
+		borderStyle = st.Accent.Background(st.Masthead1.GetBackground())
+	}
+	boxLines := make([]string, 0, len(cardRows)+2)
 	topBorder := "╭─ " + title + " " + strings.Repeat("─", max(1, innerW-lipgloss.Width(title)-3)) + "╮"
-	boxLines = append(boxLines, st.Accent.Render(render.Truncate(topBorder, innerW+2)))
+	boxLines = append(boxLines, borderStyle.Render(render.Truncate(topBorder, innerW+2)))
 	for _, r := range cardRows {
-		clipped := render.Truncate(r, innerW)
-		pad := max(0, innerW-lipgloss.Width(clipped))
-		rowStr := st.Accent.Render("│") + clipped + strings.Repeat(" ", pad) + st.Accent.Render("│")
+		var inner string
+		if st.Color {
+			inner = renderSurfaceLine(r, innerW, st.Masthead1, true)
+		} else {
+			clipped := render.Truncate(r, innerW)
+			pad := max(0, innerW-lipgloss.Width(clipped))
+			inner = clipped + strings.Repeat(" ", pad)
+		}
+		rowStr := borderStyle.Render("│") + inner + borderStyle.Render("│")
 		boxLines = append(boxLines, rowStr)
 	}
 	botBorder := "╰" + strings.Repeat("─", innerW) + "╯"
-	boxLines = append(boxLines, st.Accent.Render(botBorder))
+	boxLines = append(boxLines, borderStyle.Render(botBorder))
 
 	boxW := innerW + 2
 	boxH := len(boxLines)

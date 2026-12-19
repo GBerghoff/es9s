@@ -120,6 +120,7 @@ type inspectorWrapCacheKey struct {
 	width           int
 	activeMatchLine int
 	hasColor        bool
+	darkBg          bool
 }
 
 type tuiRuntimeCache struct {

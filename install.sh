@@ -5,13 +5,31 @@
 # Optional env vars: VERSION=v0.1.0 (or ES9S_VERSION) INSTALL_DIR="$HOME/.local/bin" (or ES9S_INSTALL_DIR)
 set -eu
 
-REPO="GBerghoff/es9s"
+REPO="${ES9S_GITHUB_REPO:-GBerghoff/es9s}"
+BASE_URL="${ES9S_BASE_URL:-https://github.com/${REPO}}"
+while [ "${BASE_URL%/}" != "$BASE_URL" ]; do
+    BASE_URL="${BASE_URL%/}"
+done
+API_URL="${ES9S_API_URL:-https://api.github.com}"
+while [ "${API_URL%/}" != "$API_URL" ]; do
+    API_URL="${API_URL%/}"
+done
+AUTH_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+
 BINARY="es9s"
 EXPLICIT_INSTALL_DIR="${ES9S_INSTALL_DIR:-${INSTALL_DIR:-}}"
 INSTALL_DIR="${EXPLICIT_INSTALL_DIR:-/usr/local/bin}"
 case "$INSTALL_DIR" in
-    "~/"*) INSTALL_DIR="${HOME}/${INSTALL_DIR#\~/}" ;;
-    "~")   INSTALL_DIR="${HOME}" ;;
+    "~/"*|"~")
+        if [ -z "${HOME:-}" ]; then
+            echo "Cannot expand '~' in INSTALL_DIR (${INSTALL_DIR}): HOME is not set." >&2
+            exit 1
+        fi
+        case "$INSTALL_DIR" in
+            "~/"*) INSTALL_DIR="${HOME%/}/${INSTALL_DIR#\~/}" ;;
+            "~")   INSTALL_DIR="${HOME}" ;;
+        esac
+        ;;
 esac
 while [ "$INSTALL_DIR" != "/" ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
     INSTALL_DIR="${INSTALL_DIR%/}"
@@ -44,9 +62,70 @@ if [ "$GOOS" = "darwin" ] && [ "$GOARCH" = "amd64" ]; then
     fi
 fi
 
-VERSION="${ES9S_VERSION:-${VERSION:-}}"
+json_extract() {
+    awk -v mode="$1" -v target="${2:-}" '
+    BEGIN { depth = 0; key = ""; expect_val = 0; last_str = "" }
+    {
+        s = $0
+        while (length(s) > 0) {
+            if (match(s, /^"([^"\\]|\\.)*"/)) {
+                tok = substr(s, 2, RLENGTH - 2)
+                s = substr(s, RLENGTH + 1)
+                if (expect_val) {
+                    if (mode == "tag" && depth == 1 && key == "tag_name") {
+                        print tok
+                        exit
+                    }
+                    if (mode == "asset" && depth == 2) {
+                        if (key == "name") cur_name[depth] = tok
+                        else if (key == "url") cur_url[depth] = tok
+                    }
+                    expect_val = 0
+                    key = ""
+                } else {
+                    last_str = tok
+                }
+            } else if (match(s, /^[^"{}:,\[\]]+/)) {
+                s = substr(s, RLENGTH + 1)
+            } else {
+                ch = substr(s, 1, 1)
+                s = substr(s, 2)
+                if (ch == "{") {
+                    depth++
+                    cur_name[depth] = ""
+                    cur_url[depth] = ""
+                    expect_val = 0
+                    key = ""
+                    last_str = ""
+                } else if (ch == "}") {
+                    if (mode == "asset" && depth == 2 && cur_name[depth] == target && cur_url[depth] != "") {
+                        print cur_url[depth]
+                        exit
+                    }
+                    cur_name[depth] = ""
+                    cur_url[depth] = ""
+                    if (depth > 0) depth--
+                    expect_val = 0
+                    key = ""
+                    last_str = ""
+                } else if (ch == ":") {
+                    key = last_str
+                    expect_val = 1
+                    last_str = ""
+                } else {
+                    expect_val = 0
+                    key = ""
+                    last_str = ""
+                }
+            }
+        }
+    }'
+}
+
+RAW_VERSION="${ES9S_VERSION:-${VERSION:-}}"
+VERSION="$RAW_VERSION"
 if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
-    EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+    EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "${BASE_URL}/releases/latest" 2>/dev/null || true)"
     case "$EFFECTIVE_URL" in
         */releases/tag/*)
             VERSION="${EFFECTIVE_URL##*/releases/tag/}"
@@ -56,19 +135,40 @@ if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
             VERSION=""
             ;;
     esac
+    if [ -z "$VERSION" ] && [ -n "$AUTH_TOKEN" ]; then
+        LATEST_JSON="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${AUTH_TOKEN}" \
+            "${API_URL}/repos/${REPO}/releases/latest" 2>/dev/null || true)"
+        if [ -n "$LATEST_JSON" ]; then
+            VERSION="$(printf '%s\n' "$LATEST_JSON" | json_extract tag)"
+        fi
+    fi
 fi
-VER_NO_V="${VERSION#v}"
-if [ -z "$VER_NO_V" ] || [ "$VER_NO_V" = "latest" ]; then
-    echo "Failed to resolve latest ${BINARY} release tag (set VERSION=vX.Y.Z to install a specific tag)." >&2
+
+VERSION="${VERSION#[vV]}"
+if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
+    if [ -n "$RAW_VERSION" ] && [ "$RAW_VERSION" != "latest" ]; then
+        echo "Invalid ${BINARY} version '${RAW_VERSION}' (expected e.g. v0.1.0)." >&2
+    else
+        echo "Failed to resolve latest ${BINARY} release tag (set VERSION=vX.Y.Z to install a specific tag)." >&2
+    fi
     exit 1
 fi
+case "$VERSION" in
+    *[!0-9A-Za-z._+-]*)
+        echo "Invalid ${BINARY} version '${RAW_VERSION:-$VERSION}'." >&2
+        exit 1
+        ;;
+esac
+VER_NO_V="$VERSION"
 VERSION="v${VER_NO_V}"
 
 ARCHIVE_NAME="${BINARY}_${VER_NO_V}_${GOOS}_${GOARCH}.tar.gz"
-BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+DOWNLOAD_URL="${BASE_URL}/releases/download/${VERSION}"
 
 WORK_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t es9s.XXXXXX)"
-TMP_BIN="${INSTALL_DIR}/.${BINARY}.tmp.$$"
+TMP_BIN=""
 USED_SUDO=0
 
 cleanup() {
@@ -85,8 +185,32 @@ trap 'cleanup' EXIT
 trap 'trap - EXIT; cleanup; exit 1' INT TERM HUP
 
 echo "Downloading ${BINARY} ${VERSION} (${GOOS}/${GOARCH})..."
-curl -fsSL "${BASE_URL}/${ARCHIVE_NAME}" -o "${WORK_DIR}/${ARCHIVE_NAME}"
-curl -fsSL "${BASE_URL}/checksums.txt" -o "${WORK_DIR}/checksums.txt"
+if [ -n "$AUTH_TOKEN" ]; then
+    if ! curl -fsSL "${DOWNLOAD_URL}/${ARCHIVE_NAME}" -o "${WORK_DIR}/${ARCHIVE_NAME}" 2>/dev/null \
+        || ! curl -fsSL "${DOWNLOAD_URL}/checksums.txt" -o "${WORK_DIR}/checksums.txt" 2>/dev/null; then
+        RELEASE_JSON="$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${AUTH_TOKEN}" \
+            "${API_URL}/repos/${REPO}/releases/tags/${VERSION}")"
+        ARCHIVE_ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | json_extract asset "$ARCHIVE_NAME")"
+        CHECKSUMS_ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | json_extract asset "checksums.txt")"
+        if [ -z "$ARCHIVE_ASSET_URL" ] || [ -z "$CHECKSUMS_ASSET_URL" ]; then
+            echo "Release assets (${ARCHIVE_NAME}, checksums.txt) not found in ${REPO} ${VERSION}." >&2
+            exit 1
+        fi
+        curl -fsSL \
+            -H "Accept: application/octet-stream" \
+            -H "Authorization: Bearer ${AUTH_TOKEN}" \
+            "$ARCHIVE_ASSET_URL" -o "${WORK_DIR}/${ARCHIVE_NAME}"
+        curl -fsSL \
+            -H "Accept: application/octet-stream" \
+            -H "Authorization: Bearer ${AUTH_TOKEN}" \
+            "$CHECKSUMS_ASSET_URL" -o "${WORK_DIR}/checksums.txt"
+    fi
+else
+    curl -fsSL "${DOWNLOAD_URL}/${ARCHIVE_NAME}" -o "${WORK_DIR}/${ARCHIVE_NAME}"
+    curl -fsSL "${DOWNLOAD_URL}/checksums.txt" -o "${WORK_DIR}/checksums.txt"
+fi
 
 EXPECTED="$(awk -v f="${ARCHIVE_NAME}" '{
     sub(/\r$/, "")
@@ -122,13 +246,14 @@ if [ "$GOOS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
 fi
 
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
-if [ ! -w "$INSTALL_DIR" ] && [ -z "$EXPLICIT_INSTALL_DIR" ] && [ ! -t 0 ] && [ ! -r /dev/tty ]; then
-    if ! (command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null); then
-        INSTALL_DIR="${HOME}/.local/bin"
-        TMP_BIN="${INSTALL_DIR}/.${BINARY}.tmp.$$"
+if [ ! -w "$INSTALL_DIR" ] && [ -z "$EXPLICIT_INSTALL_DIR" ] && [ -n "${HOME:-}" ]; then
+    if ! command -v sudo >/dev/null 2>&1 || { [ ! -t 0 ] && ! ( : </dev/tty ) 2>/dev/null && ! sudo -n true 2>/dev/null; }; then
+        INSTALL_DIR="${HOME%/}/.local/bin"
         mkdir -p "$INSTALL_DIR"
     fi
 fi
+TMP_BIN="${INSTALL_DIR}/.${BINARY}.tmp.$$"
+
 if [ -w "$INSTALL_DIR" ]; then
     cp "${WORK_DIR}/${BINARY}" "$TMP_BIN"
     chmod 0755 "$TMP_BIN"
@@ -136,7 +261,7 @@ if [ -w "$INSTALL_DIR" ]; then
     if [ "$GOOS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
         xattr -d com.apple.quarantine "${INSTALL_DIR}/${BINARY}" 2>/dev/null || true
     fi
-elif command -v sudo >/dev/null 2>&1; then
+elif command -v sudo >/dev/null 2>&1 && { [ -t 0 ] || ( : </dev/tty ) 2>/dev/null || sudo -n true 2>/dev/null; }; then
     echo "Installing to ${INSTALL_DIR} (requires sudo)..."
     USED_SUDO=1
     sudo mkdir -p "$INSTALL_DIR"
@@ -147,7 +272,7 @@ elif command -v sudo >/dev/null 2>&1; then
         sudo xattr -d com.apple.quarantine "${INSTALL_DIR}/${BINARY}" 2>/dev/null || true
     fi
 else
-    echo "Cannot write to ${INSTALL_DIR} and sudo is not installed." >&2
+    echo "Cannot write to ${INSTALL_DIR} (no writable directory or interactive sudo available)." >&2
     echo "Re-run with: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | INSTALL_DIR=\"\$HOME/.local/bin\" sh" >&2
     exit 1
 fi

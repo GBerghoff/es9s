@@ -23,10 +23,10 @@ Read-only-by-default CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Mutatin
 | `es9s aliases [pattern] --text` | Resolve read/write aliases and `is_write_index` targets (`--write-only`) |
 | `es9s inspect <target> --text` | Index summary, aliases, root `dynamic`/`_source` options, flattened `--mappings` (analyzers, normalizers, subfields, `index=false`, vector dims), `--settings` (including `default_pipeline`), and vector-compacted `--sample N` docs (`--sample 0` skips search; `--raw` keeps full vectors) |
 | `es9s diff <left> <right> --text` | Compare mappings, subfields, analyzers, root options, and settings across indices, profiles (`staging:idx prod:idx`), or `--left-url` / `--right-url` (`--exit-zero` suppresses exit `1` on drift) |
-| `es9s query [target] --text` | Search via Lucene (`-q`), JSON DSL (`-d`, `@file`, `-`), Elasticsearch `--esql`, or OpenSearch `--ppl` (`--size`, `--sort`, `--fields`, `--raw`) |
+| `es9s query <target> --text` | Search `<target>` via Lucene (`-q`) or JSON DSL (`-d`, `@file`, `-`; pass `*` for all indices), or run `es9s query --esql` / `--ppl` (`--size`, `--sort`, `--fields`, `--raw`) |
 | `es9s snapshots [repo] --text` | Snapshot repositories, SLM status/policies, uncovered user indices, and shard failure details (`--failed`, `--limit`) |
 | `es9s shards [index] --text` / `explain [index] --text` | Shard routing states (`--unassigned`) and pruned allocation explain deciders |
 | `es9s nodes [node] --text` / `tasks --text` | Node metrics, `--thread-pools` (`--active`), `--hot-threads`, and running cluster tasks (`--action`) |
-| `es9s req <METHOD> <PATH> [-d ...] [-c]` | Read-safe raw REST call for endpoints without a dedicated subcommand (`/_analyze`, `/_ingest/pipeline`, `/_cluster/settings`, `/_search` aggregations) |
+| `es9s req <METHOD> <PATH> [-d ...] [-c]` | Read-safe raw REST call (compact 1-line JSON when piped; `-c` also collapses `>32`-float vectors) for `/_analyze`, `/_ingest/pipeline`, `/_cluster/settings`, `/_search` aggs |
 
 Exit codes: `0` OK/green, `1` warning/yellow/drift, `2` critical/red/5xx, `3` connection/TLS, `4` auth, `5` 4xx or write blocked. Do not pass `--allow-write` without explicit user approval.

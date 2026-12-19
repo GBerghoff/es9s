@@ -1268,7 +1268,7 @@ func (c *Client) IndexOperationalStates(ctx context.Context, flavor Flavor) (*In
 	}
 
 	for idxName, polID := range ismPolicies {
-		if strings.HasPrefix(idxName, ".") {
+		if strings.HasPrefix(idxName, ".") || IsSystemIndex(idxName) {
 			continue
 		}
 		rc, exists := rolloverByIdx[idxName]
@@ -1356,7 +1356,7 @@ func collectAuthorizedNonDotIndices(catIdx []IndexInfo) []string {
 	out := make([]string, 0, min(len(catIdx), maxScopedFallbackIndices+1))
 	for _, info := range catIdx {
 		name := strings.TrimSpace(info.Index)
-		if name == "" || strings.HasPrefix(name, ".") {
+		if name == "" || strings.HasPrefix(name, ".") || IsSystemIndex(name) {
 			continue
 		}
 		if _, dup := seen[name]; dup {
@@ -1504,7 +1504,7 @@ func (c *Client) parseIndexOperationalSettings(
 			snap.ImmutableIndices[cleanIdx] = true
 		}
 
-		if strings.HasPrefix(cleanIdx, ".") {
+		if strings.HasPrefix(cleanIdx, ".") || IsSystemIndex(cleanIdx) {
 			continue
 		}
 

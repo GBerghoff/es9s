@@ -143,6 +143,13 @@ func writeNonEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
 				return werr
 			}
 			var outBuf bytes.Buffer
+			if !rt.jsonFlag {
+				if cerr := json.Compact(&outBuf, trimmed); cerr == nil {
+					outBuf.WriteByte('\n')
+					_, werr := rt.output().Write(redact.EscapeJSONControls(outBuf.Bytes()))
+					return werr
+				}
+			}
 			if ierr := json.Indent(&outBuf, trimmed, "", "  "); ierr == nil {
 				outBuf.WriteByte('\n')
 				_, werr := rt.output().Write(redact.EscapeJSONControls(outBuf.Bytes()))

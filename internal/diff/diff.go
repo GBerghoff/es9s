@@ -168,16 +168,79 @@ func ResolveSides(
 	globalOv config.Overrides,
 	leftIn, rightIn SideInput,
 ) (ResolvedSide, ResolvedSide, error) {
-	leftSide, err := ResolveSide(file, env, globalOv, leftIn)
+	if env == nil {
+		env = func(string) string { return "" }
+	}
+	effectiveOv, err := preparePairOverrides(file, env, globalOv, leftIn, rightIn)
 	if err != nil {
 		return ResolvedSide{}, ResolvedSide{}, err
 	}
-	rightSide, err := ResolveSide(file, env, globalOv, rightIn)
+	leftSide, err := ResolveSide(file, env, effectiveOv, leftIn)
+	if err != nil {
+		return ResolvedSide{}, ResolvedSide{}, err
+	}
+	rightSide, err := ResolveSide(file, env, effectiveOv, rightIn)
 	if err != nil {
 		return ResolvedSide{}, ResolvedSide{}, err
 	}
 	leftSide.Label, rightSide.Label = formatPairLabels(leftSide, rightSide)
 	return leftSide, rightSide, nil
+}
+
+func hasExplicitCLICredentials(ov config.Overrides) bool {
+	return ov.UserSet || ov.PasswordSet || ov.APIKeySet || ov.BearerSet || ov.AWSSigV4Set
+}
+
+func preparePairOverrides(
+	file *config.File,
+	env func(string) string,
+	globalOv config.Overrides,
+	leftIn, rightIn SideInput,
+) (config.Overrides, error) {
+	leftProf, _, _, err := parseTargetSpec(file, firstNonEmptyStr(leftIn.SideName, "target"), leftIn.RawTarget, leftIn.ProfileFlag, leftIn.CCS)
+	if err != nil {
+		return config.Overrides{}, err
+	}
+	rightProf, _, _, err := parseTargetSpec(file, firstNonEmptyStr(rightIn.SideName, "target"), rightIn.RawTarget, rightIn.ProfileFlag, rightIn.CCS)
+	if err != nil {
+		return config.Overrides{}, err
+	}
+
+	leftURL := strings.TrimSpace(leftIn.URLFlag)
+	rightURL := strings.TrimSpace(rightIn.URLFlag)
+	if leftURL == "" || rightURL == "" {
+		return globalOv, nil
+	}
+	if _, hasExplicit := explicitGlobalOrigin(env, globalOv); hasExplicit {
+		return globalOv, nil
+	}
+
+	leftOrig, hasLeftOrig := parseOriginURL(leftURL)
+	rightOrig, hasRightOrig := parseOriginURL(rightURL)
+	if !hasLeftOrig || !hasRightOrig {
+		return globalOv, nil
+	}
+
+	if strings.EqualFold(leftOrig, rightOrig) {
+		explicitProf := firstNonEmptyStr(globalOv.Profile, env("ES9S_PROFILE"))
+		if explicitProf != "" && !hasExplicitCLICredentials(globalOv) {
+			if profOrig, ok := lookupProfileOrigin(file, explicitProf); !ok || !strings.EqualFold(profOrig, leftOrig) {
+				return globalOv, nil
+			}
+		}
+		ov := globalOv
+		ov.URL = leftOrig
+		return ov, nil
+	}
+
+	if leftProf == "" && rightProf == "" && hasExplicitCLICredentials(globalOv) {
+		return config.Overrides{}, exitcode.New(
+			exitcode.BadRequest,
+			"ambiguous CLI credentials with cross-origin --left-url and --right-url: use saved profiles ('es9s profile add') or pass --url matching the authenticated side",
+			nil,
+		)
+	}
+	return globalOv, nil
 }
 
 // ResolveSide resolves one comparison side (left or right) via config.Resolve.

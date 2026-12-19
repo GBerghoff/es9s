@@ -9,12 +9,11 @@ import (
 	"github.com/GBerghoff/es9s/internal/redact"
 )
 
-// ANSI 256 color tokens tuned for calm slate chrome and high-salience anomalies.
+// ANSI 256 color tokens tuned for calm dark slate chrome and WCAG AA contrast.
 const (
-	ColorPrimary   = "110" // Steel blue: primary brand palette token
-	ColorSecondary = "243" // Slate gray: column headers, muted metadata
+	ColorSecondary = "246" // Slate gray (#949494): column headers, muted metadata (>= 4.5:1 on dark surfaces)
 	ColorPass      = "42"  // Emerald green: healthy status, string literals
-	ColorFail      = "196" // Crimson red: critical errors, red cluster status, unassigned primaries
+	ColorFail      = "203" // Coral red (#ff5f5f): critical errors, unassigned primaries (5.4:1 on dark surfaces)
 	ColorWarn      = "214" // Amber: warnings, yellow status, unassigned replicas, watermarks
 	ColorValue     = "252" // Crisp off-white: primary table values
 	ColorDivider   = "237" // Hairline gray: subtle pane dividers
@@ -28,9 +27,10 @@ const (
 	ColorBgSelect  = "237" // Active row / active tab surface
 )
 
-// Styles holds themed Lipgloss v2 styles with optional color disabling.
+// Styles holds themed Lipgloss v2 styles with optional color disabling and dark/light adaptation.
 type Styles struct {
 	Color       bool
+	DarkBg      bool
 	Title       lipgloss.Style
 	Section     lipgloss.Style
 	Key         lipgloss.Style
@@ -58,12 +58,18 @@ type Styles struct {
 	FooterBar   lipgloss.Style
 }
 
-// NewStyles constructs a Styles palette. When color is false, no ANSI escapes are emitted.
+// NewStyles constructs a dark-background Styles palette. When color is false, no ANSI escapes are emitted.
 func NewStyles(color bool) Styles {
+	return NewStylesWithBg(color, true)
+}
+
+// NewStylesWithBg constructs a WCAG AA dark or light Styles palette. When color is false, no ANSI escapes are emitted.
+func NewStylesWithBg(color, darkBg bool) Styles {
 	if !color {
 		plain := lipgloss.NewStyle()
 		return Styles{
 			Color:       false,
+			DarkBg:      darkBg,
 			Title:       plain,
 			Section:     plain,
 			Key:         plain,
@@ -91,8 +97,43 @@ func NewStyles(color bool) Styles {
 		}
 	}
 
+	if !darkBg {
+		return Styles{
+			Color:   true,
+			DarkBg:  false,
+			Title:   lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("233")),
+			Section: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("240")),
+			Key:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("25")),
+			Value:   lipgloss.NewStyle().Foreground(lipgloss.Color("235")),
+			Dim:     lipgloss.NewStyle().Foreground(lipgloss.Color("240")),
+			Divider: lipgloss.NewStyle().Foreground(lipgloss.Color("251")),
+			Pass:    lipgloss.NewStyle().Foreground(lipgloss.Color("28")),
+			Warn:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("130")),
+			Fail:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("160")),
+			Accent:  lipgloss.NewStyle().Foreground(lipgloss.Color("25")),
+			Bool:    lipgloss.NewStyle().Foreground(lipgloss.Color("130")),
+
+			BadgeGreen:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("28")),
+			BadgeYellow: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("214")).Padding(0, 1),
+			BadgeRed:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("160")).Padding(0, 1),
+			BadgeRO:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("25")).Background(lipgloss.Color("189")).Padding(0, 1),
+			BadgeRW:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("214")).Padding(0, 1),
+
+			SelectedRow: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("233")).Background(lipgloss.Color("189")),
+			TabActive:   lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("233")).Background(lipgloss.Color("189")).Padding(0, 1),
+			TabInactive: lipgloss.NewStyle().Foreground(lipgloss.Color("240")),
+
+			Masthead1:   lipgloss.NewStyle().Background(lipgloss.Color("254")).Foreground(lipgloss.Color("235")),
+			Masthead1RW: lipgloss.NewStyle().Background(lipgloss.Color("224")).Foreground(lipgloss.Color("52")),
+			Masthead2:   lipgloss.NewStyle().Background(lipgloss.Color("255")).Foreground(lipgloss.Color("235")),
+			BandHeader:  lipgloss.NewStyle().Bold(true).Background(lipgloss.Color("253")).Foreground(lipgloss.Color("235")),
+			FooterBar:   lipgloss.NewStyle().Background(lipgloss.Color("254")).Foreground(lipgloss.Color("235")),
+		}
+	}
+
 	return Styles{
 		Color:   true,
+		DarkBg:  true,
 		Title:   lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")),
 		Section: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorSecondary)),
 		Key:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorAccent)),
@@ -107,7 +148,7 @@ func NewStyles(color bool) Styles {
 
 		BadgeGreen:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorPass)),
 		BadgeYellow: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color(ColorWarn)).Padding(0, 1),
-		BadgeRed:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15")).Background(lipgloss.Color(ColorFail)).Padding(0, 1),
+		BadgeRed:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("160")).Padding(0, 1),
 		BadgeRO:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(ColorAccent)).Background(lipgloss.Color(ColorBgSelect)).Padding(0, 1),
 		BadgeRW:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color(ColorWarn)).Padding(0, 1),
 

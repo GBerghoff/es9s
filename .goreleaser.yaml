@@ -73,7 +73,7 @@ homebrew_casks:
       name: homebrew-tap
       branch: main
       token: '{{ index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}'
-    homepage: "https://github.com/GBerghoff/es9s"
+    homepage: "https://es9s.dev"
     description: "Terminal UI and diagnostic CLI for Elasticsearch and OpenSearch"
     hooks:
       post:

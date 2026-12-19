@@ -99,6 +99,7 @@ type Model struct {
 
 	cmdEditor        LineEditor
 	paletteSel       int
+	popupSel         int
 	filterEditor     LineEditor
 	filterRevert     string
 	textSearchEditor LineEditor
@@ -227,8 +228,11 @@ func NewModel(c *client.Client, st ui.Styles, opts ...Options) Model {
 	}
 }
 
-// Init schedules initial cluster polling and periodic refresh ticks.
+// Init schedules initial cluster polling, periodic refresh ticks, and terminal background color detection.
 func (m Model) Init() tea.Cmd {
+	if m.styles.Color {
+		return tea.Batch(m.fetchClusterCmd(m.fetchSeq), scheduleTickCmd(), tea.RequestBackgroundColor)
+	}
 	return tea.Batch(m.fetchClusterCmd(m.fetchSeq), scheduleTickCmd())
 }
 
@@ -272,6 +276,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = max(1, msg.Height)
 		m.syncTableSelection(m.activeView)
 		return m, nil
+
+	case tea.BackgroundColorMsg:
+		return m.handleBackgroundColor(msg.IsDark())
 
 	case tickMsg:
 		if m.shouldPauseAutoRefresh() {
@@ -317,6 +324,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, nil
+}
+
+func (m Model) handleBackgroundColor(isDark bool) (tea.Model, tea.Cmd) {
+	m.styles = ui.NewStylesWithBg(m.styles.Color, isDark)
+	if rc := m.activeRuntimeCache(); rc != nil {
+		rc.mu.Lock()
+		rc.inspWrapValid = false
+		rc.queryWrapValid = false
+		rc.mu.Unlock()
+	}
+	cmd := m.restyleInspectorForTheme()
+	m.restyleQueryOutputForTheme()
+	return m, cmd
 }
 
 func (m Model) shouldPauseAutoRefresh() bool {
@@ -681,6 +701,7 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case ks == "y":
 		m.overlay = OverlayYank
+		m.popupSel = 0
 		return m, nil
 	case ks == "r":
 		if m.inspectorOpen {
@@ -944,18 +965,48 @@ func (m Model) handleHelpOverlayKey(msg tea.KeyPressMsg) Model {
 }
 
 func (m Model) handleYankOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if msg.Key().Code == tea.KeyEscape || msg.String() == "q" {
+	k := msg.Key()
+	ks := msg.String()
+	if k.Code == tea.KeyEscape || ks == "q" {
 		m.overlay = OverlayNone
+		return m, nil
+	}
+	opts := m.buildYankOptions()
+	if k.Code == tea.KeyEnter {
+		if len(opts) > 0 {
+			sel := min(max(0, m.popupSel), len(opts)-1)
+			cmd := m.executeYank(opts[sel])
+			return m, cmd
+		}
+		m.overlay = OverlayNone
+		return m, nil
+	}
+	if k.Code == tea.KeyDown {
+		if m.popupSel < len(opts)-1 {
+			m.popupSel++
+		}
+		return m, nil
+	}
+	if k.Code == tea.KeyUp || ks == "k" {
+		if m.popupSel > 0 {
+			m.popupSel--
+		}
 		return m, nil
 	}
 	txt := printableText(msg)
 	if len(txt) == 1 {
 		r := []rune(txt)[0]
-		for _, opt := range m.buildYankOptions() {
+		for _, opt := range opts {
 			if opt.Key == r {
 				cmd := m.executeYank(opt)
 				return m, cmd
 			}
+		}
+		if r == 'j' {
+			if m.popupSel < len(opts)-1 {
+				m.popupSel++
+			}
+			return m, nil
 		}
 		m.overlay = OverlayNone
 		m.setTimedStatus(fmt.Sprintf("No '%c' yank option in this view", r), 2500*time.Millisecond)
@@ -965,41 +1016,77 @@ func (m Model) handleYankOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) handleSortOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if msg.Key().Code == tea.KeyEscape || msg.String() == "q" {
+func (m Model) applySortChoice(opt SortOption) (tea.Model, tea.Cmd) {
+	ts, ok := m.tableStates[m.activeView]
+	if !ok {
 		m.overlay = OverlayNone
+		return m, nil
+	}
+	if ts.SortCol == opt.Col {
+		ts.SortDesc = !ts.SortDesc
+	} else {
+		ts.SortCol = opt.Col
+		ts.SortDesc = opt.DefaultDesc
+	}
+	ts.Selected = 0
+	ts.Offset = 0
+	ts.SelectedKey = ""
+	m.tableStates[m.activeView] = ts
+	m.syncTableSelection(m.activeView)
+	m.overlay = OverlayNone
+	return m, m.syncInspectorForSelection(false)
+}
+
+func (m Model) reverseActiveSort() (tea.Model, tea.Cmd) {
+	ts, ok := m.tableStates[m.activeView]
+	if !ok {
+		m.overlay = OverlayNone
+		return m, nil
+	}
+	ts.SortDesc = !ts.SortDesc
+	m.tableStates[m.activeView] = ts
+	m.syncTableSelection(m.activeView)
+	m.overlay = OverlayNone
+	return m, m.syncInspectorForSelection(false)
+}
+
+func (m Model) handleSortOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.Key()
+	ks := msg.String()
+	if k.Code == tea.KeyEscape || ks == "q" {
+		m.overlay = OverlayNone
+		return m, nil
+	}
+	opts := m.buildSortOptions()
+	totalRows := len(opts) + 1
+	if k.Code == tea.KeyEnter {
+		sel := min(max(0, m.popupSel), totalRows-1)
+		if sel < len(opts) {
+			return m.applySortChoice(opts[sel])
+		}
+		return m.reverseActiveSort()
+	}
+	if k.Code == tea.KeyDown || ks == "j" {
+		if m.popupSel < totalRows-1 {
+			m.popupSel++
+		}
+		return m, nil
+	}
+	if k.Code == tea.KeyUp || ks == "k" {
+		if m.popupSel > 0 {
+			m.popupSel--
+		}
 		return m, nil
 	}
 	txt := printableText(msg)
 	if len(txt) == 1 {
 		r := []rune(txt)[0]
-		ts, ok := m.tableStates[m.activeView]
-		if !ok {
-			m.overlay = OverlayNone
-			return m, nil
-		}
 		if r == 'R' {
-			ts.SortDesc = !ts.SortDesc
-			m.tableStates[m.activeView] = ts
-			m.syncTableSelection(m.activeView)
-			m.overlay = OverlayNone
-			return m, m.syncInspectorForSelection(false)
+			return m.reverseActiveSort()
 		}
-		for _, opt := range m.buildSortOptions() {
+		for _, opt := range opts {
 			if opt.Key == r {
-				if ts.SortCol == opt.Col {
-					ts.SortDesc = !ts.SortDesc
-				} else {
-					ts.SortCol = opt.Col
-					ts.SortDesc = opt.DefaultDesc
-				}
-				ts.Selected = 0
-				ts.Offset = 0
-				ts.SelectedKey = ""
-				m.tableStates[m.activeView] = ts
-				m.syncTableSelection(m.activeView)
-				m.overlay = OverlayNone
-				return m, m.syncInspectorForSelection(false)
+				return m.applySortChoice(opt)
 			}
 		}
 	}
@@ -1251,6 +1338,7 @@ func (m Model) handleViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "s", "S":
 		if len(m.buildSortOptions()) > 0 {
 			m.overlay = OverlaySort
+			m.popupSel = 0
 		}
 		return m, nil
 	case "o":

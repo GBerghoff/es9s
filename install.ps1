@@ -1,21 +1,43 @@
 # es9s Windows installer
 # Usage: irm https://raw.githubusercontent.com/GBerghoff/es9s/main/install.ps1 | iex
-# Optional env vars: $env:ES9S_VERSION = "v0.1.0"; $env:ES9S_INSTALL_DIR = "$HOME\.local\bin"
+# Optional env vars: $env:ES9S_VERSION = "v0.1.0"; $env:ES9S_INSTALL_DIR = "$HOME\.local\bin"; $env:ES9S_NO_MODIFY_PATH = "1"
 & {
     $ErrorActionPreference = "Stop"
     $ProgressPreference = "SilentlyContinue"
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $Repo = "GBerghoff/es9s"
+    $Repo = if ($env:ES9S_GITHUB_REPO -and $env:ES9S_GITHUB_REPO.Trim()) { $env:ES9S_GITHUB_REPO.Trim() } else { "GBerghoff/es9s" }
+    $BaseUrl = if ($env:ES9S_BASE_URL -and $env:ES9S_BASE_URL.Trim()) { $env:ES9S_BASE_URL.Trim().TrimEnd('/') } else { "https://github.com/$Repo" }
+    $ApiBaseUrl = if ($env:ES9S_API_URL -and $env:ES9S_API_URL.Trim()) { $env:ES9S_API_URL.Trim().TrimEnd('/') } else { "https://api.github.com" }
+    $AuthToken = if ($env:GITHUB_TOKEN -and $env:GITHUB_TOKEN.Trim()) { $env:GITHUB_TOKEN.Trim() } elseif ($env:GH_TOKEN -and $env:GH_TOKEN.Trim()) { $env:GH_TOKEN.Trim() } else { "" }
+
     $Binary = "es9s.exe"
-    $Version = if ($env:ES9S_VERSION) { $env:ES9S_VERSION.Trim() } elseif ($env:VERSION) { $env:VERSION.Trim() } else { "" }
-    $InstallDir = if ($env:ES9S_INSTALL_DIR) { $env:ES9S_INSTALL_DIR.Trim() } else { Join-Path $env:LOCALAPPDATA "es9s\bin" }
+    $RawVersion = if ($env:ES9S_VERSION) { $env:ES9S_VERSION.Trim() } elseif ($env:VERSION) { $env:VERSION.Trim() } else { "" }
+    $Version = $RawVersion
+
+    $rawInstallDir = if ($env:ES9S_INSTALL_DIR -and $env:ES9S_INSTALL_DIR.Trim()) {
+        $env:ES9S_INSTALL_DIR
+    } elseif ($env:INSTALL_DIR -and $env:INSTALL_DIR.Trim()) {
+        $env:INSTALL_DIR
+    } elseif ($env:LOCALAPPDATA) {
+        Join-Path $env:LOCALAPPDATA "es9s\bin"
+    } elseif ($HOME) {
+        Join-Path $HOME ".local\bin"
+    } else {
+        throw "Cannot determine default install directory: set `$env:ES9S_INSTALL_DIR."
+    }
+    $InstallDir = $rawInstallDir.Trim().Trim('"').Trim()
     if ($InstallDir -eq "~") {
+        if (-not $HOME) { throw "Cannot expand '~' in install directory: `$HOME is not set." }
         $InstallDir = $HOME
     } elseif ($InstallDir.StartsWith("~\") -or $InstallDir.StartsWith("~/")) {
+        if (-not $HOME) { throw "Cannot expand '~' in install directory: `$HOME is not set." }
         $InstallDir = Join-Path $HOME $InstallDir.Substring(2)
     }
-    $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    if ($InstallDir.Length -gt 3 -or $InstallDir -notmatch '^[A-Za-z]:\\$') {
+        $InstallDir = $InstallDir.TrimEnd('\', '/')
+    }
 
     $archEnv = [Environment]::GetEnvironmentVariable("PROCESSOR_ARCHITECTURE", [EnvironmentVariableTarget]::Machine)
     if (-not $archEnv) {
@@ -28,10 +50,11 @@
     }
 
     if (-not $Version -or $Version -eq "latest") {
-        # Resolve latest tag via HTTP 302 redirect on github.com to avoid 60/hr api.github.com rate limits.
-        $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+        # Resolve latest tag via HTTP 302 redirect to avoid 60/hr api.github.com rate limits.
+        $req = [System.Net.HttpWebRequest]::Create("$BaseUrl/releases/latest")
         $req.AllowAutoRedirect = $false
         $req.UserAgent = "es9s-installer"
+        $resp = $null
         try {
             $resp = $req.GetResponse()
         } catch [System.Net.WebException] {
@@ -46,29 +69,32 @@
         } elseif ($resp) {
             $resp.Close()
         }
-        if (-not $Version -or $Version -eq "latest") {
-            $tok = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } elseif ($env:GH_TOKEN) { $env:GH_TOKEN } else { "" }
-            if ($tok) {
-                $headers = @{
-                    "User-Agent"    = "es9s-installer"
-                    "Authorization" = "Bearer $tok"
-                }
-                try {
-                    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
-                    $Version = $release.tag_name
-                } catch {
-                }
+        if ((-not $Version -or $Version -eq "latest") -and $AuthToken) {
+            $headers = @{
+                "User-Agent"    = "es9s-installer"
+                "Accept"        = "application/vnd.github+json"
+                "Authorization" = "Bearer $AuthToken"
+            }
+            try {
+                $release = Invoke-RestMethod -Uri "$ApiBaseUrl/repos/$Repo/releases/latest" -Headers $headers
+                $Version = $release.tag_name
+            } catch {
             }
         }
     }
-    if (-not $Version -or $Version -eq "latest") {
+
+    $Version = $Version -replace '^[vV]', ''
+    if (-not $Version -or $Version -eq 'latest' -or $Version -notmatch '^[0-9A-Za-z._+-]+$') {
+        if ($RawVersion -and $RawVersion -ne 'latest') {
+            throw "Invalid es9s version '$RawVersion' (expected e.g. v0.1.0)."
+        }
         throw "Failed to resolve latest es9s release tag (set `$env:ES9S_VERSION to install a specific tag)."
     }
 
-    $VerNoV = $Version.TrimStart('v')
-    $Version = "v$VerNoV"
+    $VerNoV = $Version
+    $Tag = "v$VerNoV"
     $ArchiveName = "es9s_${VerNoV}_windows_${Arch}.zip"
-    $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
+    $DownloadBaseUrl = "$BaseUrl/releases/download/$Tag"
 
     $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("es9s-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
@@ -77,9 +103,95 @@
         $ArchivePath = Join-Path $TempDir $ArchiveName
         $ChecksumsPath = Join-Path $TempDir "checksums.txt"
 
-        Write-Host "Downloading es9s $Version (windows/$Arch)..."
-        Invoke-WebRequest -Uri "$BaseUrl/$ArchiveName" -OutFile $ArchivePath -UseBasicParsing
-        Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile $ChecksumsPath -UseBasicParsing
+        Write-Host "Downloading es9s $Tag (windows/$Arch)..."
+        $downloaded = $false
+        try {
+            Invoke-WebRequest -Uri "$DownloadBaseUrl/$ArchiveName" -OutFile $ArchivePath -UseBasicParsing
+            Invoke-WebRequest -Uri "$DownloadBaseUrl/checksums.txt" -OutFile $ChecksumsPath -UseBasicParsing
+            $downloaded = $true
+        } catch {
+            $statusCode = $null
+            if ($_.Exception -is [System.Net.WebException] -and $_.Exception.Response) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+            } elseif ($_.Exception.PSObject.Properties["Response"] -and $_.Exception.Response -and $_.Exception.Response.PSObject.Properties["StatusCode"]) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+            }
+            if (-not ($AuthToken -and ($statusCode -eq 404 -or $statusCode -eq 401 -or $statusCode -eq 403))) {
+                throw
+            }
+        }
+
+        if (-not $downloaded) {
+            $apiHeaders = @{
+                "User-Agent"    = "es9s-installer"
+                "Accept"        = "application/vnd.github+json"
+                "Authorization" = "Bearer $AuthToken"
+            }
+            $relInfo = Invoke-RestMethod -Uri "$ApiBaseUrl/repos/$Repo/releases/tags/v$Version" -Headers $apiHeaders
+            $assetUrls = @{}
+            if ($relInfo -and $relInfo.assets) {
+                foreach ($asset in $relInfo.assets) {
+                    if ($asset.name -and $asset.url) {
+                        $assetUrls[[string]$asset.name] = [string]$asset.url
+                    }
+                }
+            }
+            if (-not $assetUrls.ContainsKey($ArchiveName)) {
+                throw "Release asset '$ArchiveName' not found in $Repo release $Tag."
+            }
+            if (-not $assetUrls.ContainsKey("checksums.txt")) {
+                throw "Release asset 'checksums.txt' not found in $Repo release $Tag."
+            }
+
+            $downloadAsset = {
+                param([string]$AssetUrl, [string]$OutFile)
+                $aReq = [System.Net.HttpWebRequest]::Create($AssetUrl)
+                $aReq.AllowAutoRedirect = $false
+                $aReq.UserAgent = "es9s-installer"
+                $aReq.Accept = "application/octet-stream"
+                $aReq.Headers["Authorization"] = "Bearer $AuthToken"
+                $aResp = $null
+                try {
+                    $aResp = $aReq.GetResponse()
+                } catch [System.Net.WebException] {
+                    $errResp = $_.Exception.Response
+                    if ($errResp -and [int]$errResp.StatusCode -ge 300 -and [int]$errResp.StatusCode -lt 400) {
+                        $aResp = $errResp
+                    } else {
+                        throw
+                    }
+                }
+                $redirectUrl = $null
+                try {
+                    $code = [int]$aResp.StatusCode
+                    if ($code -ge 300 -and $code -lt 400 -and $aResp.Headers["Location"]) {
+                        $locHeader = $aResp.Headers["Location"]
+                        $redirectUri = $null
+                        if ([System.Uri]::TryCreate([System.Uri]$AssetUrl, $locHeader, [ref]$redirectUri)) {
+                            $redirectUrl = $redirectUri.AbsoluteUri
+                        } else {
+                            $redirectUrl = $locHeader
+                        }
+                    } else {
+                        $inStream = $aResp.GetResponseStream()
+                        $outStream = [System.IO.File]::Create($OutFile)
+                        try {
+                            $inStream.CopyTo($outStream)
+                        } finally {
+                            $outStream.Dispose()
+                        }
+                    }
+                } finally {
+                    $aResp.Close()
+                }
+                if ($redirectUrl) {
+                    Invoke-WebRequest -Uri $redirectUrl -OutFile $OutFile -UseBasicParsing
+                }
+            }
+
+            & $downloadAsset $assetUrls[$ArchiveName] $ArchivePath
+            & $downloadAsset $assetUrls["checksums.txt"] $ChecksumsPath
+        }
 
         $Expected = $null
         foreach ($line in Get-Content -LiteralPath $ChecksumsPath) {
@@ -126,45 +238,79 @@
         }
         Unblock-File -LiteralPath $DestPath -ErrorAction SilentlyContinue
 
-        $normInstall = $InstallDir.TrimEnd('\')
-        $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
-        try {
-            $rawUserPath = ""
-            if ($regKey) {
-                $val = $regKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                if ($null -ne $val) { $rawUserPath = [string]$val }
+        $normalizePathEntry = {
+            param([string]$Entry)
+            if (-not $Entry) { return "" }
+            $p = $Entry.Trim().Trim('"').Trim()
+            if (-not $p) { return "" }
+            $p = [Environment]::ExpandEnvironmentVariables($p)
+            $p = $p.Trim().Trim('"').Trim()
+            $p = $p -replace '/', '\'
+            if ($p.Length -gt 3 -or $p -notmatch '^[A-Za-z]:\\$') {
+                $p = $p.TrimEnd('\')
             }
-            $segments = @($rawUserPath -split ';' | Where-Object { $_.Trim() -ne "" })
-            $alreadyPresent = $false
-            foreach ($seg in $segments) {
-                $expanded = [Environment]::ExpandEnvironmentVariables($seg).TrimEnd('\')
-                if ([string]::Equals($expanded, $normInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    $alreadyPresent = $true
-                    break
-                }
-            }
-            if (-not $alreadyPresent -and $regKey) {
-                $newSegments = @($segments) + @($InstallDir)
-                $newPath = ($newSegments -join ';')
-                $regKey.SetValue("Path", $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-                try {
-                    if (-not ("Es9sNative.EnvBroadcast" -as [type])) {
-                        Add-Type -Namespace Es9sNative -Name EnvBroadcast -MemberDefinition '[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+            return $p
+        }
+
+        $normInstall = & $normalizePathEntry $InstallDir
+        $noModifyPath = $env:ES9S_NO_MODIFY_PATH -and ($env:ES9S_NO_MODIFY_PATH.Trim() -match '^(1|true|yes)$')
+
+        if (-not $noModifyPath) {
+            $rawMachinePath = ""
+            try {
+                $machineKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Session Manager\Environment", $false)
+                if ($machineKey) {
+                    try {
+                        $mVal = $machineKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                        if ($null -ne $mVal) { $rawMachinePath = [string]$mVal }
+                    } finally {
+                        $machineKey.Dispose()
                     }
-                    $resPtr = [UIntPtr]::Zero
-                    [void][Es9sNative.EnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 5000, [ref]$resPtr)
-                } catch {
                 }
-                Write-Host "Added $InstallDir to user PATH (open a new terminal to pick it up)."
+            } catch {
             }
-        } finally {
-            if ($regKey) { $regKey.Dispose() }
+
+            $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+            try {
+                $rawUserPath = ""
+                if ($regKey) {
+                    $val = $regKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                    if ($null -ne $val) { $rawUserPath = [string]$val }
+                }
+                $userSegments = @($rawUserPath -split ';' | Where-Object { $_.Trim() -ne "" })
+                $machineSegments = @($rawMachinePath -split ';' | Where-Object { $_.Trim() -ne "" })
+                $alreadyPresent = $false
+                foreach ($seg in (@($userSegments) + @($machineSegments))) {
+                    $normSeg = & $normalizePathEntry $seg
+                    if ($normSeg -and [string]::Equals($normSeg, $normInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $alreadyPresent = $true
+                        break
+                    }
+                }
+                if (-not $alreadyPresent -and $regKey) {
+                    $newSegments = @($userSegments) + @($InstallDir)
+                    $newPath = ($newSegments -join ';')
+                    $regKey.SetValue("Path", $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+                    try {
+                        if (-not ("Es9sNative.EnvBroadcast" -as [type])) {
+                            Add-Type -Namespace Es9sNative -Name EnvBroadcast -MemberDefinition '[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+                        }
+                        $resPtr = [UIntPtr]::Zero
+                        [void][Es9sNative.EnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 5000, [ref]$resPtr)
+                    } catch {
+                    }
+                    Write-Host "Added $InstallDir to user PATH (open a new terminal to pick it up)."
+                }
+            } finally {
+                if ($regKey) { $regKey.Dispose() }
+            }
         }
 
         $procSegments = @($env:Path -split ';' | Where-Object { $_.Trim() -ne "" })
         $inProc = $false
         foreach ($seg in $procSegments) {
-            if ([string]::Equals($seg.TrimEnd('\'), $normInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $normSeg = & $normalizePathEntry $seg
+            if ($normSeg -and [string]::Equals($normSeg, $normInstall, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $inProc = $true
                 break
             }
@@ -176,7 +322,7 @@
             [System.IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]@($InstallDir), (New-Object System.Text.UTF8Encoding($false)))
         }
 
-        Write-Host "Installed es9s $Version to $DestPath"
+        Write-Host "Installed es9s $Tag to $DestPath"
         Write-Host "Run 'es9s --help' to get started."
     } finally {
         Remove-Item -Recurse -Force -LiteralPath $TempDir -ErrorAction SilentlyContinue

@@ -6,8 +6,10 @@ import (
 	"io"
 	"os"
 	"runtime/debug"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 	"github.com/spf13/cobra"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
@@ -82,16 +84,28 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 					nil,
 				)
 			}
+			if strings.EqualFold(strings.TrimSpace(rt.env("TERM")), "dumb") {
+				return exitcode.New(
+					exitcode.BadRequest,
+					"interactive TUI cannot run on TERM=dumb; run a subcommand such as 'es9s doctor --short' or 'es9s --help'",
+					nil,
+				)
+			}
 			c, resolved, err := rt.buildClient(cmd)
 			if err != nil {
 				return err
 			}
 			defer c.Close()
 			cfgPath, _ := rt.effectiveConfigPath()
-			prog := tea.NewProgram(tui.NewModel(c, rt.styles(), tui.Options{
+			st := rt.styles()
+			var progOpts []tea.ProgramOption
+			if !st.Color {
+				progOpts = append(progOpts, tea.WithColorProfile(colorprofile.Ascii))
+			}
+			prog := tea.NewProgram(tui.NewModel(c, st, tui.Options{
 				ConfigPath:  cfgPath,
 				ProfileName: resolved.ProfileName,
-			}))
+			}), progOpts...)
 			_, err = prog.Run()
 			return err
 		},

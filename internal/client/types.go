@@ -104,8 +104,12 @@ type IndexInfo struct {
 	PriStoreBytes int64  `json:"pri_store_bytes"`
 }
 
-// IsSystemIndex reports whether name is a hidden/system index (including system data streams).
+// IsSystemIndex reports whether name is a hidden/system index (including system data streams
+// and OpenSearch Query Insights top_queries-* telemetry indices).
 func IsSystemIndex(name string) bool {
+	if strings.HasPrefix(name, "top_queries-") {
+		return true
+	}
 	if !strings.HasPrefix(name, ".") {
 		return false
 	}

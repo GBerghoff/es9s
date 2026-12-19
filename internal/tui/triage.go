@@ -327,7 +327,7 @@ func (m Model) buildTaskTriageItems(cf compiledFilter) []TriageItem {
 		if isInternalMonitorTask(t) || t.RunningTimeNs < int64(10*time.Second) {
 			continue
 		}
-		tone, badge := ToneWarn, "⏱ TASK"
+		tone, badge := ToneWarn, "! TASK"
 		if t.RunningTimeNs >= int64(60*time.Second) {
 			tone, badge = ToneFail, "✖ TASK"
 		}

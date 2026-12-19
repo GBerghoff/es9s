@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
@@ -255,10 +256,14 @@ func decodeCatIndices(body []byte) ([]IndexInfo, error) {
 	return out, nil
 }
 
-// CatIndices queries `/_cat/indices` with numeric byte/doc parsing.
+// CatIndices queries `/_cat/indices` with numeric byte/doc parsing, falling back to
+// `/_resolve/index` when least-privilege RBAC denies `indices:monitor/stats` (HTTP 403).
 func (c *Client) CatIndices(ctx context.Context, pattern string) ([]IndexInfo, error) {
-	_, body, err := c.Do(ctx, "GET", catIndicesPath(pattern, false), nil)
+	status, body, err := c.Do(ctx, "GET", catIndicesPath(pattern, false), nil)
 	if err != nil {
+		if status == http.StatusForbidden {
+			return c.catIndicesFromResolveFallback(ctx, pattern, err)
+		}
 		return nil, err
 	}
 	return decodeCatIndices(body)
@@ -275,6 +280,10 @@ func (c *Client) CatIndicesResilient(ctx context.Context, pattern string) ([]Ind
 		out, derr := decodeCatIndices(body)
 		return out, false, derr
 	}
+	if status == http.StatusForbidden && ctx.Err() == nil {
+		out, ferr := c.catIndicesFromResolveFallback(ctx, pattern, err)
+		return out, false, ferr
+	}
 	if ctx.Err() == nil && isMasterTimeoutError(status, body, err) {
 		_, localBody, localErr := c.Do(ctx, "GET", catIndicesPath(pattern, true), nil)
 		if localErr == nil {
@@ -286,6 +295,252 @@ func (c *Client) CatIndicesResilient(ctx context.Context, pattern string) ([]Ind
 		}
 	}
 	return nil, false, err
+}
+
+type resolvedIndexItem struct {
+	name   string
+	status string
+}
+
+type indexShardCounts struct {
+	pri int
+	rep int
+}
+
+type clusterHealthIndexSummary struct {
+	Status           string `json:"status"`
+	NumberOfShards   int    `json:"number_of_shards"`
+	NumberOfReplicas int    `json:"number_of_replicas"`
+}
+
+func (c *Client) catIndicesFromResolveFallback(ctx context.Context, pattern string, origErr error) ([]IndexInfo, error) {
+	escaped := escapeIndexPattern(pattern)
+	if escaped == "" {
+		escaped = "*"
+	}
+	items, ok := c.resolveAuthorizedIndices(ctx, escaped)
+	if !ok {
+		return nil, origErr
+	}
+	if len(items) == 0 {
+		return []IndexInfo{}, nil
+	}
+
+	var (
+		settingsMap map[string]indexShardCounts
+		healthMap   map[string]clusterHealthIndexSummary
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		settingsMap = c.fetchSettingsShardCounts(ctx, escaped)
+	}()
+	go func() {
+		defer wg.Done()
+		healthMap = c.fetchClusterHealthIndexMap(ctx, escaped)
+	}()
+	wg.Wait()
+
+	out := make([]IndexInfo, 0, len(items))
+	for _, it := range items {
+		info := IndexInfo{
+			Index:  it.name,
+			Status: it.status,
+		}
+		sc, hasSettings := settingsMap[it.name]
+		if hasSettings {
+			info.Primary = sc.pri
+			info.Replica = sc.rep
+		}
+		if he, hasHealth := healthMap[it.name]; hasHealth {
+			if info.Status != "close" {
+				info.Health = strings.ToLower(strings.TrimSpace(he.Status))
+			}
+			if !hasSettings {
+				info.Primary = he.NumberOfShards
+				info.Replica = he.NumberOfReplicas
+			}
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Index < out[j].Index
+	})
+	return out, nil
+}
+
+func (c *Client) resolveAuthorizedIndices(ctx context.Context, escaped string) ([]resolvedIndexItem, bool) {
+	reqPath := "/_resolve/index/" + escaped + "?expand_wildcards=open,closed"
+	status, _, body, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err != nil || status != http.StatusOK || len(bytes.TrimSpace(body)) == 0 {
+		return nil, false
+	}
+	items, extraNames, ok := c.parseResolveIndexPayload(body)
+	if !ok {
+		return nil, false
+	}
+	if len(items) == 0 && len(extraNames) > 0 && len(extraNames) <= 150 {
+		backingPath := "/_resolve/index/" + escapeIndexPattern(strings.Join(extraNames, ",")) + "?expand_wildcards=open,closed"
+		bStatus, _, bBody, _, bErr := c.doHTTP(ctx, "GET", backingPath, nil)
+		if bErr == nil && bStatus == http.StatusOK {
+			if bItems, _, bOK := c.parseResolveIndexPayload(bBody); bOK && len(bItems) > 0 {
+				return bItems, true
+			}
+		}
+	}
+	for _, extra := range extraNames {
+		items = append(items, resolvedIndexItem{name: extra, status: "open"})
+	}
+	return items, true
+}
+
+func (c *Client) parseResolveIndexPayload(body []byte) ([]resolvedIndexItem, []string, bool) {
+	var raw struct {
+		Indices []struct {
+			Name       string   `json:"name"`
+			Attributes []string `json:"attributes"`
+		} `json:"indices"`
+		Aliases []struct {
+			Indices []string `json:"indices"`
+		} `json:"aliases"`
+		DataStreams []struct {
+			BackingIndices []string `json:"backing_indices"`
+		} `json:"data_streams"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil || raw.Indices == nil {
+		return nil, nil, false
+	}
+
+	seen := make(map[string]struct{}, len(raw.Indices))
+	items := make([]resolvedIndexItem, 0, len(raw.Indices))
+	for _, entry := range raw.Indices {
+		clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Name)))
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		items = append(items, resolvedIndexItem{
+			name:   clean,
+			status: resolveAttributesToCatStatus(entry.Attributes),
+		})
+	}
+
+	extra := make([]string, 0, len(raw.Aliases)+len(raw.DataStreams))
+	addExtra := func(names []string) {
+		for _, n := range names {
+			clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(n)))
+			if clean == "" {
+				continue
+			}
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			extra = append(extra, clean)
+		}
+	}
+	for _, al := range raw.Aliases {
+		addExtra(al.Indices)
+	}
+	for _, ds := range raw.DataStreams {
+		addExtra(ds.BackingIndices)
+	}
+	sort.Strings(extra)
+	return items, extra, true
+}
+
+func resolveAttributesToCatStatus(attrs []string) string {
+	for _, attr := range attrs {
+		a := strings.ToLower(strings.TrimSpace(attr))
+		if a == "closed" || a == "close" {
+			return "close"
+		}
+	}
+	return "open"
+}
+
+func (c *Client) fetchSettingsShardCounts(ctx context.Context, escaped string) map[string]indexShardCounts {
+	reqPath := "/" + escaped + "/_settings?expand_wildcards=open,closed&ignore_unavailable=true&flat_settings=true"
+	status, _, body, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err != nil || status != http.StatusOK || len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	var raw map[string]struct {
+		Settings map[string]json.RawMessage `json:"settings"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]indexShardCounts, len(raw))
+	for rawIdx, entry := range raw {
+		clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
+		if clean == "" || len(entry.Settings) == 0 {
+			continue
+		}
+		if sc, ok := extractIndexShardCounts(entry.Settings); ok {
+			out[clean] = sc
+		}
+	}
+	return out
+}
+
+func extractIndexShardCounts(settings map[string]json.RawMessage) (indexShardCounts, bool) {
+	var priRaw, repRaw json.RawMessage
+	_, hasFlatPri := settings["index.number_of_shards"]
+	_, hasFlatRep := settings["index.number_of_replicas"]
+	if hasFlatPri || hasFlatRep {
+		priRaw = settings["index.number_of_shards"]
+		repRaw = settings["index.number_of_replicas"]
+	} else if nestedRaw, ok := settings["index"]; ok {
+		var nested struct {
+			Pri FlexString `json:"number_of_shards"`
+			Rep FlexString `json:"number_of_replicas"`
+		}
+		if json.Unmarshal(nestedRaw, &nested) == nil && (nested.Pri != "" || nested.Rep != "") {
+			return indexShardCounts{pri: parseInt(nested.Pri), rep: parseInt(nested.Rep)}, true
+		}
+		return indexShardCounts{}, false
+	} else {
+		return indexShardCounts{}, false
+	}
+
+	var priFS, repFS FlexString
+	if len(priRaw) > 0 {
+		_ = json.Unmarshal(priRaw, &priFS)
+	}
+	if len(repRaw) > 0 {
+		_ = json.Unmarshal(repRaw, &repFS)
+	}
+	return indexShardCounts{pri: parseInt(priFS), rep: parseInt(repFS)}, true
+}
+
+func (c *Client) fetchClusterHealthIndexMap(ctx context.Context, escaped string) map[string]clusterHealthIndexSummary {
+	reqPath := "/_cluster/health/" + escaped + "?level=indices&expand_wildcards=open,closed"
+	status, _, body, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err == nil && status == http.StatusBadRequest {
+		status, _, body, _, err = c.doHTTP(ctx, "GET", "/_cluster/health/"+escaped+"?level=indices", nil)
+	}
+	if err != nil || status != http.StatusOK || len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	var raw struct {
+		Indices map[string]clusterHealthIndexSummary `json:"indices"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil || len(raw.Indices) == 0 {
+		return nil
+	}
+	out := make(map[string]clusterHealthIndexSummary, len(raw.Indices))
+	for rawIdx, entry := range raw.Indices {
+		clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
+		if clean != "" {
+			out[clean] = entry
+		}
+	}
+	return out
 }
 
 func catShardsPath(index string, local bool) string {
@@ -346,18 +601,27 @@ func catShardsRoutingPath(pattern string) string {
 
 // CatShardsRouting queries `/_cat/shards` with routing-only columns so shard placement
 // is read from cluster state without scattering stats requests across data nodes.
+// When `/_cat/shards` returns HTTP 403 under least-privilege RBAC, it falls back to
+// `/_cluster/health?level=shards`.
 func (c *Client) CatShardsRouting(ctx context.Context, pattern string) ([]ShardInfo, error) {
-	_, body, err := c.Do(ctx, "GET", catShardsRoutingPath(pattern), nil)
+	status, body, err := c.Do(ctx, "GET", catShardsRoutingPath(pattern), nil)
 	if err != nil {
+		if status == http.StatusForbidden {
+			return c.catShardsFromClusterHealthFallback(ctx, pattern, err)
+		}
 		return nil, err
 	}
 	return decodeCatShards(body)
 }
 
-// CatShards queries `/_cat/shards` optionally scoped to an index pattern.
+// CatShards queries `/_cat/shards` optionally scoped to an index pattern, falling back
+// to `/_cluster/health?level=shards` when `/_cat/shards` returns HTTP 403.
 func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, error) {
-	_, body, err := c.Do(ctx, "GET", catShardsPath(index, false), nil)
+	status, body, err := c.Do(ctx, "GET", catShardsPath(index, false), nil)
 	if err != nil {
+		if status == http.StatusForbidden {
+			return c.catShardsFromClusterHealthFallback(ctx, index, err)
+		}
 		return nil, err
 	}
 	return decodeCatShards(body)
@@ -374,6 +638,10 @@ func (c *Client) CatShardsResilient(ctx context.Context, index string) ([]ShardI
 		out, derr := decodeCatShards(body)
 		return out, false, derr
 	}
+	if status == http.StatusForbidden && ctx.Err() == nil {
+		out, ferr := c.catShardsFromClusterHealthFallback(ctx, index, err)
+		return out, false, ferr
+	}
 	if ctx.Err() == nil && isMasterTimeoutError(status, body, err) {
 		_, localBody, localErr := c.Do(ctx, "GET", catShardsPath(index, true), nil)
 		if localErr == nil {
@@ -385,6 +653,127 @@ func (c *Client) CatShardsResilient(ctx context.Context, index string) ([]ShardI
 		}
 	}
 	return nil, false, err
+}
+
+type clusterHealthShardSlot struct {
+	Status             string `json:"status"`
+	PrimaryActive      bool   `json:"primary_active"`
+	ActiveShards       int    `json:"active_shards"`
+	RelocatingShards   int    `json:"relocating_shards"`
+	InitializingShards int    `json:"initializing_shards"`
+	UnassignedShards   int    `json:"unassigned_shards"`
+}
+
+func (c *Client) catShardsFromClusterHealthFallback(ctx context.Context, index string, origErr error) ([]ShardInfo, error) {
+	reqPath := "/_cluster/health?level=shards"
+	if escaped := escapeIndexPattern(index); escaped != "" {
+		reqPath = "/_cluster/health/" + escaped + "?level=shards"
+	}
+	status, _, body, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err != nil || status != http.StatusOK || len(bytes.TrimSpace(body)) == 0 {
+		return nil, origErr
+	}
+
+	var raw struct {
+		Indices map[string]struct {
+			Shards map[string]clusterHealthShardSlot `json:"shards"`
+		} `json:"indices"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil || raw.Indices == nil {
+		return nil, origErr
+	}
+
+	idxNames := make([]string, 0, len(raw.Indices))
+	for k := range raw.Indices {
+		idxNames = append(idxNames, k)
+	}
+	sort.Strings(idxNames)
+
+	out := make([]ShardInfo, 0, len(idxNames))
+	for _, rawIdx := range idxNames {
+		cleanIdx := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
+		if cleanIdx == "" {
+			continue
+		}
+		shardMap := raw.Indices[rawIdx].Shards
+		if len(shardMap) == 0 {
+			continue
+		}
+		type numberedSlot struct {
+			num  int
+			slot clusterHealthShardSlot
+		}
+		slots := make([]numberedSlot, 0, len(shardMap))
+		for k, slot := range shardMap {
+			num, perr := strconv.Atoi(strings.TrimSpace(k))
+			if perr != nil {
+				continue
+			}
+			slots = append(slots, numberedSlot{num: num, slot: slot})
+		}
+		sort.Slice(slots, func(i, j int) bool {
+			return slots[i].num < slots[j].num
+		})
+		for _, ns := range slots {
+			out = append(out, synthesizeShardInfos(cleanIdx, ns.num, ns.slot)...)
+		}
+	}
+	return out, nil
+}
+
+func synthesizeShardInfos(idxName string, shardNum int, slot clusterHealthShardSlot) []ShardInfo {
+	total := max(1, slot.ActiveShards+slot.InitializingShards+slot.UnassignedShards)
+	out := make([]ShardInfo, 0, total)
+	if slot.PrimaryActive {
+		activeReplicas := max(0, slot.ActiveShards-1)
+		relocReplicas := min(max(0, slot.RelocatingShards), activeReplicas)
+		priState := "STARTED"
+		if slot.RelocatingShards > activeReplicas {
+			priState = "RELOCATING"
+		}
+		out = append(out, ShardInfo{
+			Index:   idxName,
+			Shard:   shardNum,
+			Primary: true,
+			PriRep:  "p",
+			State:   priState,
+		})
+		for i := 0; i < activeReplicas-relocReplicas; i++ {
+			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "STARTED"})
+		}
+		for i := 0; i < relocReplicas; i++ {
+			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "RELOCATING"})
+		}
+		for i := 0; i < max(0, slot.InitializingShards); i++ {
+			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "INITIALIZING"})
+		}
+		for i := 0; i < max(0, slot.UnassignedShards); i++ {
+			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "UNASSIGNED"})
+		}
+		return out
+	}
+
+	if slot.UnassignedShards > 0 {
+		out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: true, PriRep: "p", State: "UNASSIGNED"})
+		for i := 0; i < slot.UnassignedShards-1; i++ {
+			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "UNASSIGNED"})
+		}
+		for i := 0; i < max(0, slot.InitializingShards); i++ {
+			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "INITIALIZING"})
+		}
+		return out
+	}
+
+	if slot.InitializingShards > 0 {
+		out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: true, PriRep: "p", State: "INITIALIZING"})
+		for i := 0; i < slot.InitializingShards-1; i++ {
+			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "INITIALIZING"})
+		}
+		return out
+	}
+
+	out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: true, PriRep: "p", State: "UNASSIGNED"})
+	return out
 }
 
 // CatNodeShardCounts queries `/_cat/allocation` for lightweight O(nodes) shard counts,

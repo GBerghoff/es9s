@@ -554,13 +554,17 @@ func TestResolveSidesCrossOriginSecurity(t *testing.T) {
 	})
 
 	t.Run("both --left-url and --right-url on different origins scrub any side not matching globOrig", func(t *testing.T) {
+		ambientEnv := func(k string) string {
+			if k == "ES_API_KEY" {
+				return "local-only-key"
+			}
+			return ""
+		}
 		ov := config.Overrides{
-			APIKey:    "local-only-key",
-			APIKeySet: true,
-			Headers:   []string{"X-Auth: local"},
+			Headers: []string{"X-Auth: local"},
 		}
 		// One matches DefaultURL (http://localhost:9200), the other is http://localhost:9201.
-		l1, r1, err := ResolveSides(nil, nil, ov,
+		l1, r1, err := ResolveSides(nil, ambientEnv, ov,
 			SideInput{SideName: "left", RawTarget: "idx", URLFlag: "http://localhost:9200"},
 			SideInput{SideName: "right", RawTarget: "idx", URLFlag: "http://localhost:9201"},
 		)
@@ -574,8 +578,8 @@ func TestResolveSidesCrossOriginSecurity(t *testing.T) {
 			t.Fatalf("CRITICAL: localhost:9200 auth leaked to localhost:9201: %+v", r1.Config)
 		}
 
-		// Neither matches DefaultURL -> both sides scrubbed.
-		l2, r2, err := ResolveSides(nil, nil, ov,
+		// Neither matches DefaultURL -> both sides scrub ambient env and headers.
+		l2, r2, err := ResolveSides(nil, ambientEnv, ov,
 			SideInput{SideName: "left", RawTarget: "idx", URLFlag: "https://cluster-a.internal:9200"},
 			SideInput{SideName: "right", RawTarget: "idx", URLFlag: "https://cluster-b.internal:9200"},
 		)
@@ -584,6 +588,96 @@ func TestResolveSidesCrossOriginSecurity(t *testing.T) {
 		}
 		if l2.Config.APIKey != "" || r2.Config.APIKey != "" || len(l2.Config.Headers) != 0 || len(r2.Config.Headers) != 0 {
 			t.Fatalf("CRITICAL: auth leaked when neither side matched globOrig: left=%+v right=%+v", l2.Config, r2.Config)
+		}
+
+		// Explicit --url http://localhost:9200 disambiguates explicit CLI --api-key.
+		ovAnchored := config.Overrides{
+			URL:       "http://localhost:9200",
+			APIKey:    "local-only-key",
+			APIKeySet: true,
+			Headers:   []string{"X-Auth: local"},
+		}
+		l3, r3, err := ResolveSides(nil, nil, ovAnchored,
+			SideInput{SideName: "left", RawTarget: "idx", URLFlag: "https://cluster-a.internal:9200"},
+			SideInput{SideName: "right", RawTarget: "idx", URLFlag: "https://cluster-b.internal:9200"},
+		)
+		if err != nil {
+			t.Fatalf("ResolveSides with explicit --url anchor failed: %v", err)
+		}
+		if l3.Config.APIKey != "" || r3.Config.APIKey != "" || len(l3.Config.Headers) != 0 || len(r3.Config.Headers) != 0 {
+			t.Fatalf("CRITICAL: anchored auth leaked when neither side matched --url: left=%+v right=%+v", l3.Config, r3.Config)
+		}
+	})
+}
+
+func TestResolveSidesPairURLDisambiguation(t *testing.T) {
+	t.Run("same-origin --left-url/--right-url preserves CLI auth and -k while cross-origin rejects ambiguous CLI auth", func(t *testing.T) {
+		file, env := sampleProfilesFile() // ActiveProfile is "prod" (https://prod.es.internal:9200)
+		cliOv := config.Overrides{
+			User:        "elastic",
+			UserSet:     true,
+			Password:    "s3cr3t",
+			PasswordSet: true,
+			Insecure:    true,
+			InsecureSet: true,
+		}
+
+		// Same origin on --left-url and --right-url without --url preserves -k -u -p on both sides
+		// and does NOT leak unrelated ActiveProfile ("prod") APIKey or Headers.
+		sameL, sameR, err := ResolveSides(file, env, cliOv,
+			SideInput{SideName: "left", RawTarget: "payments-v1", URLFlag: "https://127.0.0.1:19390"},
+			SideInput{SideName: "right", RawTarget: "payments-v2", URLFlag: "https://127.0.0.1:19390"},
+		)
+		if err != nil {
+			t.Fatalf("same-origin ResolveSides failed: %v", err)
+		}
+		for _, side := range []ResolvedSide{sameL, sameR} {
+			if side.Config.User != "elastic" || side.Config.Password != "s3cr3t" || !side.Config.Insecure {
+				t.Fatalf("expected same-origin side to preserve -k -u -p, got %+v", side.Config)
+			}
+			if side.Config.APIKey != "" || len(side.Config.Headers) != 0 || side.Profile != "" {
+				t.Fatalf("CRITICAL: unrelated ActiveProfile leaked into same-origin --left-url/--right-url: %+v", side)
+			}
+		}
+
+		// Conflicting explicit --url still prevents auth leak even when --left-url and --right-url share an origin.
+		conflictOv := cliOv
+		conflictOv.URL = "https://other-anchor.internal:9200"
+		confL, confR, err := ResolveSides(nil, nil, conflictOv,
+			SideInput{SideName: "left", RawTarget: "payments-v1", URLFlag: "https://127.0.0.1:19390"},
+			SideInput{SideName: "right", RawTarget: "payments-v2", URLFlag: "https://127.0.0.1:19390"},
+		)
+		if err != nil {
+			t.Fatalf("conflicting --url ResolveSides failed: %v", err)
+		}
+		if confL.Config.Password != "" || confR.Config.Password != "" || confL.Config.Insecure || confR.Config.Insecure {
+			t.Fatalf("CRITICAL: conflicting --url auth leaked to shared side origin: left=%+v right=%+v", confL.Config, confR.Config)
+		}
+
+		// Cross-origin --left-url and --right-url with explicit CLI credentials and no --url anchor fails fast with BadRequest.
+		_, _, err = ResolveSides(file, env, cliOv,
+			SideInput{SideName: "left", RawTarget: "payments", URLFlag: "https://es9.internal:9200"},
+			SideInput{SideName: "right", RawTarget: "payments", URLFlag: "http://os3.internal:9200"},
+		)
+		if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), "ambiguous CLI credentials with cross-origin --left-url and --right-url") {
+			t.Fatalf("expected BadRequest for ambiguous cross-origin CLI credentials, got: %v", err)
+		}
+
+		// Passing --url matching the authenticated side disambiguates cleanly without leaking to the other side.
+		disambigOv := cliOv
+		disambigOv.URL = "https://es9.internal:9200"
+		disL, disR, err := ResolveSides(file, env, disambigOv,
+			SideInput{SideName: "left", RawTarget: "payments", URLFlag: "https://es9.internal:9200"},
+			SideInput{SideName: "right", RawTarget: "payments", URLFlag: "http://os3.internal:9200"},
+		)
+		if err != nil {
+			t.Fatalf("disambiguated cross-origin ResolveSides failed: %v", err)
+		}
+		if disL.Config.User != "elastic" || disL.Config.Password != "s3cr3t" || !disL.Config.Insecure {
+			t.Fatalf("expected anchored left side to keep -k -u -p, got %+v", disL.Config)
+		}
+		if disR.Config.User != "" || disR.Config.Password != "" || disR.Config.Insecure || disR.Config.APIKey != "" {
+			t.Fatalf("CRITICAL: credentials leaked to unanchored right side: %+v", disR.Config)
 		}
 	})
 

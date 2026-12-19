@@ -49,18 +49,18 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
   es9s query --ppl "source=logs-* | where status >= 500 | stats count() as errors by service"`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			dialect, pipeRaw, err := validateQueryFlags(cmd, args, opts)
+			dialect, targetIdx, pipeRaw, err := validateQueryFlags(cmd, args, opts)
 			if err != nil {
 				return err
 			}
 			if dialect != "" {
-				return runTabularQuery(cmd, rt, dialect, pipeRaw, opts.size, opts.rawOut)
+				return runTabularQuery(cmd, rt, dialect, targetIdx, pipeRaw, opts.size, opts.rawOut)
 			}
-			return runSearchQuery(cmd, rt, args, opts)
+			return runSearchQuery(cmd, rt, targetIdx, opts)
 		},
 	}
 
-	cmd.Flags().StringVar(&opts.indexFlag, "index", "", "Optional index name or glob pattern (defaults to _all)")
+	cmd.Flags().StringVar(&opts.indexFlag, "index", "", "Index name or glob pattern (pass '*' or '_all' for all indices)")
 	cmd.Flags().StringVarP(&opts.luceneQuery, "query", "q", "", "Lucene query string (e.g. 'status:500')")
 	cmd.Flags().StringVarP(&opts.dslRaw, "data", "d", "", "JSON Query DSL body, @file path, or - for stdin")
 	cmd.Flags().StringVar(&opts.esqlRaw, "esql", "", "ES|QL pipe query string, @file path, or - for stdin")
@@ -72,9 +72,14 @@ func newQueryCmd(rt *cliRuntime) *cobra.Command {
 	return cmd
 }
 
-func validateQueryFlags(cmd *cobra.Command, args []string, opts queryModeFlags) (string, string, error) {
+func validateQueryFlags(cmd *cobra.Command, args []string, opts queryModeFlags) (string, string, string, error) {
 	if opts.size < 0 || opts.size > 10000 {
-		return "", "", exitcode.New(exitcode.BadRequest, "--size must be between 0 and 10000", nil)
+		return "", "", "", exitcode.New(exitcode.BadRequest, "--size must be between 0 and 10000", nil)
+	}
+
+	targetIdx, err := resolveTargetFlagOrArg(cmd, args, "index", opts.indexFlag)
+	if err != nil {
+		return "", "", "", err
 	}
 
 	flags := cmd.Flags()
@@ -91,24 +96,17 @@ func validateQueryFlags(cmd *cobra.Command, args []string, opts queryModeFlags) 
 	}
 	if activeModes > 1 {
 		if hasQ && hasD && !hasESQL && !hasPPL {
-			return "", "", exitcode.New(exitcode.BadRequest, "--query and --data cannot be combined", nil)
+			return "", "", "", exitcode.New(exitcode.BadRequest, "--query and --data cannot be combined", nil)
 		}
-		return "", "", exitcode.New(exitcode.BadRequest, "--esql, --ppl, --query, and --data are mutually exclusive and cannot be combined", nil)
+		return "", "", "", exitcode.New(exitcode.BadRequest, "--esql, --ppl, --query, and --data are mutually exclusive and cannot be combined", nil)
 	}
 
 	if !hasESQL && !hasPPL {
-		return "", "", nil
+		return "", targetIdx, "", nil
 	}
 
-	if len(args) > 0 || flags.Changed("index") || strings.TrimSpace(opts.indexFlag) != "" {
-		return "", "", exitcode.New(
-			exitcode.BadRequest,
-			`index argument is not used with --esql/--ppl; specify the source inside the query (e.g. "FROM index | LIMIT 10")`,
-			nil,
-		)
-	}
 	if flags.Changed("sort") || flags.Changed("fields") {
-		return "", "", exitcode.New(
+		return "", "", "", exitcode.New(
 			exitcode.BadRequest,
 			"--sort and --fields cannot be combined with --esql/--ppl; filter and sort inside the pipe query",
 			nil,
@@ -116,18 +114,18 @@ func validateQueryFlags(cmd *cobra.Command, args []string, opts queryModeFlags) 
 	}
 
 	if hasESQL {
-		return "esql", opts.esqlRaw, nil
+		return "esql", targetIdx, opts.esqlRaw, nil
 	}
-	return "ppl", opts.pplRaw, nil
+	return "ppl", targetIdx, opts.pplRaw, nil
 }
 
-func runSearchQuery(cmd *cobra.Command, rt *cliRuntime, args []string, opts queryModeFlags) error {
-	targetIdx, err := resolveTargetFlagOrArg(cmd, args, "index", opts.indexFlag)
-	if err != nil {
-		return err
-	}
+func runSearchQuery(cmd *cobra.Command, rt *cliRuntime, targetIdx string, opts queryModeFlags) error {
 	if targetIdx == "" {
-		targetIdx = "_all"
+		return exitcode.New(
+			exitcode.BadRequest,
+			"index name or pattern is required (pass '*' or '_all' to search all indices)",
+			nil,
+		)
 	}
 
 	hasD := cmd.Flags().Changed("data") || strings.TrimSpace(opts.dslRaw) != ""
@@ -185,7 +183,7 @@ func runSearchQuery(cmd *cobra.Command, rt *cliRuntime, args []string, opts quer
 	return werr
 }
 
-func runTabularQuery(cmd *cobra.Command, rt *cliRuntime, dialect, rawArg string, size int, rawOut bool) error {
+func runTabularQuery(cmd *cobra.Command, rt *cliRuntime, dialect, targetIdx, rawArg string, size int, rawOut bool) error {
 	queryBytes, err := readDataOrFile(rt.stdin, rawArg)
 	if err != nil {
 		return err
@@ -193,6 +191,11 @@ func runTabularQuery(cmd *cobra.Command, rt *cliRuntime, dialect, rawArg string,
 	queryText := strings.TrimSpace(string(queryBytes))
 	if queryText == "" {
 		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("--%s query cannot be empty", dialect), nil)
+	}
+	if targetIdx != "" {
+		if err := validatePipeTargetMatch(dialect, queryText, targetIdx); err != nil {
+			return err
+		}
 	}
 
 	reqBody, err := json.Marshal(struct {
@@ -342,4 +345,70 @@ func tabularErrorExitCode(raw []byte) int {
 		}
 	}
 	return exitcode.BadRequest
+}
+
+func validatePipeTargetMatch(dialect, queryText, targetIdx string) error {
+	src := extractPipeQuerySource(dialect, queryText)
+	if src != "" && strings.EqualFold(src, strings.TrimSpace(targetIdx)) {
+		return nil
+	}
+	if src != "" {
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("index target %q conflicts with source %q in --%s query; omit the index argument or match the query source", targetIdx, src, dialect),
+			nil,
+		)
+	}
+	return exitcode.New(
+		exitcode.BadRequest,
+		fmt.Sprintf("index target %q does not match --%s query source; omit the index argument and specify the source inside the query", targetIdx, dialect),
+		nil,
+	)
+}
+
+func extractPipeQuerySource(dialect, queryText string) string {
+	head := queryText
+	if pipeIdx := strings.IndexByte(head, '|'); pipeIdx >= 0 {
+		head = head[:pipeIdx]
+	}
+	head = strings.TrimSpace(head)
+	if dialect == "esql" {
+		fields := strings.Fields(head)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "FROM") {
+			return trimPipeSourceToken(fields[1])
+		}
+		return ""
+	}
+	lower := strings.ToLower(head)
+	if strings.HasPrefix(lower, "search ") || strings.HasPrefix(lower, "search\t") {
+		head = strings.TrimSpace(head[len("search"):])
+		lower = strings.ToLower(head)
+	}
+	if !strings.HasPrefix(lower, "source") {
+		return ""
+	}
+	rest := strings.TrimSpace(head[len("source"):])
+	if !strings.HasPrefix(rest, "=") {
+		return ""
+	}
+	rest = strings.TrimSpace(rest[1:])
+	if rest == "" {
+		return ""
+	}
+	if fields := strings.Fields(rest); len(fields) > 0 {
+		return trimPipeSourceToken(fields[0])
+	}
+	return ""
+}
+
+func trimPipeSourceToken(tok string) string {
+	s := strings.TrimSpace(strings.TrimRight(tok, ";"))
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') ||
+			(s[0] == '\'' && s[len(s)-1] == '\'') ||
+			(s[0] == '`' && s[len(s)-1] == '`') {
+			s = s[1 : len(s)-1]
+		}
+	}
+	return strings.TrimSpace(s)
 }

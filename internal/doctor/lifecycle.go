@@ -473,7 +473,7 @@ func checkClosedUserIndices(op *client.IndexOperationalSnapshot, opCtx indexOpCo
 	var closed []string
 	for _, idx := range op.Indices {
 		name := strings.TrimSpace(idx.Index)
-		if name == "" || strings.HasPrefix(name, ".") {
+		if name == "" || strings.HasPrefix(name, ".") || client.IsSystemIndex(name) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(idx.Status), "close") {

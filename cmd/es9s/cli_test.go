@@ -364,8 +364,12 @@ func TestCLIReqProfilesAliasesAndNodes(t *testing.T) {
 		t.Fatalf("expected ES|QL POST /_query allowed in RO mode, code=%d out=%s", code, out)
 	}
 	out, _, code = runTestCLI(cfgPath, false, "req", "DELETE", "/app-logs", "--url", srv.URL, "--allow-write")
-	if code != exitcode.OK || !strings.Contains(out, `"acknowledged": true`) {
-		t.Fatalf("expected DELETE success with --allow-write, code=%d out=%s", code, out)
+	if code != exitcode.OK || !strings.Contains(out, `"acknowledged":true`) || strings.Count(strings.TrimSpace(out), "\n") != 0 {
+		t.Fatalf("expected piped req DELETE success with single-line compact JSON, code=%d out=%s", code, out)
+	}
+	prettyReqOut, _, code := runTestCLI(cfgPath, false, "req", "DELETE", "/app-logs", "--url", srv.URL, "--allow-write", "--json")
+	if code != exitcode.OK || !strings.Contains(prettyReqOut, `"acknowledged": true`) {
+		t.Fatalf("expected req --json DELETE success with pretty-printed JSON, code=%d out=%s", code, prettyReqOut)
 	}
 
 	// Profile add/list/show/use/rm using root connection flags and redaction.
@@ -558,6 +562,12 @@ func TestCLIQueryESQLModesAndValidation(t *testing.T) {
 		t.Fatalf("esql --short unexpected output (code=%d):\n%s", code, shortOut)
 	}
 
+	// Redundant matching index argument is accepted on --esql.
+	matchOut, errOut, code := runTestCLI(cfgPath, false, "query", "logs-*", "--url", srv.URL, "--esql", `FROM "logs-*" | LIMIT 2`)
+	if code != exitcode.OK || errOut != "" || !strings.Contains(matchOut, `"row_count": 2`) {
+		t.Fatalf("expected matching positional index with --esql to succeed: code=%d err=%q out=%q", code, errOut, matchOut)
+	}
+
 	// @file and - stdin with UTF-8 BOM.
 	esqlFile := filepath.Join(t.TempDir(), "q.esql")
 	if err := os.WriteFile(esqlFile, []byte("\xef\xbb\xbfFROM logs-* | STATS COUNT(*)\n"), 0o600); err != nil {
@@ -582,8 +592,10 @@ func TestCLIQueryMutualExclusivityErrors(t *testing.T) {
 		{[]string{"query", "--esql", "FROM a", "-q", "status:500"}, "cannot be combined"},
 		{[]string{"query", "--esql", "FROM a", "-d", `{}`}, "cannot be combined"},
 		{[]string{"query", "--ppl", "source=a", "-q", "*"}, "cannot be combined"},
-		{[]string{"query", "app-logs", "--esql", "FROM app-logs"}, "index argument is not used with --esql/--ppl"},
-		{[]string{"query", "--index", "app-logs", "--ppl", "source=app-logs"}, "index argument is not used with --esql/--ppl"},
+		{[]string{"query", "other-logs", "--esql", "FROM app-logs"}, "conflicts with source"},
+		{[]string{"query", "--index", "other-logs", "--ppl", "source=app-logs"}, "conflicts with source"},
+		{[]string{"query", "app-logs", "--esql", "ROW x = 1"}, "does not match --esql query source"},
+		{[]string{"query", "-q", "status:500"}, "index name or pattern is required"},
 		{[]string{"query", "--esql", "FROM app-logs", "--sort", "ts:desc"}, "cannot be combined with --esql/--ppl"},
 		{[]string{"query", "--esql", "   "}, "cannot be empty"},
 	}
@@ -619,6 +631,10 @@ func TestCLIQueryPPLAndEndpointFallbacks(t *testing.T) {
 		shortOut, _, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-*", "--short", "--no-color")
 		if code != exitcode.OK || !strings.Contains(shortOut, "ppl: 2 rows cols=[service, errors]") {
 			t.Fatalf("unexpected PPL --short output (code=%d):\n%s", code, shortOut)
+		}
+		matchPPLOut, errOut, code := runTestCLI(cfgPath, false, "query", "logs-*", "--url", srv.URL, "--ppl", "search source = `logs-*` | head 2", "--short", "--no-color")
+		if code != exitcode.OK || errOut != "" || !strings.Contains(matchPPLOut, "ppl: 2 rows") {
+			t.Fatalf("expected matching positional index with --ppl to succeed: code=%d err=%q out=%q", code, errOut, matchPPLOut)
 		}
 	})
 

@@ -129,7 +129,7 @@ func resolveExplainTarget(ctx context.Context, c *client.Client, cmd *cobra.Comm
 		}, true, nil
 	}
 
-	shards, err := c.CatShards(ctx, index)
+	shards, err := c.CatShardsRouting(ctx, index)
 	if err != nil {
 		if shardChanged {
 			// Fall back to explicit request if _cat/shards is forbidden under partial RBAC.

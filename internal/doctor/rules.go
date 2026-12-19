@@ -392,7 +392,7 @@ func buildReplicaCapacityFinding(
 			Severity:    SeverityWarning,
 			Title:       "Replica shards unassigned on single-node cluster",
 			Explanation: "Primary and replica copies of the same shard cannot live on the same data node (cluster has 1 data node).",
-			Fix:         "Set replicas to 0 for single-node clusters: " + formatSettingsPutCmd(targetIndex, `{"index":{"number_of_replicas":0}}`),
+			Fix:         formatSingleNodeReplicaFix(indices, targetIndex, false),
 			Indices:     indices,
 			Nodes:       deniedNodes,
 			ShardCount:  shardCount,
@@ -410,20 +410,86 @@ func buildReplicaCapacityFinding(
 	if eligibleNodes < effectiveNodes {
 		expl = fmt.Sprintf("Only %d of %d data node(s) satisfy the index tier, routing, or awareness constraints and already hold copies of this shard.", eligibleNodes, effectiveNodes)
 	}
-	fix := fmt.Sprintf("Add eligible data nodes or reduce number_of_replicas to %d: %s",
-		maxReplicas,
-		formatSettingsPutCmd(targetIndex, fmt.Sprintf(`{"index":{"number_of_replicas":%d}}`, maxReplicas)),
-	)
+	maxRepStr := fmt.Sprintf("%d", maxReplicas)
+	body := fmt.Sprintf(`{"index":{"number_of_replicas":%d}}`, maxReplicas)
 	return Finding{
 		Code:        "EXCESS_REPLICAS",
 		Severity:    SeverityWarning,
 		Title:       "Replica count exceeds available data nodes",
 		Explanation: expl,
-		Fix:         fix,
+		Fix:         formatExcessReplicasFix(indices, targetIndex, maxRepStr, body),
 		Indices:     indices,
 		Nodes:       deniedNodes,
 		ShardCount:  shardCount,
 		RawDecider:  rawDecider,
+	}
+}
+
+func partitionSystemIndices(indices []string) ([]string, []string) {
+	userIndices := make([]string, 0, len(indices))
+	systemIndices := make([]string, 0, len(indices))
+	for _, idx := range indices {
+		trimmed := strings.TrimSpace(idx)
+		if trimmed == "" {
+			continue
+		}
+		if client.IsSystemIndex(trimmed) {
+			systemIndices = append(systemIndices, trimmed)
+		} else {
+			userIndices = append(userIndices, trimmed)
+		}
+	}
+	return userIndices, systemIndices
+}
+
+func formatSystemIndicesExclusionNote(sysIndices []string) string {
+	if len(sysIndices) == 0 {
+		return ""
+	}
+	if len(sysIndices) <= 3 {
+		return fmt.Sprintf(" (excluding .system index(es): %s)", strings.Join(sysIndices, ", "))
+	}
+	return fmt.Sprintf(" (excluding %d .system indices: %s, ...)", len(sysIndices), strings.Join(sysIndices[:3], ", "))
+}
+
+func formatSingleNodeReplicaFix(indices []string, singleTargetFallback string, merged bool) string {
+	const body = `{"index":{"number_of_replicas":0}}`
+	userIdx, sysIdx := partitionSystemIndices(indices)
+	switch {
+	case len(userIdx) > 0 && len(sysIdx) > 0:
+		return "Set replicas to 0 on affected user indices" + formatSystemIndicesExclusionNote(sysIdx) + ": " + formatCappedSettingsPutCmd(userIdx, body)
+	case len(userIdx) == 0 && len(sysIdx) > 0:
+		return "Affected .system index(es) only (may be plugin-protected); if mutable, set replicas to 0: " + formatCappedSettingsPutCmd(sysIdx, body)
+	case merged || len(userIdx) > 1:
+		return "Set replicas to 0 on affected indices: " + formatCappedSettingsPutCmd(userIdx, body)
+	default:
+		target := singleTargetFallback
+		if len(userIdx) == 1 {
+			target = userIdx[0]
+		}
+		return "Set replicas to 0 for single-node clusters: " + formatSettingsPutCmd(target, body)
+	}
+}
+
+func formatExcessReplicasFix(indices []string, singleTargetFallback string, maxReplicasStr string, body string) string {
+	userIdx, sysIdx := partitionSystemIndices(indices)
+	switch {
+	case len(userIdx) > 0 && len(sysIdx) > 0:
+		return fmt.Sprintf("Add eligible data nodes or reduce number_of_replicas to %s on user indices%s: %s",
+			maxReplicasStr, formatSystemIndicesExclusionNote(sysIdx), formatCappedSettingsPutCmd(userIdx, body))
+	case len(userIdx) == 0 && len(sysIdx) > 0:
+		return fmt.Sprintf("Affected .system index(es) only (may be plugin-protected); add eligible data nodes or if mutable reduce number_of_replicas to %s: %s",
+			maxReplicasStr, formatCappedSettingsPutCmd(sysIdx, body))
+	case len(userIdx) > 1:
+		return fmt.Sprintf("Add eligible data nodes or reduce number_of_replicas to %s: %s",
+			maxReplicasStr, formatCappedSettingsPutCmd(userIdx, body))
+	default:
+		target := singleTargetFallback
+		if len(userIdx) == 1 {
+			target = userIdx[0]
+		}
+		return fmt.Sprintf("Add eligible data nodes or reduce number_of_replicas to %s: %s",
+			maxReplicasStr, formatSettingsPutCmd(target, body))
 	}
 }
 

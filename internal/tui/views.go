@@ -146,11 +146,22 @@ func (m Model) renderMasthead() (string, string) {
 	return row1, row2
 }
 
+func renderMastheadVitalTone(text string, tone CellTone, rwDark bool, st ui.Styles) string {
+	if !st.Color {
+		return text
+	}
+	if tone == ToneFail && rwDark {
+		return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Render(text)
+	}
+	return applyCellTone(text, tone, st)
+}
+
 func (m Model) buildMastheadVitals(availW int) string {
 	if availW < 12 {
 		return ""
 	}
 	st := m.styles
+	rwDark := !m.readOnly && st.Color && st.DarkBg
 	sep := st.Dim.Render(" · ")
 	var parts []string
 
@@ -160,7 +171,7 @@ func (m Model) buildMastheadVitals(availW int) string {
 		priUn, repUn := m.countUnassignedPriRep()
 		switch {
 		case priUn > 0:
-			parts = append(parts, st.Fail.Render(fmt.Sprintf("unassign %d (%dp/%dr)", m.health.UnassignedShards, priUn, repUn)))
+			parts = append(parts, renderMastheadVitalTone(fmt.Sprintf("unassign %d (%dp/%dr)", m.health.UnassignedShards, priUn, repUn), ToneFail, rwDark, st))
 		case m.health.UnassignedShards > 0:
 			parts = append(parts, st.Warn.Render(fmt.Sprintf("unassign %d", m.health.UnassignedShards)))
 		default:
@@ -179,14 +190,14 @@ func (m Model) buildMastheadVitals(availW int) string {
 		clusterRejDelta += np.TotalRejDelta
 	}
 	if clusterRejDelta > 0 {
-		parts = append(parts, st.Fail.Render(fmt.Sprintf("+%.0f rej/s", max(1.0, clusterRejRate))))
+		parts = append(parts, renderMastheadVitalTone(fmt.Sprintf("+%.0f rej/s", max(1.0, clusterRejRate)), ToneFail, rwDark, st))
 	}
 
 	if m.doctorRep != nil {
 		hp := m.doctorRep.Summary.MaxHeapPercent
 		dp := m.doctorRep.Summary.MaxDiskUsedPercent
-		parts = append(parts, applyCellTone(fmt.Sprintf("heap %.0f%%", hp), percentTone(hp, 85, 92), st))
-		parts = append(parts, applyCellTone(fmt.Sprintf("disk %.1f%%", dp), percentTone(dp, 85, 90), st))
+		parts = append(parts, renderMastheadVitalTone(fmt.Sprintf("heap %.0f%%", hp), percentTone(hp, 85, 92), rwDark, st))
+		parts = append(parts, renderMastheadVitalTone(fmt.Sprintf("disk %.1f%%", dp), percentTone(dp, 85, 90), rwDark, st))
 	}
 
 	if m.pollingPaused {
@@ -356,9 +367,21 @@ func (m Model) renderFooter() string {
 		left := " " + st.Warn.Render("CONFIRM WRITE") + "  " + s(m.pendingMethod) + " " + s(redact.URL(m.pendingPath))
 		right := st.Warn.Render("y execute") + "  " + st.Dim.Render("n / Esc cancel ")
 		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
+	case OverlayProfiles:
+		left := " " + st.Title.Render("profiles › switch context")
+		right := st.Dim.Render("Enter switch · j/k move · Esc close ")
+		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
+	case OverlayYank:
+		left := " " + st.Title.Render("yank › copy to clipboard")
+		right := st.Dim.Render("Enter/key select · j/k move · Esc cancel ")
+		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
+	case OverlaySort:
+		left := " " + st.Title.Render("sort › select column")
+		right := st.Dim.Render("Enter/key select · j/k move · Esc cancel ")
+		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
 	case OverlayHelp:
 		left := " " + st.Title.Render("help › keybindings")
-		right := m.formatHints([][2]string{{"j/k", "scroll"}, {"g/G", "top/end"}, {"Esc/?", "close"}})
+		right := m.formatHintsForWidth([][2]string{{"j/k", "scroll"}, {"g/G", "top/end"}, {"Esc/?", "close"}}, max(0, w-lipgloss.Width(left)-1))
 		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
 	}
 
@@ -367,26 +390,54 @@ func (m Model) renderFooter() string {
 	case m.errMsg != "":
 		left = " " + st.Fail.Render("Error: "+render.Truncate(s(m.errMsg), max(12, w-20)))
 	case m.activeStatusMsg() != "":
-		left = " " + st.Pass.Render(render.Truncate(s(m.activeStatusMsg()), max(12, w/2)))
+		statusCap := max(12, w/2)
+		if w < 100 {
+			statusCap = max(14, w/3)
+		}
+		left = " " + st.Pass.Render(render.Truncate(s(m.activeStatusMsg()), statusCap))
 	default:
-		left = " " + st.Dim.Render(render.TruncateMiddle(m.selectionBreadcrumb(), max(12, w/2-2)))
+		crumbCap := max(12, w/2-2)
+		if w < 100 {
+			crumbCap = max(14, w/3)
+		}
+		left = " " + st.Dim.Render(render.TruncateMiddle(m.selectionBreadcrumb(), crumbCap))
 	}
 
-	right := m.formatHints(m.restingHints())
+	right := m.formatHintsForWidth(m.restingHints(), max(0, w-lipgloss.Width(left)-1))
 	return composeBarBetween(left, right, w, st.FooterBar, st.Color)
 }
 
-func (m Model) formatHints(pairs [][2]string) string {
+func (m Model) formatHintPair(p [2]string) string {
 	st := m.styles
-	parts := make([]string, 0, len(pairs))
-	for _, p := range pairs {
-		if !st.Color {
-			parts = append(parts, p[0]+":"+p[1])
-		} else {
-			parts = append(parts, st.Key.Render(p[0])+" "+st.Dim.Render(p[1]))
-		}
+	if !st.Color {
+		return p[0] + " " + p[1]
 	}
-	return strings.Join(parts, "  ") + " "
+	return st.Key.Render(p[0]) + " " + st.Dim.Render(p[1])
+}
+
+func (m Model) formatHintsForWidth(pairs [][2]string, maxW int) string {
+	if maxW <= 0 || len(pairs) == 0 {
+		return ""
+	}
+	kept := make([]string, 0, len(pairs))
+	used := 1 // trailing 1-space right margin
+	for _, p := range pairs {
+		rendered := m.formatHintPair(p)
+		pw := lipgloss.Width(rendered)
+		sepW := 0
+		if len(kept) > 0 {
+			sepW = 2
+		}
+		if used+sepW+pw > maxW {
+			break
+		}
+		kept = append(kept, rendered)
+		used += sepW + pw
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	return strings.Join(kept, "  ") + " "
 }
 
 func (m Model) restingHints() [][2]string {
@@ -504,7 +555,7 @@ func (m Model) renderBodyLines(bodyHeight int) []string {
 		opts := m.buildYankOptions()
 		rows := make([]string, 0, len(opts))
 		for _, o := range opts {
-			rows = append(rows, fmt.Sprintf(" %s  %s ", m.styles.Key.Render(string(o.Key)), o.Label))
+			rows = append(rows, fmt.Sprintf(" %s  %s ", m.styles.Key.Render(string(o.Key)), m.styles.Value.Render(o.Label)))
 		}
 		if len(rows) == 0 {
 			rows = []string{m.styles.Dim.Render(" (nothing selected to yank) ")}
@@ -515,9 +566,9 @@ func (m Model) renderBodyLines(bodyHeight int) []string {
 		opts := m.buildSortOptions()
 		rows := make([]string, 0, len(opts)+1)
 		for _, o := range opts {
-			rows = append(rows, fmt.Sprintf(" %s  %s ", m.styles.Key.Render(string(o.Key)), o.Label))
+			rows = append(rows, fmt.Sprintf(" %s  %s ", m.styles.Key.Render(string(o.Key)), m.styles.Value.Render(o.Label)))
 		}
-		rows = append(rows, fmt.Sprintf(" %s  %s ", m.styles.Key.Render("R"), "Reverse direction"))
+		rows = append(rows, fmt.Sprintf(" %s  %s ", m.styles.Key.Render("R"), m.styles.Value.Render("Reverse direction")))
 		base = m.overlayBottomRightCard(base, "s — Sort Column", rows)
 
 	case OverlayCommand:
@@ -527,7 +578,8 @@ func (m Model) renderBodyLines(bodyHeight int) []string {
 		base = m.overlayBottomDrawer(base, m.renderConfirmDrawerLines(min(6, bodyHeight)))
 
 	case OverlayProfiles:
-		base = m.overlayBottomDrawer(base, m.renderProfilesDrawerLines(min(9, bodyHeight)))
+		drawerH := min(min(9, max(3, len(m.profileList)+2)), bodyHeight)
+		base = m.overlayBottomDrawer(base, m.renderProfilesDrawerLines(drawerH))
 	}
 
 	return padLinesToHeight(base, bodyHeight)
@@ -771,13 +823,13 @@ func (m Model) renderShardsTable(width, height int) []string {
 	s := redact.SanitizeInline
 	rows := m.filteredShards()
 	cols := []Column{
-		{Title: "INDEX", MinWidth: 16, Weight: 3, TruncMiddle: true},
+		{Title: "INDEX", MinWidth: 14, Weight: 3, TruncMiddle: true},
 		{Title: "SHD", MinWidth: 4, Weight: 0, RightAlign: true},
-		{Title: "STATE", MinWidth: 11, Weight: 1},
-		{Title: "DOCS", MinWidth: 8, Weight: 1, RightAlign: true},
+		{Title: "STATE", MinWidth: 10, Weight: 1},
+		{Title: "DOCS", MinWidth: 6, Weight: 1, RightAlign: true},
 		{Title: "SIZE", MinWidth: 9, Weight: 1, RightAlign: true},
-		{Title: "NODE", MinWidth: 12, Weight: 2, TruncMiddle: true},
-		{Title: "REASON", MinWidth: 14, Weight: 2},
+		{Title: "NODE", MinWidth: 10, Weight: 2, TruncMiddle: true},
+		{Title: "REASON", MinWidth: 10, Weight: 2},
 	}
 	ts := m.tableStates[ViewShards]
 	res := renderVirtualStyledTable(
@@ -999,7 +1051,7 @@ func (m Model) renderCommandDrawerLines(maxH int) []string {
 	hdr := renderBandBetween("COMMAND PALETTE", "Enter execute · Tab complete · Esc close", w, st)
 	lines := []string{hdr}
 	if len(items) == 0 {
-		lines = append(lines, st.Dim.Render("  (custom command — press Enter to run)"))
+		lines = append(lines, renderSurfaceLine("  (custom command — press Enter to run)", w, st.Masthead2, st.Color))
 		return lines
 	}
 	sel := min(max(0, m.paletteSel), len(items)-1)
@@ -1016,7 +1068,18 @@ func (m Model) renderCommandDrawerLines(maxH int) []string {
 		}
 		cleanCmd := s(it.Command)
 		cleanDesc := s(it.Desc)
-		rowPlain := fmt.Sprintf(" :%-18s %-48s %8s", render.Truncate(cleanCmd, 18), render.Truncate(cleanDesc, 48), hk)
+		prefix := " "
+		if !st.Color {
+			if i == sel {
+				prefix = "> "
+			} else {
+				prefix = "  "
+			}
+		}
+		cmdCell := render.PadRight(":"+render.Truncate(cleanCmd, 18), 19)
+		descW := max(12, min(48, w-len(prefix)-19-10))
+		descCell := render.PadRight(render.Truncate(cleanDesc, descW), descW)
+		rowPlain := fmt.Sprintf("%s%s %s %8s", prefix, cmdCell, descCell, hk)
 		if i == sel {
 			lines = append(lines, renderSurfaceLine(rowPlain, w, st.SelectedRow, st.Color))
 		} else {
@@ -1075,18 +1138,37 @@ func (m Model) renderProfilesDrawerLines(maxH int) []string {
 		})
 	}
 	ts := TableState{Selected: m.profileSel}
-	body := renderStyledTable(cols, tRows, &ts, w, max(2, maxH-1), "No profiles", st)
+	bodyH := min(max(2, maxH-1), len(tRows)+1)
+	body := renderStyledTable(cols, tRows, &ts, w, bodyH, "No profiles", st)
+	selRel := ts.Selected - ts.Offset
+	for idx := 1; idx < len(body); idx++ {
+		if idx-1 == selRel {
+			continue
+		}
+		body[idx] = renderSurfaceLine(body[idx], w, st.Masthead2, st.Color)
+	}
 	return append([]string{hdr}, body...)
 }
 
 func (m Model) helpLines() []string {
 	st := m.styles
+	descW := max(20, m.width-32)
+	indent := strings.Repeat(" ", 31)
 	var out []string
 	out = append(out, " "+st.Title.Render("es9s — Keybindings & Workflow Reference"), "")
 	for _, sec := range helpSections {
 		out = append(out, " "+st.Section.Render(sec.Title))
 		for _, r := range sec.Rows {
-			out = append(out, fmt.Sprintf("   %-26s %s", st.Key.Render(r.Key), r.Desc))
+			keyCol := st.Key.Render(render.PadRight(r.Key, 28))
+			wrapped := render.WrapLine(r.Desc, descW)
+			if len(wrapped) == 0 {
+				out = append(out, "  "+keyCol)
+				continue
+			}
+			out = append(out, "  "+keyCol+" "+wrapped[0])
+			for _, cont := range wrapped[1:] {
+				out = append(out, indent+cont)
+			}
 		}
 		out = append(out, "")
 	}

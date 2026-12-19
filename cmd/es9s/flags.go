@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
@@ -55,6 +57,8 @@ type cliRuntime struct {
 	compactFlag   bool
 	allowWrite    bool
 	noColor       bool
+	darkBgCached  bool
+	darkBgVal     bool
 }
 
 func defaultRuntime() *cliRuntime {
@@ -161,8 +165,48 @@ func (rt *cliRuntime) writeJSON(v any) error {
 }
 
 func (rt *cliRuntime) styles() ui.Styles {
-	color := !rt.noColor && rt.env("NO_COLOR") == "" && rt.env("TERM") != "dumb" && rt.isTTY(rt.stdout) && !rt.useJSON()
-	return ui.NewStyles(color)
+	termVal := strings.TrimSpace(rt.env("TERM"))
+	color := !rt.noColor && rt.env("NO_COLOR") == "" && !strings.EqualFold(termVal, "dumb") && rt.isTTY(rt.stdout) && !rt.useJSON()
+	if !color {
+		return ui.NewStylesWithBg(false, true)
+	}
+	return ui.NewStylesWithBg(true, rt.detectDarkBackground())
+}
+
+func (rt *cliRuntime) detectDarkBackground() bool {
+	if rt.darkBgCached {
+		return rt.darkBgVal
+	}
+	darkBg := true
+	if envDark, ok := parseColorFGBGDark(rt.env("COLORFGBG")); ok {
+		darkBg = envDark
+	} else if fIn, ok1 := rt.stdin.(*os.File); ok1 && fIn != nil {
+		if fOut, ok2 := rt.stdout.(*os.File); ok2 && fOut != nil && rt.isTTY(rt.stdout) && term.IsTerminal(fIn.Fd()) && term.IsTerminal(fOut.Fd()) {
+			darkBg = lipgloss.HasDarkBackground(fIn, fOut)
+		}
+	}
+	rt.darkBgCached = true
+	rt.darkBgVal = darkBg
+	return darkBg
+}
+
+func parseColorFGBGDark(val string) (bool, bool) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return true, false
+	}
+	idx := strings.LastIndexByte(val, ';')
+	if idx < 0 || idx+1 >= len(val) {
+		return true, false
+	}
+	bg, err := strconv.Atoi(strings.TrimSpace(val[idx+1:]))
+	if err != nil || bg < 0 {
+		return true, false
+	}
+	if bg == 7 || bg == 15 || bg == 230 || bg == 231 || (bg >= 250 && bg <= 255) {
+		return false, true
+	}
+	return true, true
 }
 
 func (rt *cliRuntime) effectiveConfigPath() (string, error) {

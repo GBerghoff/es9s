@@ -69,5 +69,5 @@
 5. **Lazy TLS/mTLS initialization and master-timeout `?local=true` resilience.**
    CA and client certificates are loaded only for `https://` endpoints, and `HealthResilient`, `CatIndicesResilient`, and `CatShardsResilient` automatically retry with `?local=true` on master/cluster-manager timeouts (`503`/`504`) so the TUI remains usable during master elections.
 
-6. **Viewport virtualization and low-token rendering.**
+6. **Visible-row TUI slicing and compact CLI output.**
    TUI tables maintain stable entity-key cursor locking (`SyncRows`) and slice collections to visible terminal rows before cell formatting or ANSI styling. CLI formatters (`--text`, `--short`, `-c`) prune `YES` allocation deciders, deduplicate shard/ILM/breaker findings, and collapse `>32`-element float vectors to `[<numeric_array len=N>]`.

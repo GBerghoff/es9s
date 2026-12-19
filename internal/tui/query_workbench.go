@@ -969,6 +969,27 @@ func (m *Model) rebuildQueryJSONLines() {
 	m.recomputeQueryMatches()
 }
 
+func (m *Model) restyleQueryOutputForTheme() {
+	if len(m.queryOutput) > 0 && strings.HasPrefix(ansi.Strip(m.queryOutput[0]), " Error: ") && len(m.queryRawBytes) > 0 {
+		errHeader := m.styles.Fail.Render(ansi.Strip(m.queryOutput[0]))
+		formatted := render.FormatJSON(m.queryRawBytes, m.styles)
+		m.queryOutput = append([]string{errHeader, ""}, strings.Split(strings.TrimRight(formatted, "\n"), "\n")...)
+		m.recomputeQueryMatches()
+		return
+	}
+	if len(m.queryRawBytes) > 0 {
+		m.rebuildQueryJSONLines()
+		return
+	}
+	if len(m.queryOutput) == 1 {
+		m.queryOutput = []string{m.styles.Fail.Render(ansi.Strip(m.queryOutput[0]))}
+	}
+	if m.queryHitDetailIdx >= 0 {
+		m.rebuildSingleHitDetailLines()
+	}
+	m.recomputeQueryMatches()
+}
+
 func (m Model) activeQueryTextLines() []string {
 	if m.queryHitDetailOpen {
 		return m.queryHitDetailLines
@@ -1536,8 +1557,12 @@ func (m Model) renderQuerySchemaRail(width, height int) []string {
 		badgeW := lipgloss.Width(badge)
 		pathW := max(4, width-badgeW-3)
 		pathCol := padPlainCell(s(f.Path), pathW, false, true)
-		plainRow := " " + pathCol + " " + badge
 		if i == sel && m.queryPane == QPaneSchema {
+			lead := " "
+			if !st.Color {
+				lead = ">"
+			}
+			plainRow := lead + pathCol + " " + badge
 			out = append(out, renderSurfaceLine(plainRow, width, st.SelectedRow, st.Color))
 		} else {
 			bStyled := st.Accent.Render(badge)
@@ -1577,6 +1602,12 @@ func compactSchemaTypeBadge(f render.FieldMapping) string {
 		return "int"
 	case t == "float" || t == "double" || t == "half_float" || t == "scaled_float":
 		return "flt"
+	case t == "boolean":
+		return "bool"
+	case t == "object":
+		return "obj"
+	case t == "date_nanos":
+		return "date_n"
 	case strings.HasPrefix(t, "dense_vector[") || strings.HasPrefix(t, "knn_vector["):
 		start := strings.IndexByte(t, '[')
 		end := strings.IndexByte(t, ']')
@@ -1770,6 +1801,7 @@ func (m Model) cachedSoftWrapQueryLines(lines []string, width, activeMatchLine i
 		width:           width,
 		activeMatchLine: activeMatchLine,
 		hasColor:        m.styles.Color,
+		darkBg:          m.styles.DarkBg,
 	}
 	rc.mu.Lock()
 	if rc.queryWrapValid && rc.queryWrapKey == key {
