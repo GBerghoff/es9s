@@ -69,7 +69,7 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 			}
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), filtered)
+				return rt.writeJSON(filtered)
 			}
 			if rt.shortFlag {
 				_, err = rt.output().Write([]byte(render.IndicesShort(filtered, rt.styles())))

@@ -65,22 +65,22 @@ fix:     Set replicas to 0 for single-node clusters: es9s req PUT /payments-2026
 | Command | Purpose |
 |---------|---------|
 | `es9s` | Launch interactive TUI (requires a TTY) |
-| `es9s doctor` | Diagnose cluster health, node thresholds, unassigned shards, ILM/ISM errors, and JVM circuit breakers |
+| `es9s doctor` | Diagnose cluster health, node thresholds, unassigned shards, ILM/ISM errors, rollover alias/template gaps, closed indices, write blocks, and JVM circuit breakers |
 | `es9s indices [pattern]` | List indices (`--unhealthy`, `--sort name\|docs\|size\|health`, `--include-system`; keeps `.ds-*` by default) |
 | `es9s shards [index]` | List shard states and unassigned reasons (`--index`, `--unassigned`, `--include-system`) |
 | `es9s aliases [pattern]` | List alias-to-index mappings (`--pattern` matches alias or index, `--write-only`) |
 | `es9s nodes [node]` | List nodes (`--node` name or glob), `--thread-pools` (`--active`), and `--hot-threads` |
 | `es9s tasks` | List active cluster tasks (`--node` name or glob, `--action`) |
 | `es9s explain [index]` | Explain unassigned shard allocation (`--index`, `--shard`, `--primary`, `--raw`) |
-| `es9s inspect <index>` | Show summary, flattened `--mappings`, `--settings`, and `--sample N` docs (`0` skips search; `--raw` keeps vectors) |
+| `es9s inspect <index>` | Show summary, aliases, root `dynamic`/`_source` options, flattened `--mappings` (`[meta]`), `--settings`, and `--sample N` docs (`0` skips search; `--raw` keeps vectors) |
 | `es9s query [index]` | Search via Lucene (`-q`), JSON DSL (`-d`, `@file`, `-`), ES\|QL (`--esql`), or OpenSearch PPL (`--ppl`), with `--size`, `--sort`, `--fields`, `--raw` |
-| `es9s req <METHOD> <PATH>` | Send a REST request (`-d`, `--compact` to collapse vector arrays); mutating requests blocked unless `--allow-write` is set |
-| `es9s diff <left> <right>` | Compare field mappings, analyzers, vector dims, and settings across indices, profiles (`staging:idx prod:idx`), or cluster URLs (`--mappings-only`, `--settings-only`, `--left-profile`/`--right-profile`, `--left-url`/`--right-url`, `--ccs`, `--exit-zero`) |
-| `es9s snapshots [repo]` | List snapshot repositories and recent/failed snapshots (`--failed`, `--limit`) |
+| `es9s req <METHOD> <PATH>` | Send a REST request (`-d`, `-c`/`--compact` to minify JSON and collapse vector arrays); mutating requests blocked unless `--allow-write` is set |
+| `es9s diff <left> <right>` | Compare field mappings, analyzers, vector dims/similarity, root `dynamic`/`_source`, and settings across indices, profiles (`staging:idx prod:idx`), or cluster URLs (`--mappings-only`, `--settings-only`, `--left-profile`/`--right-profile`, `--left-url`/`--right-url`, `--ccs`, `--exit-zero`) |
+| `es9s snapshots [repo]` | Audit snapshot repositories, SLM policies, uncovered user indices, and recent/failed snapshots (`--failed`, `--limit`) |
 | `es9s profile <subcommand>` | Manage saved profiles (`list`, `show`, `add --use`, `use`, `rm`; supports env-backed `--api-key-env`, `--password-env`, and `--bearer-env`) |
 | `es9s completion <shell>` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`) with dynamic `-P` profile completion |
 
-Global flags: `-P`/`--profile`, `--url`, `--cloud-id`, `-u`/`--user`, `-p`/`--password` (`--password-stdin`), `--api-key` (`--api-key-stdin`), `--bearer` (`--bearer-stdin`), `--aws-sigv4` (`--aws-region`, `--aws-service`, `--aws-profile`), `--cacert`, `--cert`/`--key`, `-H`/`--header`, `-k`/`--insecure`, `--timeout`, `--config`, `--allow-write`, `--short` (`-s`), `--json`, `--text`, `--no-color`. Stdout switches to JSON automatically when piped unless `--text` or `--short` is passed.
+Global flags: `-P`/`--profile`, `--url`, `--cloud-id`, `-u`/`--user`, `-p`/`--password` (`--password-stdin`), `--api-key` (`--api-key-stdin`), `--bearer` (`--bearer-stdin`), `--aws-sigv4` (`--aws-region`, `--aws-service`, `--aws-profile`), `--cacert`, `--cert`/`--key`, `-H`/`--header`, `-k`/`--insecure`, `--timeout`, `--config`, `--allow-write`, `--short` (`-s`), `--json`, `-c`/`--compact`, `--text`, `--no-color`. Stdout switches to JSON automatically when piped unless `--text` or `--short` is passed.
 
 ### Connection Precedence & Exit Codes
 
@@ -130,4 +130,4 @@ Supported environment variables:
 npx skills add GBerghoff/es9s
 ```
 
-Start agents with `es9s doctor --short --no-color` (~80 tokens) or `es9s doctor --json` instead of raw `curl`. Credentials in URLs, headers, and errors are redacted as `[REDACTED]`, and terminal control sequences in cluster strings are stripped or escaped. See [`skills/es9s/SKILL.md`](skills/es9s/SKILL.md).
+Start agents with `es9s doctor --text` (or `--short`) instead of raw `curl`. Credentials in URLs, headers, and errors are redacted as `[REDACTED]`, and terminal control sequences in cluster strings are stripped or escaped. See [`skills/es9s/SKILL.md`](skills/es9s/SKILL.md).

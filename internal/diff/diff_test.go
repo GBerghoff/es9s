@@ -926,3 +926,70 @@ func TestLinearMergeAndTwoPointerDiffFieldMappings(t *testing.T) {
 		t.Fatalf("unexpected two-pointer diff output: %+v", diffs)
 	}
 }
+
+func TestRootMappingOptionsAndTypeMismatchMetaPreservation(t *testing.T) {
+	leftMap := map[string]any{
+		"staging": map[string]any{
+			"mappings": map[string]any{
+				"dynamic": "true",
+				"_source": map[string]any{"excludes": []any{"embedding"}},
+				"properties": map[string]any{
+					"query_vector": map[string]any{
+						"type":       "dense_vector",
+						"dims":       384,
+						"similarity": "cosine",
+					},
+					"price": map[string]any{
+						"type":           "scaled_float",
+						"scaling_factor": 100,
+					},
+				},
+			},
+		},
+	}
+	rightMap := map[string]any{
+		"prod": map[string]any{
+			"mappings": map[string]any{
+				"dynamic": "strict",
+				"properties": map[string]any{
+					"query_vector": map[string]any{
+						"type":       "dense_vector",
+						"dims":       512,
+						"similarity": "dot_product",
+					},
+					"price": map[string]any{
+						"type":           "scaled_float",
+						"scaling_factor": 1000,
+					},
+				},
+			},
+		},
+	}
+
+	rep := CompareRaw(
+		TargetSummary{Label: "staging", Index: "staging"},
+		TargetSummary{Label: "prod", Index: "prod"},
+		leftMap, nil, rightMap, nil,
+		Options{MappingsOnly: true},
+	)
+	if rep.Summary.MappingChanges != 4 || rep.Summary.Breaking != 3 || rep.Summary.Warning != 1 {
+		t.Fatalf("expected 4 mapping changes (3 breaking, 1 warning), got summary=%+v diffs=%+v", rep.Summary, rep.MappingDiffs)
+	}
+
+	byPath := make(map[string]FieldDiff, len(rep.MappingDiffs))
+	for _, d := range rep.MappingDiffs {
+		byPath[d.Path] = d
+	}
+	if d, ok := byPath["_dynamic"]; !ok || d.Severity != SeverityBreaking || d.LeftType != "true" || d.RightType != "strict" {
+		t.Fatalf("expected breaking _dynamic true->strict diff, got %+v", d)
+	}
+	if d, ok := byPath["_source"]; !ok || d.Severity != SeverityWarning || !strings.Contains(d.Detail, "excludes:[embedding]") {
+		t.Fatalf("expected warning _source excludes diff, got %+v", d)
+	}
+	if d, ok := byPath["query_vector"]; !ok || d.LeftMeta != "cosine" || d.RightMeta != "dot_product" || !strings.Contains(d.Detail, "similarity cosine -> dot_product") {
+		t.Fatalf("expected query_vector type_mismatch to preserve similarity cosine->dot_product, got %+v", d)
+	}
+	if d, ok := byPath["price"]; !ok || d.Severity != SeverityBreaking || !strings.Contains(d.Detail, "scaling_factor:100") {
+		t.Fatalf("expected breaking scaled_float scaling_factor diff, got %+v", d)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/config"
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/render"
 	"github.com/GBerghoff/es9s/internal/ui"
 )
 
@@ -51,6 +52,7 @@ type cliRuntime struct {
 	jsonFlag      bool
 	textFlag      bool
 	shortFlag     bool
+	compactFlag   bool
 	allowWrite    bool
 	noColor       bool
 }
@@ -99,6 +101,7 @@ func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf.BoolVar(&rt.jsonFlag, "json", false, "Emit machine-readable JSON output (default when piped)")
 	pf.BoolVar(&rt.textFlag, "text", false, "Force human-readable text output even when piped")
 	pf.BoolVarP(&rt.shortFlag, "short", "s", false, "Print a compact summary (overrides piped JSON auto-switch)")
+	pf.BoolVarP(&rt.compactFlag, "compact", "c", false, "Emit compact single-line JSON (and collapse >32-element numeric arrays in req)")
 	pf.BoolVar(&rt.allowWrite, "allow-write", false, "Allow mutating PUT/POST/DELETE/PATCH requests")
 	pf.BoolVar(&rt.noColor, "no-color", false, "Disable ANSI terminal colors")
 }
@@ -145,6 +148,13 @@ func (rt *cliRuntime) output() io.Writer {
 		return rt.out
 	}
 	return rt.stdout
+}
+
+func (rt *cliRuntime) writeJSON(v any) error {
+	if rt.compactFlag {
+		return render.WriteJSONCompact(rt.output(), v)
+	}
+	return render.WriteJSON(rt.output(), v)
 }
 
 func (rt *cliRuntime) styles() ui.Styles {

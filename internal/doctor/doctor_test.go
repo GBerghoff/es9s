@@ -966,3 +966,62 @@ func TestIsDataCapableRoleAndDeciderPriority(t *testing.T) {
 		t.Fatalf("expected throttling (priority 10) to beat same_shard (priority 5), got %+v", fThrottle)
 	}
 }
+
+func TestDiagnoseClosedIndexWriteBlocksAndRolloverMisconfig(t *testing.T) {
+	fFalse := false
+	op := &client.IndexOperationalSnapshot{
+		Indices: []client.IndexInfo{
+			{Index: "legacy-archive-2025", Health: "green", Status: "close"},
+			{Index: "events-000001", Health: "green", Status: "open"},
+		},
+		Aliases: []client.IndexAliasBinding{
+			{Alias: "legacy-archive", Index: "legacy-archive-2025"},
+			{Alias: "events-read", Index: "events-000001", IsWriteIndex: &fFalse},
+			{Alias: "events-write", Index: "events-000000", IsWriteIndex: &fFalse},
+		},
+		WriteBlocks: map[string][]string{
+			"events-000001": {"read_only_allow_delete"},
+		},
+		RolloverConfigs: []client.IndexRolloverConfig{
+			{
+				Index:              "events-000001",
+				Source:             "ilm",
+				Policy:             "events-ilm",
+				RolloverAlias:      "events-write",
+				PolicyHasRollover:  true,
+				RolloverConditions: "max_age=1d, max_docs=100",
+			},
+		},
+		TemplatePatterns: []string{"logs-*"},
+		TemplatesChecked: true,
+	}
+
+	rep, err := DiagnoseSnapshot(context.Background(), nil, Snapshot{
+		Info:        &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+		Health:      &client.ClusterHealth{ClusterName: "op-check", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1, ActivePrimaryShards: 2, ActiveShards: 2},
+		Operational: op,
+	})
+	if err != nil {
+		t.Fatalf("DiagnoseSnapshot failed: %v", err)
+	}
+	if rep.ExitCode != exitcode.Warning {
+		t.Fatalf("expected exit 1 when closed index is behind alias + write block + rollover misconfig, got %d", rep.ExitCode)
+	}
+
+	byCode := make(map[string]Finding, len(rep.Findings))
+	for _, f := range rep.Findings {
+		byCode[f.Code] = f
+	}
+	if f, ok := byCode["CLOSED_INDEX"]; !ok || f.Severity != SeverityWarning || !strings.Contains(f.Explanation, "behind alias legacy-archive") {
+		t.Fatalf("expected warning CLOSED_INDEX noting legacy-archive alias, got %+v", f)
+	}
+	if f, ok := byCode["INDEX_WRITE_BLOCK"]; !ok || !strings.Contains(f.Explanation, "read_only_allow_delete") {
+		t.Fatalf("expected INDEX_WRITE_BLOCK for read_only_allow_delete, got %+v", f)
+	}
+	if f, ok := byCode["ROLLOVER_MISCONFIGURED"]; !ok ||
+		!strings.Contains(f.Title, "[max_age=1d, max_docs=100]") ||
+		!strings.Contains(f.Explanation, "no index template matches events-*") ||
+		!strings.Contains(f.Explanation, "is_write_index=false") {
+		t.Fatalf("expected full ROLLOVER_MISCONFIGURED details, got %+v", f)
+	}
+}

@@ -189,7 +189,7 @@ func (rt *cliRuntime) globalOverrides(cmd *cobra.Command, authVals stdinResolved
 
 func writeDiffReport(rt *cliRuntime, rep *diff.Report) error {
 	if rt.useJSON() {
-		return render.WriteJSON(rt.output(), rep)
+		return rt.writeJSON(rep)
 	}
 	if rt.shortFlag {
 		_, err := rt.output().Write([]byte(render.DiffShort(rep, rt.styles())))

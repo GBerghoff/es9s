@@ -188,3 +188,55 @@ func TestCLISnapshotsEmptyClusterEmitsEmptyArrays(t *testing.T) {
 		t.Fatalf("expected exit 5 for explicit repo on empty cluster, got code=%d err=%q", code, errOut)
 	}
 }
+
+func TestCLISnapshotsEnrichedDetailSLMUncoveredAndCompactJSON(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_snapshot":
+			_, _ = w.Write([]byte(`{"dr-repo":{"type":"fs","settings":{"location":"/tmp/repo"}}}`))
+		case "/_cat/snapshots/dr-repo":
+			_, _ = w.Write([]byte(`[{"id":"snap-1","status":"PARTIAL","start_epoch":"1700000000","start_time":"01:00:00","duration":"200ms","indices":"2","successful_shards":"1","failed_shards":"1","total_shards":"2"}]`))
+		case "/_snapshot/dr-repo/_all":
+			_, _ = w.Write([]byte(`{"snapshots":[{"snapshot":"snap-1","indices":["orders","analytics"],"include_global_state":false,"failures":[{"index":"analytics","shard_id":0,"reason":"primary shard is not allocated","status":"INTERNAL_SERVER_ERROR"}]}]}`))
+		case "/_slm/status":
+			_, _ = w.Write([]byte(`{"operation_mode":"RUNNING"}`))
+		case "/_slm/policy":
+			_, _ = w.Write([]byte(`{}`))
+		case "/_cat/indices":
+			_, _ = w.Write([]byte(`[{"health":"green","status":"open","index":"orders","pri":"1","rep":"0"},{"health":"green","status":"open","index":"billing","pri":"1","rep":"0"},{"health":"red","status":"open","index":"analytics","pri":"1","rep":"0"}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	compactOut, errOut, code := runSnapshotsCLI(cfgPath, false, "snapshots", "--url", srv.URL, "--json", "-c")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("snapshots --json -c failed: code=%d err=%q", code, errOut)
+	}
+	if strings.Count(strings.TrimSpace(compactOut), "\n") != 0 {
+		t.Fatalf("expected single-line compact JSON with -c, got:\n%s", compactOut)
+	}
+	var res render.SnapshotsResult
+	if err := json.Unmarshal([]byte(compactOut), &res); err != nil {
+		t.Fatalf("invalid compact JSON: %v\n%s", err, compactOut)
+	}
+	if res.SLM == nil || res.SLM.OperationMode != "RUNNING" || res.SLM.PolicyCount == nil || *res.SLM.PolicyCount != 0 {
+		t.Fatalf("expected SLM RUNNING with 0 policies, got %+v", res.SLM)
+	}
+	if strings.Join(res.UncoveredIndices, ",") != "analytics,billing" {
+		t.Fatalf("expected analytics (failed shard) and billing (omitted) in uncovered_indices, got %+v", res.UncoveredIndices)
+	}
+	if len(res.Snapshots) != 1 || len(res.Snapshots[0].Failures) != 1 || res.Snapshots[0].Failures[0].Reason != "primary shard is not allocated" {
+		t.Fatalf("expected enriched snapshot failures, got %+v", res.Snapshots)
+	}
+
+	txtOut, _, code := runSnapshotsCLI(cfgPath, true, "snapshots", "--url", srv.URL, "--text", "--no-color")
+	if code != exitcode.OK || !strings.Contains(txtOut, "SLM: RUNNING (0 policies)") || !strings.Contains(txtOut, "UNCOVERED USER INDICES: analytics, billing") || !strings.Contains(txtOut, "primary shard is not allocated") {
+		t.Fatalf("unexpected enriched snapshots --text output:\n%s", txtOut)
+	}
+}

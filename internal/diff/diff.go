@@ -116,14 +116,17 @@ type SettingDiff struct {
 
 // Report is the structured diff output across mappings and settings.
 type Report struct {
-	Left         TargetSummary `json:"left"`
-	Right        TargetSummary `json:"right"`
-	Identical    bool          `json:"identical"`
-	ExitCode     int           `json:"exit_code"`
-	Summary      DiffSummary   `json:"summary"`
-	MappingDiffs []FieldDiff   `json:"mapping_diffs"`
-	SettingDiffs []SettingDiff `json:"setting_diffs"`
-	Warnings     []string      `json:"warnings,omitempty"`
+	Left              TargetSummary `json:"left"`
+	Right             TargetSummary `json:"right"`
+	Identical         bool          `json:"identical"`
+	ExitCode          int           `json:"exit_code"`
+	Summary           DiffSummary   `json:"summary"`
+	MappingDiffs      []FieldDiff   `json:"mapping_diffs"`
+	SettingDiffs      []SettingDiff `json:"setting_diffs"`
+	UnchangedFields   []string      `json:"unchanged_fields,omitempty"`
+	UnchangedSettings []string      `json:"unchanged_settings,omitempty"`
+	UnchangedRoot     string        `json:"unchanged_root,omitempty"`
+	Warnings          []string      `json:"warnings,omitempty"`
 }
 
 // FieldMapping represents one flattened field extracted from a raw _mapping response.
@@ -649,6 +652,15 @@ func CompareRaw(
 		rep.Warnings = append(rep.Warnings, collectMappingConflictWarnings("left", leftFlat)...)
 		rep.Warnings = append(rep.Warnings, collectMappingConflictWarnings("right", rightFlat)...)
 		rep.MappingDiffs = diffFieldMappings(leftFlat, rightFlat)
+		rep.UnchangedFields = collectUnchangedFields(leftFlat, rightFlat)
+		if len(leftRawMappings) > 0 && len(rightRawMappings) > 0 {
+			rootDiffs, unchangedRoot := diffRootMappingOptionsWithUnchanged(leftRawMappings, rightRawMappings)
+			rep.UnchangedRoot = unchangedRoot
+			if len(rootDiffs) > 0 {
+				rep.MappingDiffs = append(rep.MappingDiffs, rootDiffs...)
+				sortFieldDiffs(rep.MappingDiffs)
+			}
+		}
 	}
 
 	if needSettings {
@@ -665,6 +677,7 @@ func CompareRaw(
 		rep.Warnings = append(rep.Warnings, leftWarns...)
 		rep.Warnings = append(rep.Warnings, rightWarns...)
 		rep.SettingDiffs = diffEffectiveSettings(leftEff, rightEff)
+		rep.UnchangedSettings = collectUnchangedSettings(leftEff, rightEff)
 	}
 
 	tallyReportSummary(rep, opts.ExitZero)
@@ -856,6 +869,30 @@ func extractMappingMeta(rawTyp string, def map[string]any) (meta, analyzer, sear
 	if ig := redact.SanitizeInline(formatMappingInt(def["ignore_above"])); ig != "" {
 		parts = append(parts, "ignore_above:"+ig)
 	}
+	if isMappingExplicitFalse(def["index"]) {
+		parts = append(parts, "index=false")
+	}
+	if isMappingExplicitFalse(def["doc_values"]) {
+		parts = append(parts, "doc_values=false")
+	}
+	if isMappingExplicitFalse(def["enabled"]) {
+		parts = append(parts, "enabled=false")
+	}
+	if isMappingExplicitTrue(def["fielddata"]) {
+		parts = append(parts, "fielddata=true")
+	}
+	if isMappingExplicitTrue(def["store"]) {
+		parts = append(parts, "store=true")
+	}
+	if isMappingExplicitFalse(def["coerce"]) {
+		parts = append(parts, "coerce=false")
+	}
+	if nv := cleanMappingScalar(def["null_value"]); nv != "" {
+		parts = append(parts, "null_value:"+nv)
+	}
+	if ct := formatCopyToMeta(def["copy_to"]); ct != "" {
+		parts = append(parts, "copy_to:"+ct)
+	}
 	parts = appendTypeSpecificMeta(parts, rawTyp, def)
 	meta = redact.SanitizeInline(strings.Join(parts, " · "))
 	return meta, analyzer, searchAnalyzer, normalizer, similarity
@@ -866,6 +903,10 @@ func appendTypeSpecificMeta(parts []string, rawTyp string, def map[string]any) [
 	case "date":
 		if fmtStr := cleanMappingStr(def["format"]); fmtStr != "" {
 			parts = append(parts, fmtStr)
+		}
+	case "scaled_float":
+		if sf := cleanMappingScalar(def["scaling_factor"]); sf != "" {
+			parts = append(parts, "scaling_factor:"+sf)
 		}
 	case "semantic_text":
 		if infID := cleanMappingStr(def["inference_id"]); infID != "" {
@@ -901,9 +942,6 @@ func formatConstantKeywordValue(def map[string]any) (string, bool) {
 func appendDenseVectorMeta(parts []string, def map[string]any) []string {
 	if elemType := cleanMappingStr(def["element_type"]); elemType != "" && !strings.EqualFold(elemType, "float") {
 		parts = append(parts, "element_type:"+elemType)
-	}
-	if isMappingExplicitFalse(def["index"]) {
-		parts = append(parts, "index=false")
 	}
 	if idxOpts, ok := def["index_options"].(map[string]any); ok {
 		if optType := cleanMappingStr(idxOpts["type"]); optType != "" {
@@ -981,6 +1019,235 @@ func isMappingExplicitFalse(v any) bool {
 	default:
 		return false
 	}
+}
+
+func isMappingExplicitTrue(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return val
+	case string:
+		return strings.EqualFold(strings.TrimSpace(val), "true")
+	default:
+		return false
+	}
+}
+
+func formatCopyToMeta(v any) string {
+	switch val := v.(type) {
+	case string:
+		return redact.SanitizeInline(strings.TrimSpace(val))
+	case []any:
+		var items []string
+		for _, item := range val {
+			if s := cleanMappingStr(item); s != "" {
+				items = append(items, s)
+			}
+		}
+		items = sortDedupStrings(items)
+		return strings.Join(items, ",")
+	default:
+		return ""
+	}
+}
+
+func diffRootMappingOptionsWithUnchanged(leftRaw, rightRaw map[string]any) ([]FieldDiff, string) {
+	lDyn, lSrc, lRout := extractRootMappingOptions(leftRaw)
+	rDyn, rSrc, rRout := extractRootMappingOptions(rightRaw)
+
+	var out []FieldDiff
+	var same []string
+	if lDyn != rDyn {
+		out = append(out, FieldDiff{
+			Path:      "_dynamic",
+			Kind:      MappingTypeMismatch,
+			Severity:  SeverityBreaking,
+			LeftType:  lDyn,
+			RightType: rDyn,
+			Detail:    fmt.Sprintf("root dynamic mapping %s -> %s", lDyn, rDyn),
+		})
+	} else {
+		same = append(same, "_dynamic="+lDyn)
+	}
+	if lSrc != rSrc {
+		sev := SeverityWarning
+		if strings.Contains(lSrc, "disabled") || strings.Contains(rSrc, "disabled") {
+			sev = SeverityBreaking
+		}
+		out = append(out, FieldDiff{
+			Path:      "_source",
+			Kind:      MappingMetaChanged,
+			Severity:  sev,
+			LeftMeta:  lSrc,
+			RightMeta: rSrc,
+			Detail:    fmt.Sprintf("_source %s -> %s", lSrc, rSrc),
+		})
+	} else {
+		same = append(same, "_source="+lSrc)
+	}
+	if lRout != rRout {
+		out = append(out, FieldDiff{
+			Path:      "_routing",
+			Kind:      MappingTypeMismatch,
+			Severity:  SeverityBreaking,
+			LeftType:  lRout,
+			RightType: rRout,
+			Detail:    fmt.Sprintf("_routing %s -> %s", lRout, rRout),
+		})
+	}
+	return out, strings.Join(same, ", ")
+}
+
+// DescribeRootMappingOptions returns a compact "dynamic=<mode> · _source=<desc>" summary for inspect.
+func DescribeRootMappingOptions(raw map[string]any) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	dyn, src, rout := extractRootMappingOptions(raw)
+	parts := []string{"dynamic=" + dyn, "_source=" + src}
+	if rout != "optional" {
+		parts = append(parts, "_routing="+rout)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func collectUnchangedFields(left, right []FieldMapping) []string {
+	left = ensureSortedFieldMappings(left)
+	right = ensureSortedFieldMappings(right)
+	var same []string
+	i, j := 0, 0
+	for i < len(left) && j < len(right) {
+		lf, rf := left[i], right[j]
+		switch {
+		case lf.Path < rf.Path:
+			i++
+		case lf.Path > rf.Path:
+			j++
+		default:
+			if _, changed := compareSingleField(lf, rf); !changed {
+				same = append(same, lf.Path+":"+lf.Type)
+			}
+			i++
+			j++
+		}
+	}
+	return same
+}
+
+func collectUnchangedSettings(left, right map[string]string) []string {
+	if len(left) == 0 || len(right) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(left))
+	for k := range left {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var same []string
+	for _, k := range keys {
+		if rv, ok := right[k]; ok && left[k] == rv {
+			same = append(same, k+"="+rv)
+		}
+	}
+	return same
+}
+
+func extractRootMappingOptions(raw map[string]any) (dynamicMode, sourceDesc, routingDesc string) {
+	idxNames := sortedStringKeys(raw)
+	var dyns, srcs, routs []string
+	for _, idxName := range idxNames {
+		idxMap, ok := raw[idxName].(map[string]any)
+		if !ok {
+			continue
+		}
+		mappingsObj, ok := idxMap["mappings"].(map[string]any)
+		if !ok {
+			continue
+		}
+		target := resolveRootMappingContainer(mappingsObj)
+		dyns = append(dyns, normalizeRootDynamic(target["dynamic"]))
+		srcs = append(srcs, normalizeRootSource(target["_source"]))
+		routs = append(routs, normalizeRootRouting(target["_routing"]))
+	}
+	return joinDistinctOrDefault(dyns, "true"),
+		joinDistinctOrDefault(srcs, "enabled"),
+		joinDistinctOrDefault(routs, "optional")
+}
+
+func resolveRootMappingContainer(mappingsObj map[string]any) map[string]any {
+	for _, k := range []string{"properties", "runtime", "dynamic", "_source", "_routing"} {
+		if _, exists := mappingsObj[k]; exists {
+			return mappingsObj
+		}
+	}
+	for _, k := range sortedStringKeys(mappingsObj) {
+		if strings.HasPrefix(k, "_") && k != "_doc" {
+			continue
+		}
+		if sub, ok := mappingsObj[k].(map[string]any); ok {
+			return sub
+		}
+	}
+	return mappingsObj
+}
+
+func normalizeRootDynamic(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return "true"
+	case bool:
+		if val {
+			return "true"
+		}
+		return "false"
+	case string:
+		s := strings.ToLower(strings.TrimSpace(redact.SanitizeInline(val)))
+		if s == "" || s == "true" {
+			return "true"
+		}
+		return s
+	default:
+		return "true"
+	}
+}
+
+func normalizeRootSource(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) == 0 {
+		return "enabled"
+	}
+	if isMappingExplicitFalse(m["enabled"]) {
+		return "disabled"
+	}
+	var parts []string
+	if inc := formatCopyToMeta(m["includes"]); inc != "" {
+		parts = append(parts, "includes:["+inc+"]")
+	}
+	if exc := formatCopyToMeta(m["excludes"]); exc != "" {
+		parts = append(parts, "excludes:["+exc+"]")
+	}
+	if len(parts) == 0 {
+		return "enabled"
+	}
+	return strings.Join(parts, " · ")
+}
+
+func normalizeRootRouting(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return "optional"
+	}
+	if isMappingExplicitTrue(m["required"]) {
+		return "required"
+	}
+	return "optional"
+}
+
+func joinDistinctOrDefault(vals []string, def string) string {
+	dedup := sortDedupStrings(vals)
+	if len(dedup) == 0 {
+		return def
+	}
+	return strings.Join(dedup, "|")
 }
 
 func extractMappingSubfields(def map[string]any) []string {
@@ -1192,6 +1459,11 @@ func diffFieldMappings(left, right []FieldMapping) []FieldDiff {
 		diffs = append(diffs, newAddedFieldDiff(right[j]))
 	}
 
+	sortFieldDiffs(diffs)
+	return diffs
+}
+
+func sortFieldDiffs(diffs []FieldDiff) {
 	sort.Slice(diffs, func(a, b int) bool {
 		if sr1, sr2 := severityRank(diffs[a].Severity), severityRank(diffs[b].Severity); sr1 != sr2 {
 			return sr1 < sr2
@@ -1201,7 +1473,6 @@ func diffFieldMappings(left, right []FieldMapping) []FieldDiff {
 		}
 		return diffs[a].Path < diffs[b].Path
 	})
-	return diffs
 }
 
 func newRemovedFieldDiff(lf FieldMapping) FieldDiff {
@@ -1229,24 +1500,33 @@ func newAddedFieldDiff(rf FieldMapping) FieldDiff {
 }
 
 func compareSingleField(lf, rf FieldMapping) (FieldDiff, bool) {
+	subChanged := !equalStringSlices(lf.Subfields, rf.Subfields)
 	if lf.Type != rf.Type || lf.NestedParent != rf.NestedParent {
-		detail := ""
-		if lf.Type == rf.Type && lf.NestedParent != rf.NestedParent {
-			detail = fmt.Sprintf("nested scope %s -> %s", formatNestedScope(lf.NestedParent), formatNestedScope(rf.NestedParent))
+		var detailParts []string
+		if lf.NestedParent != rf.NestedParent {
+			detailParts = append(detailParts, fmt.Sprintf("nested scope %s -> %s", formatNestedScope(lf.NestedParent), formatNestedScope(rf.NestedParent)))
+		}
+		if lf.Meta != rf.Meta || subChanged {
+			if md := buildMetaDiffDetail(lf, rf, subChanged); md != "" {
+				detailParts = append(detailParts, md)
+			}
 		}
 		return FieldDiff{
-			Path:        lf.Path,
-			Kind:        MappingTypeMismatch,
-			Severity:    SeverityBreaking,
-			LeftType:    lf.Type,
-			RightType:   rf.Type,
-			LeftNested:  lf.NestedParent,
-			RightNested: rf.NestedParent,
-			Detail:      detail,
+			Path:           lf.Path,
+			Kind:           MappingTypeMismatch,
+			Severity:       SeverityBreaking,
+			LeftType:       lf.Type,
+			RightType:      rf.Type,
+			LeftSubfields:  lf.Subfields,
+			RightSubfields: rf.Subfields,
+			LeftMeta:       lf.Meta,
+			RightMeta:      rf.Meta,
+			LeftNested:     lf.NestedParent,
+			RightNested:    rf.NestedParent,
+			Detail:         strings.Join(detailParts, "; "),
 		}, true
 	}
 
-	subChanged := !equalStringSlices(lf.Subfields, rf.Subfields)
 	if lf.Meta == rf.Meta && !subChanged {
 		return FieldDiff{}, false
 	}
@@ -1291,8 +1571,12 @@ func classifyMetaChangeSeverity(lf, rf FieldMapping) Severity {
 var breakingMetaTokenPrefixes = []string{
 	"inference_id:",
 	"value:",
+	"scaling_factor:",
 	"element_type:",
 	"index=",
+	"doc_values=",
+	"enabled=",
+	"copy_to:",
 	"index_options.type:",
 	"method.engine:",
 	"method.name:",

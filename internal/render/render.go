@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/diff"
 	"github.com/GBerghoff/es9s/internal/doctor"
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
@@ -27,13 +28,15 @@ type FieldMapping struct {
 	Type         string   `json:"type"`
 	Subfields    []string `json:"subfields,omitempty"`
 	NestedParent string   `json:"-"`
-	Meta         string   `json:"-"`
+	Meta         string   `json:"meta,omitempty"`
 }
 
-// InspectResult bundles index metadata, flattened mappings, settings, and sample docs.
+// InspectResult bundles index metadata, aliases, flattened mappings, settings, and sample docs.
 type InspectResult struct {
 	Index         string             `json:"index"`
 	Summary       *client.IndexInfo  `json:"summary,omitempty"`
+	Aliases       []client.AliasInfo `json:"aliases,omitempty"`
+	MappingRoot   string             `json:"mapping_root,omitempty"`
 	Mappings      []FieldMapping     `json:"mappings,omitempty"`
 	Settings      map[string]any     `json:"settings,omitempty"`
 	SampleDocs    []client.SearchHit `json:"sample_docs,omitempty"`
@@ -74,6 +77,19 @@ func WriteJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	_, err := w.Write(redact.EscapeJSONControls(buf.Bytes()))
+	return err
+}
+
+// WriteJSONCompact encodes v as single-line compact JSON without HTML escaping,
+// while escaping DEL, C1 control characters, and Unicode BiDi overrides as \uXXXX.
+func WriteJSONCompact(w io.Writer, v any) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
@@ -459,6 +475,30 @@ func extractMappingMeta(rawTyp string, def map[string]any) string {
 	if ig := redact.SanitizeInline(formatMappingInt(def["ignore_above"])); ig != "" {
 		parts = append(parts, "ignore_above:"+ig)
 	}
+	if isRenderExplicitFalse(def["index"]) {
+		parts = append(parts, "index=false")
+	}
+	if isRenderExplicitFalse(def["doc_values"]) {
+		parts = append(parts, "doc_values=false")
+	}
+	if isRenderExplicitFalse(def["enabled"]) {
+		parts = append(parts, "enabled=false")
+	}
+	if isRenderExplicitTrue(def["fielddata"]) {
+		parts = append(parts, "fielddata=true")
+	}
+	if isRenderExplicitTrue(def["store"]) {
+		parts = append(parts, "store=true")
+	}
+	if isRenderExplicitFalse(def["coerce"]) {
+		parts = append(parts, "coerce=false")
+	}
+	if nv := cleanRenderMappingScalar(def["null_value"]); nv != "" {
+		parts = append(parts, "null_value:"+nv)
+	}
+	if ct := formatRenderCopyToMeta(def["copy_to"]); ct != "" {
+		parts = append(parts, "copy_to:"+ct)
+	}
 	parts = appendRenderTypeSpecificMeta(parts, rawTyp, def)
 	return redact.SanitizeInline(strings.Join(parts, " · "))
 }
@@ -468,6 +508,10 @@ func appendRenderTypeSpecificMeta(parts []string, rawTyp string, def map[string]
 	case "date":
 		if fmtStr := cleanRenderMappingStr(def["format"]); fmtStr != "" {
 			parts = append(parts, fmtStr)
+		}
+	case "scaled_float":
+		if sf := cleanRenderMappingScalar(def["scaling_factor"]); sf != "" {
+			parts = append(parts, "scaling_factor:"+sf)
 		}
 	case "semantic_text":
 		if infID := cleanRenderMappingStr(def["inference_id"]); infID != "" {
@@ -503,9 +547,6 @@ func formatRenderConstantKeywordValue(def map[string]any) (string, bool) {
 func appendRenderDenseVectorMeta(parts []string, def map[string]any) []string {
 	if elemType := cleanRenderMappingStr(def["element_type"]); elemType != "" && !strings.EqualFold(elemType, "float") {
 		parts = append(parts, "element_type:"+elemType)
-	}
-	if isRenderExplicitFalse(def["index"]) {
-		parts = append(parts, "index=false")
 	}
 	if idxOpts, ok := def["index_options"].(map[string]any); ok {
 		if optType := cleanRenderMappingStr(idxOpts["type"]); optType != "" {
@@ -582,6 +623,35 @@ func isRenderExplicitFalse(v any) bool {
 		return strings.EqualFold(strings.TrimSpace(val), "false")
 	default:
 		return false
+	}
+}
+
+func isRenderExplicitTrue(v any) bool {
+	switch val := v.(type) {
+	case bool:
+		return val
+	case string:
+		return strings.EqualFold(strings.TrimSpace(val), "true")
+	default:
+		return false
+	}
+}
+
+func formatRenderCopyToMeta(v any) string {
+	switch val := v.(type) {
+	case string:
+		return redact.SanitizeInline(strings.TrimSpace(val))
+	case []any:
+		var items []string
+		for _, item := range val {
+			if s := cleanRenderMappingStr(item); s != "" {
+				items = append(items, s)
+			}
+		}
+		items = sortDedupRenderStrings(items)
+		return strings.Join(items, ",")
+	default:
+		return ""
 	}
 }
 
@@ -1123,6 +1193,9 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 			FormatBytes(res.Summary.StoreBytes),
 		)
 	}
+	if len(res.Aliases) > 0 {
+		fmt.Fprintf(&b, "Aliases: %s\n", formatInspectAliasesSummary(res.Aliases))
+	}
 
 	if len(res.Warnings) > 0 || res.SampleWarning != "" {
 		b.WriteString("\n" + st.Section.Render("WARNINGS") + "\n")
@@ -1134,44 +1207,75 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 		}
 	}
 
-	if len(res.Mappings) > 0 {
-		b.WriteString("\n" + st.Section.Render(fmt.Sprintf("MAPPINGS (%d fields)", len(res.Mappings))) + "\n")
+	if len(res.Mappings) > 0 || res.MappingRoot != "" {
+		hdr := fmt.Sprintf("MAPPINGS (%d fields", len(res.Mappings))
+		if res.MappingRoot != "" {
+			hdr += " · " + sanitizeLine(res.MappingRoot)
+		}
+		hdr += ")"
+		b.WriteString("\n" + st.Section.Render(hdr) + "\n")
 		for _, m := range res.Mappings {
 			line := fmt.Sprintf("  %s %s", PadRight(sanitizeLine(m.Path), 36), sanitizeLine(m.Type))
 			if len(m.Subfields) > 0 {
 				line += " (" + sanitizeLine(strings.Join(m.Subfields, ", ")) + ")"
 			}
+			if m.Meta != "" {
+				line += " [" + sanitizeLine(m.Meta) + "]"
+			}
 			b.WriteString(line + "\n")
 		}
 	}
 
-	if len(res.Settings) > 0 {
-		b.WriteString("\n" + st.Section.Render("SETTINGS") + "\n")
-		encoded, err := encodeJSONCompact(res.Settings)
-		if err == nil {
-			b.WriteString(FormatJSON(encoded, st) + "\n")
-		}
-	}
-
-	if len(res.SampleDocs) > 0 {
-		b.WriteString("\n" + st.Section.Render(fmt.Sprintf("SAMPLE DOCS (%d of %d)", len(res.SampleDocs), res.TotalHits)) + "\n")
-		for _, hit := range res.SampleDocs {
-			payload := hit.Source
-			if len(payload) == 0 && len(hit.Fields) > 0 {
-				payload = hit.Fields
-			}
-			docBytes, err := encodeJSONCompact(payload)
-			if err != nil {
-				continue
-			}
-			if hit.Index != "" {
-				fmt.Fprintf(&b, "  [%s] _id=%s\n%s\n", sanitizeLine(hit.Index), sanitizeLine(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
-			} else {
-				fmt.Fprintf(&b, "  _id=%s\n%s\n", sanitizeLine(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
-			}
-		}
-	}
+	writeInspectSettingsSection(&b, res, st)
+	writeInspectSampleDocsSection(&b, res, st)
 	return b.String()
+}
+
+func writeInspectSettingsSection(b *strings.Builder, res *InspectResult, st ui.Styles) {
+	if len(res.Settings) == 0 {
+		return
+	}
+	b.WriteString("\n" + st.Section.Render("SETTINGS") + "\n")
+	eff, warns := diff.ExtractSettings(res.Index, res.Settings)
+	if len(eff) > 0 {
+		keys := make([]string, 0, len(eff))
+		for k := range eff {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(b, "  %s: %s\n", sanitizeLine(k), sanitizeLine(eff[k]))
+		}
+		for _, w := range warns {
+			fmt.Fprintf(b, "  ! %s\n", sanitizeLine(w))
+		}
+		return
+	}
+	if encoded, err := encodeJSONCompact(res.Settings); err == nil {
+		b.WriteString(FormatJSON(encoded, st) + "\n")
+	}
+}
+
+func writeInspectSampleDocsSection(b *strings.Builder, res *InspectResult, st ui.Styles) {
+	if len(res.SampleDocs) == 0 {
+		return
+	}
+	b.WriteString("\n" + st.Section.Render(fmt.Sprintf("SAMPLE DOCS (%d of %d)", len(res.SampleDocs), res.TotalHits)) + "\n")
+	for _, hit := range res.SampleDocs {
+		payload := hit.Source
+		if len(payload) == 0 && len(hit.Fields) > 0 {
+			payload = hit.Fields
+		}
+		docBytes, err := encodeJSONCompact(payload)
+		if err != nil {
+			continue
+		}
+		if hit.Index != "" {
+			fmt.Fprintf(b, "  [%s] _id=%s\n%s\n", sanitizeLine(hit.Index), sanitizeLine(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
+		} else {
+			fmt.Fprintf(b, "  _id=%s\n%s\n", sanitizeLine(hit.ID), indentLines(FormatJSON(docBytes, st), "    "))
+		}
+	}
 }
 
 // SearchText renders `_search` output concisely for humans.

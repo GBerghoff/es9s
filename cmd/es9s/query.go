@@ -174,7 +174,7 @@ func runSearchQuery(cmd *cobra.Command, rt *cliRuntime, args []string, opts quer
 	}
 
 	if rt.useJSON() {
-		return render.WriteJSON(rt.output(), sr)
+		return rt.writeJSON(sr)
 	}
 	if rt.shortFlag {
 		_, werr := rt.output().Write([]byte(render.SearchShort(sr, rt.styles())))
@@ -233,7 +233,7 @@ func runTabularQuery(cmd *cobra.Command, rt *cliRuntime, dialect, rawArg string,
 	}
 
 	if rt.useJSON() {
-		return render.WriteJSON(rt.output(), tab)
+		return rt.writeJSON(tab)
 	}
 	if rt.shortFlag {
 		_, werr := rt.output().Write([]byte(render.TabularShort(tab, rt.styles())))

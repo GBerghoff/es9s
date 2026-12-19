@@ -33,7 +33,7 @@ func newDoctorCmd(rt *cliRuntime) *cobra.Command {
 			}
 
 			if rt.useJSON() {
-				if err := render.WriteJSON(rt.output(), rep); err != nil {
+				if err := rt.writeJSON(rep); err != nil {
 					return err
 				}
 			} else if rt.shortFlag {

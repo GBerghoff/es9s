@@ -44,7 +44,7 @@ func DoctorShort(rep *doctor.Report, st ui.Styles) string {
 		return b.String()
 	}
 
-	limit := min(len(rep.Findings), 3)
+	limit := min(len(rep.Findings), 8)
 	seenFix := make(map[string]bool, limit)
 	for i := 0; i < limit; i++ {
 		f := rep.Findings[i]
@@ -125,6 +125,9 @@ func InspectShort(res *InspectResult, st ui.Styles) string {
 			FormatBytes(res.Summary.StoreBytes),
 		)
 	}
+	if len(res.Aliases) > 0 {
+		fmt.Fprintf(&b, "aliases: %s\n", formatInspectAliasesSummary(res.Aliases))
+	}
 	fmt.Fprintf(&b, "fields:  %s\n", summarizeFieldMappings(res.Mappings, 4))
 	if len(res.Settings) > 0 {
 		label := "index(es)"
@@ -158,6 +161,34 @@ func InspectShort(res *InspectResult, st ui.Styles) string {
 		fmt.Fprintf(&b, "warn:    %s\n", sanitizeLine(res.SampleWarning))
 	}
 	return b.String()
+}
+
+func formatInspectAliasesSummary(aliases []client.AliasInfo) string {
+	if len(aliases) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(aliases))
+	for _, a := range aliases {
+		entry := sanitizeLine(a.Alias)
+		if a.Index != "" {
+			entry += "->" + sanitizeLine(a.Index)
+		}
+		var flags []string
+		if a.IsWriteIndex {
+			flags = append(flags, "write=true")
+		} else {
+			flags = append(flags, "write=false")
+		}
+		if a.HasFilter {
+			flags = append(flags, "filtered")
+		}
+		entry += "(" + strings.Join(flags, ",") + ")"
+		parts = append(parts, entry)
+	}
+	if len(parts) > 6 {
+		return strings.Join(parts[:6], ", ") + fmt.Sprintf(" (+%d more)", len(parts)-6)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // SearchShort formats a compact summary of search hits.

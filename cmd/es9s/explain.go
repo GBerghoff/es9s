@@ -96,7 +96,7 @@ func newExplainCmd(rt *cliRuntime) *cobra.Command {
 			}
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), res)
+				return rt.writeJSON(res)
 			}
 			if rt.shortFlag {
 				_, werr := rt.output().Write([]byte(render.ExplainShort(res, rt.styles())))
@@ -192,7 +192,7 @@ func pickShardCopyPrimary(shards []client.ShardInfo, shardNum int) (primary bool
 
 func writeExplainEmpty(rt *cliRuntime, out *render.ExplainResult, plainMsg string) error {
 	if rt.useJSON() {
-		return render.WriteJSON(rt.output(), out)
+		return rt.writeJSON(out)
 	}
 	if rt.shortFlag {
 		_, err := rt.output().Write([]byte(render.ExplainShort(out, rt.styles())))

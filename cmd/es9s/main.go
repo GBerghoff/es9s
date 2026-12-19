@@ -12,7 +12,6 @@ import (
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
-	"github.com/GBerghoff/es9s/internal/render"
 	"github.com/GBerghoff/es9s/internal/tui"
 )
 
@@ -69,10 +68,10 @@ When stdout is piped or non-interactive, subcommands automatically emit JSON unl
 			return rt.checkStdinCollision(cmd)
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if rt.jsonFlag || rt.shortFlag || rt.textFlag {
+			if rt.jsonFlag || rt.shortFlag || rt.textFlag || rt.compactFlag {
 				return exitcode.New(
 					exitcode.BadRequest,
-					"--json, --short, and --text require a subcommand (e.g. 'es9s doctor --short')",
+					"--json, --compact, --short, and --text require a subcommand (e.g. 'es9s doctor --short')",
 					nil,
 				)
 			}
@@ -153,7 +152,7 @@ func executeCLI(rt *cliRuntime, args []string) error {
 	}
 
 	if rt.useJSON() && cw.n == 0 && err.Error() != "" {
-		_ = render.WriteJSON(cw, map[string]any{
+		_ = rt.writeJSON(map[string]any{
 			"error":     true,
 			"exit_code": exitcode.CodeOf(err),
 			"message":   redact.SanitizeInline(err.Error()),

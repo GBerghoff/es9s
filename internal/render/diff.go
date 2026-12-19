@@ -58,7 +58,30 @@ func DiffText(rep *diff.Report, st ui.Styles) string {
 		}
 	}
 
+	if unchanged := formatUnchangedDiffFooter(rep); unchanged != "" {
+		b.WriteString("\n" + st.Dim.Render(unchanged) + "\n")
+	}
+
 	return b.String()
+}
+
+func formatUnchangedDiffFooter(rep *diff.Report) string {
+	var parts []string
+	if len(rep.UnchangedFields) > 0 {
+		parts = append(parts, fmt.Sprintf("fields=[%s]", formatIndexListPreview(rep.UnchangedFields, 8)))
+	} else if rep.Left.FieldCount > 0 || rep.Right.FieldCount > 0 {
+		parts = append(parts, "fields=none")
+	}
+	if rep.UnchangedRoot != "" {
+		parts = append(parts, fmt.Sprintf("root=[%s]", sanitizeLine(rep.UnchangedRoot)))
+	}
+	if len(rep.UnchangedSettings) > 0 {
+		parts = append(parts, fmt.Sprintf("settings=[%s]", formatIndexListPreview(rep.UnchangedSettings, 6)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Unchanged: " + strings.Join(parts, "  ")
 }
 
 // DiffShort formats a 3-12 line token-bounded diff summary for terminal checks and coding agents.

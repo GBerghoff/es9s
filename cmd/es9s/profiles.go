@@ -10,7 +10,6 @@ import (
 	"github.com/GBerghoff/es9s/internal/config"
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
-	"github.com/GBerghoff/es9s/internal/render"
 )
 
 func newProfileCmd(rt *cliRuntime) *cobra.Command {
@@ -69,7 +68,7 @@ func newProfileListCmd(rt *cliRuntime) *cobra.Command {
 			sort.Strings(names)
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), map[string]any{
+				return rt.writeJSON(map[string]any{
 					"active_profile": file.ActiveProfile,
 					"profiles":       redactedProfiles,
 				})
@@ -121,7 +120,7 @@ func newProfileShowCmd(rt *cliRuntime) *cobra.Command {
 			red := prof.Redacted()
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), map[string]any{
+				return rt.writeJSON(map[string]any{
 					"name":    name,
 					"active":  name == file.ActiveProfile,
 					"profile": red,
@@ -222,7 +221,7 @@ func newProfileAddCmd(rt *cliRuntime) *cobra.Command {
 				return err
 			}
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), map[string]any{
+				return rt.writeJSON(map[string]any{
 					"saved":  name,
 					"active": file.ActiveProfile == name,
 					"path":   cfgPath,
@@ -349,7 +348,7 @@ func newProfileUseCmd(rt *cliRuntime) *cobra.Command {
 				return err
 			}
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), map[string]any{"active_profile": name})
+				return rt.writeJSON(map[string]any{"active_profile": name})
 			}
 			_, werr := fmt.Fprintf(rt.output(), "Active profile set to %q\n", redact.SanitizeInline(name))
 			return werr
@@ -384,7 +383,7 @@ func newProfileRmCmd(rt *cliRuntime) *cobra.Command {
 				return err
 			}
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), map[string]any{
+				return rt.writeJSON(map[string]any{
 					"removed":        name,
 					"active_profile": file.ActiveProfile,
 				})

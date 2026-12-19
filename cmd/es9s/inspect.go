@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/diff"
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
@@ -92,6 +93,7 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 	var (
 		summary     *client.IndexInfo
 		allClosed   bool
+		aliases     []client.AliasInfo
 		mp          map[string]any
 		mappingsErr error
 		st          map[string]any
@@ -99,10 +101,14 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 		wg          sync.WaitGroup
 	)
 	if needSummary {
-		wg.Add(1)
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			summary, allClosed = lookupIndexSummary(ctx, c, index)
+		}()
+		go func() {
+			defer wg.Done()
+			aliases, _ = c.CatAliases(ctx, index)
 		}()
 	}
 	if needMappings {
@@ -121,11 +127,12 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 	}
 	wg.Wait()
 
-	res := &render.InspectResult{Index: index, Summary: summary}
+	res := &render.InspectResult{Index: index, Summary: summary, Aliases: aliases}
 	if needMappings {
 		if mappingsErr != nil {
 			return nil, mappingsErr
 		}
+		res.MappingRoot = diff.DescribeRootMappingOptions(mp)
 		res.Mappings = render.FlattenMappings(mp)
 		for _, m := range res.Mappings {
 			if strings.Contains(m.Type, "|") {
@@ -227,7 +234,7 @@ func healthSeverityRank(h string) int {
 
 func writeInspectResult(rt *cliRuntime, res *render.InspectResult) error {
 	if rt.useJSON() {
-		return render.WriteJSON(rt.output(), res)
+		return rt.writeJSON(res)
 	}
 	if rt.shortFlag {
 		_, err := rt.output().Write([]byte(render.InspectShort(res, rt.styles())))

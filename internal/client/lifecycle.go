@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
 	"github.com/GBerghoff/es9s/internal/redact"
@@ -50,24 +53,73 @@ type SnapshotRepo struct {
 	Location string `json:"location,omitempty"`
 }
 
-// SnapshotInfo represents a parsed snapshot entry from `/_cat/snapshots/<repo>`.
-type SnapshotInfo struct {
-	Repository       string `json:"repository"`
-	ID               string `json:"id"`
-	Status           string `json:"status"`
-	StartEpoch       int64  `json:"start_epoch"`
-	StartTime        string `json:"start_time,omitempty"`
-	EndTime          string `json:"end_time,omitempty"`
-	Duration         string `json:"duration,omitempty"`
-	Indices          int    `json:"indices"`
-	SuccessfulShards int    `json:"successful_shards"`
-	FailedShards     int    `json:"failed_shards"`
-	TotalShards      int    `json:"total_shards"`
+// SnapshotShardFailure captures a single shard-level failure recorded on a PARTIAL or FAILED snapshot.
+type SnapshotShardFailure struct {
+	Index   string `json:"index"`
+	ShardID int    `json:"shard_id"`
+	Reason  string `json:"reason"`
+	Status  string `json:"status,omitempty"`
 }
 
-// SLMInfo describes Elasticsearch Snapshot Lifecycle Management operational status.
+// SnapshotInfo represents a parsed snapshot entry from `/_cat/snapshots/<repo>` enriched with `/_snapshot/<repo>/_all`.
+type SnapshotInfo struct {
+	Repository         string                 `json:"repository"`
+	ID                 string                 `json:"id"`
+	Status             string                 `json:"status"`
+	StartEpoch         int64                  `json:"start_epoch"`
+	StartTime          string                 `json:"start_time,omitempty"`
+	EndTime            string                 `json:"end_time,omitempty"`
+	Duration           string                 `json:"duration,omitempty"`
+	Indices            int                    `json:"indices"`
+	IndexNames         []string               `json:"index_names,omitempty"`
+	IncludeGlobalState *bool                  `json:"include_global_state,omitempty"`
+	SuccessfulShards   int                    `json:"successful_shards"`
+	FailedShards       int                    `json:"failed_shards"`
+	TotalShards        int                    `json:"total_shards"`
+	Failures           []SnapshotShardFailure `json:"failures,omitempty"`
+}
+
+// SLMPolicyInfo summarizes a single Elasticsearch Snapshot Lifecycle Management policy.
+type SLMPolicyInfo struct {
+	Name       string   `json:"name"`
+	Schedule   string   `json:"schedule,omitempty"`
+	Repository string   `json:"repository,omitempty"`
+	Indices    []string `json:"indices,omitempty"`
+}
+
+// SLMInfo describes Elasticsearch Snapshot Lifecycle Management operational status and policies.
 type SLMInfo struct {
-	OperationMode string `json:"operation_mode"`
+	OperationMode string          `json:"operation_mode"`
+	PolicyCount   *int            `json:"policy_count,omitempty"`
+	Policies      []SLMPolicyInfo `json:"policies,omitempty"`
+}
+
+// IndexAliasBinding captures an alias attached to an index and its explicit is_write_index state.
+type IndexAliasBinding struct {
+	Alias        string
+	Index        string
+	IsWriteIndex *bool
+}
+
+// IndexRolloverConfig captures ILM or ISM rollover configuration attached to an index.
+type IndexRolloverConfig struct {
+	Index              string
+	Source             string // "ilm" or "ism"
+	Policy             string
+	RolloverAlias      string
+	PolicyHasRollover  bool
+	RolloverConditions string
+}
+
+// IndexOperationalSnapshot bundles user index open/close states, write blocks, aliases,
+// rollover lifecycle configs, and template patterns for cluster-wide operational checks.
+type IndexOperationalSnapshot struct {
+	Indices          []IndexInfo
+	Aliases          []IndexAliasBinding
+	WriteBlocks      map[string][]string
+	RolloverConfigs  []IndexRolloverConfig
+	TemplatePatterns []string
+	TemplatesChecked bool
 }
 
 func isUnsupportedStatus(status int) bool {
@@ -810,7 +862,77 @@ func (c *Client) fetchCatSnapshots(ctx context.Context, repoTarget string) ([]Sn
 			TotalShards:      parseInt(r.TotalShards),
 		})
 	}
+	if len(out) > 0 && defaultRepo != "" {
+		c.enrichSnapshotsFromDetail(ctx, escaped, out)
+	}
 	return out, nil
+}
+
+func (c *Client) enrichSnapshotsFromDetail(ctx context.Context, escapedRepo string, snaps []SnapshotInfo) {
+	reqPath := "/_snapshot/" + escapedRepo + "/_all"
+	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err != nil || status != http.StatusOK || isEmptyJSONPayload(respBytes) {
+		return
+	}
+	var detail struct {
+		Snapshots []struct {
+			Snapshot           string   `json:"snapshot"`
+			Indices            []string `json:"indices"`
+			IncludeGlobalState *bool    `json:"include_global_state"`
+			Failures           []struct {
+				Index   string     `json:"index"`
+				ShardID FlexString `json:"shard_id"`
+				Reason  string     `json:"reason"`
+				Status  string     `json:"status"`
+			} `json:"failures"`
+		} `json:"snapshots"`
+	}
+	if err := json.Unmarshal(respBytes, &detail); err != nil || len(detail.Snapshots) == 0 {
+		return
+	}
+	byID := make(map[string]int, len(snaps))
+	for i := range snaps {
+		byID[snaps[i].ID] = i
+	}
+	for _, ds := range detail.Snapshots {
+		id := redact.SanitizeInline(c.scrub(strings.TrimSpace(ds.Snapshot)))
+		idx, ok := byID[id]
+		if !ok {
+			continue
+		}
+		if len(ds.Indices) > 0 {
+			names := make([]string, 0, len(ds.Indices))
+			for _, rawIdx := range ds.Indices {
+				clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
+				if clean != "" {
+					names = append(names, clean)
+				}
+			}
+			sort.Strings(names)
+			snaps[idx].IndexNames = names
+			if snaps[idx].Indices == 0 {
+				snaps[idx].Indices = len(names)
+			}
+		}
+		if ds.IncludeGlobalState != nil {
+			v := *ds.IncludeGlobalState
+			snaps[idx].IncludeGlobalState = &v
+		}
+		if len(ds.Failures) > 0 {
+			limit := min(len(ds.Failures), 10)
+			failures := make([]SnapshotShardFailure, 0, limit)
+			for i := 0; i < limit; i++ {
+				f := ds.Failures[i]
+				failures = append(failures, SnapshotShardFailure{
+					Index:   redact.SanitizeInline(c.scrub(strings.TrimSpace(f.Index))),
+					ShardID: parseInt(f.ShardID),
+					Reason:  redact.SanitizeInline(c.scrub(strings.TrimSpace(f.Reason))),
+					Status:  redact.SanitizeInline(c.scrub(strings.TrimSpace(f.Status))),
+				})
+			}
+			snaps[idx].Failures = failures
+		}
+	}
 }
 
 // SLMStatus queries `GET /_slm/status` for Elasticsearch Snapshot Lifecycle Management operational mode.
@@ -842,6 +964,535 @@ func (c *Client) SLMStatus(ctx context.Context) (*SLMInfo, error) {
 		return nil, nil
 	}
 	return &SLMInfo{OperationMode: mode}, nil
+}
+
+// SLMDetails queries `GET /_slm/status` and `GET /_slm/policy` concurrently.
+// Clusters without SLM (OpenSearch or OSS distributions) return (nil, nil).
+func (c *Client) SLMDetails(ctx context.Context) (*SLMInfo, error) {
+	var (
+		info     *SLMInfo
+		infoErr  error
+		policies []SLMPolicyInfo
+		hasPol   bool
+		wg       sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		info, infoErr = c.SLMStatus(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		policies, hasPol = c.fetchSLMPolicies(ctx)
+	}()
+	wg.Wait()
+
+	if infoErr != nil {
+		if IsHTTPForbidden(infoErr) {
+			return nil, nil
+		}
+		return nil, infoErr
+	}
+	if info == nil && !hasPol {
+		return nil, nil
+	}
+	if info == nil {
+		info = &SLMInfo{OperationMode: "UNKNOWN"}
+	}
+	if hasPol {
+		cnt := len(policies)
+		info.PolicyCount = &cnt
+		info.Policies = policies
+	}
+	return info, nil
+}
+
+func (c *Client) fetchSLMPolicies(ctx context.Context) ([]SLMPolicyInfo, bool) {
+	const reqPath = "/_slm/policy"
+	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err != nil || status != http.StatusOK {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(respBytes)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false
+	}
+	if bytes.Equal(trimmed, []byte("{}")) {
+		return []SLMPolicyInfo{}, true
+	}
+	var raw map[string]struct {
+		Policy struct {
+			Schedule   string `json:"schedule"`
+			Repository string `json:"repository"`
+			Config     struct {
+				Indices []string `json:"indices"`
+			} `json:"config"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return nil, false
+	}
+	names := make([]string, 0, len(raw))
+	for name := range raw {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]SLMPolicyInfo, 0, len(names))
+	for _, name := range names {
+		entry := raw[name].Policy
+		var idxs []string
+		for _, ix := range entry.Config.Indices {
+			clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(ix)))
+			if clean != "" {
+				idxs = append(idxs, clean)
+			}
+		}
+		out = append(out, SLMPolicyInfo{
+			Name:       redact.SanitizeInline(c.scrub(strings.TrimSpace(name))),
+			Schedule:   redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Schedule))),
+			Repository: redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Repository))),
+			Indices:    idxs,
+		})
+	}
+	return out, true
+}
+
+// IndexOperationalStates fetches lightweight open/closed user index state, write blocks,
+// alias bindings, and rollover policy/template configurations for `es9s doctor`.
+func (c *Client) IndexOperationalStates(ctx context.Context, flavor Flavor) (*IndexOperationalSnapshot, error) {
+	const metaPath = "/*?expand_wildcards=open,closed&filter_path=*.aliases,*.settings.index.blocks,*.settings.index.lifecycle,*.settings.index.plugins.index_state_management,*.settings.index.opendistro.index_state_management"
+
+	var (
+		catIdx      []IndexInfo
+		catErr      error
+		metaStatus  int
+		metaBytes   []byte
+		metaErr     error
+		ismPolicies map[string]string
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		catIdx, catErr = c.CatIndices(ctx, "")
+	}()
+	go func() {
+		defer wg.Done()
+		metaStatus, _, metaBytes, _, metaErr = c.doHTTP(ctx, "GET", metaPath, nil)
+	}()
+	if flavor == FlavorOpenSearch || flavor == FlavorUnknown {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ismPolicies = c.fetchISMManagedPolicyMap(ctx)
+		}()
+	}
+	wg.Wait()
+
+	if catErr != nil && exitcode.CodeOf(catErr) == exitcode.Connection {
+		return nil, catErr
+	}
+	if metaErr != nil && exitcode.CodeOf(metaErr) == exitcode.Connection {
+		return nil, metaErr
+	}
+
+	snap := &IndexOperationalSnapshot{
+		Indices:     catIdx,
+		WriteBlocks: make(map[string][]string),
+	}
+	rolloverByIdx := make(map[string]IndexRolloverConfig)
+
+	if metaErr == nil && metaStatus == http.StatusOK && !isEmptyJSONPayload(metaBytes) {
+		c.parseIndexOperationalMeta(metaBytes, snap, rolloverByIdx)
+	}
+	for idxName, polID := range ismPolicies {
+		if strings.HasPrefix(idxName, ".") {
+			continue
+		}
+		rc, exists := rolloverByIdx[idxName]
+		if !exists {
+			rc = IndexRolloverConfig{Index: idxName, Source: "ism", Policy: polID}
+		} else if rc.Policy == "" {
+			rc.Source = "ism"
+			rc.Policy = polID
+		}
+		rolloverByIdx[idxName] = rc
+	}
+
+	if len(rolloverByIdx) == 0 {
+		return snap, nil
+	}
+
+	c.populateRolloverPolicyDetails(ctx, rolloverByIdx, snap)
+	return snap, nil
+}
+
+func (c *Client) parseIndexOperationalMeta(
+	metaBytes []byte,
+	snap *IndexOperationalSnapshot,
+	rolloverByIdx map[string]IndexRolloverConfig,
+) {
+	var raw map[string]struct {
+		Aliases map[string]struct {
+			IsWriteIndex *bool `json:"is_write_index"`
+		} `json:"aliases"`
+		Settings struct {
+			Index struct {
+				Blocks    map[string]FlexString `json:"blocks"`
+				Lifecycle struct {
+					Name          string `json:"name"`
+					RolloverAlias string `json:"rollover_alias"`
+				} `json:"lifecycle"`
+				Plugins struct {
+					ISM struct {
+						PolicyID      string `json:"policy_id"`
+						RolloverAlias string `json:"rollover_alias"`
+					} `json:"index_state_management"`
+				} `json:"plugins"`
+				OpenDistro struct {
+					ISM struct {
+						PolicyID      string `json:"policy_id"`
+						RolloverAlias string `json:"rollover_alias"`
+					} `json:"index_state_management"`
+				} `json:"opendistro"`
+			} `json:"index"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(metaBytes, &raw); err != nil {
+		return
+	}
+
+	idxNames := make([]string, 0, len(raw))
+	for k := range raw {
+		idxNames = append(idxNames, k)
+	}
+	sort.Strings(idxNames)
+
+	for _, rawIdx := range idxNames {
+		entry := raw[rawIdx]
+		cleanIdx := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
+		if cleanIdx == "" {
+			continue
+		}
+
+		aliasNames := make([]string, 0, len(entry.Aliases))
+		for a := range entry.Aliases {
+			aliasNames = append(aliasNames, a)
+		}
+		sort.Strings(aliasNames)
+		for _, rawAlias := range aliasNames {
+			cleanAlias := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawAlias)))
+			if cleanAlias == "" {
+				continue
+			}
+			var isWrite *bool
+			if entry.Aliases[rawAlias].IsWriteIndex != nil {
+				v := *entry.Aliases[rawAlias].IsWriteIndex
+				isWrite = &v
+			}
+			snap.Aliases = append(snap.Aliases, IndexAliasBinding{
+				Alias:        cleanAlias,
+				Index:        cleanIdx,
+				IsWriteIndex: isWrite,
+			})
+		}
+
+		if strings.HasPrefix(cleanIdx, ".") {
+			continue
+		}
+
+		for _, blk := range []string{"read_only_allow_delete", "read_only", "write"} {
+			if strings.EqualFold(strings.TrimSpace(string(entry.Settings.Index.Blocks[blk])), "true") {
+				snap.WriteBlocks[cleanIdx] = append(snap.WriteBlocks[cleanIdx], blk)
+			}
+		}
+
+		ilmPol := redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Settings.Index.Lifecycle.Name)))
+		ilmAlias := redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Settings.Index.Lifecycle.RolloverAlias)))
+		ismPol := redact.SanitizeInline(c.scrub(firstNonEmptyTrimmed(
+			entry.Settings.Index.Plugins.ISM.PolicyID,
+			entry.Settings.Index.OpenDistro.ISM.PolicyID,
+		)))
+		ismAlias := redact.SanitizeInline(c.scrub(firstNonEmptyTrimmed(
+			entry.Settings.Index.Plugins.ISM.RolloverAlias,
+			entry.Settings.Index.OpenDistro.ISM.RolloverAlias,
+		)))
+
+		switch {
+		case ilmPol != "" || ilmAlias != "":
+			rolloverByIdx[cleanIdx] = IndexRolloverConfig{
+				Index:             cleanIdx,
+				Source:            "ilm",
+				Policy:            ilmPol,
+				RolloverAlias:     ilmAlias,
+				PolicyHasRollover: ilmAlias != "",
+			}
+		case ismPol != "" || ismAlias != "":
+			rolloverByIdx[cleanIdx] = IndexRolloverConfig{
+				Index:             cleanIdx,
+				Source:            "ism",
+				Policy:            ismPol,
+				RolloverAlias:     ismAlias,
+				PolicyHasRollover: ismAlias != "",
+			}
+		}
+	}
+}
+
+func (c *Client) fetchISMManagedPolicyMap(ctx context.Context) map[string]string {
+	for _, reqPath := range []string{"/_plugins/_ism/explain", "/_opendistro/_ism/explain"} {
+		status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+		if err != nil || status != http.StatusOK || isEmptyJSONPayload(respBytes) {
+			continue
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(respBytes, &raw); err != nil {
+			continue
+		}
+		out := make(map[string]string)
+		for k, v := range raw {
+			if k == "total_managed_indices" {
+				continue
+			}
+			var entry struct {
+				PolicyID       FlexString `json:"policy_id"`
+				PluginPolicyID FlexString `json:"index.plugins.index_state_management.policy_id"`
+				ODPolicyID     FlexString `json:"index.opendistro.index_state_management.policy_id"`
+			}
+			if json.Unmarshal(v, &entry) != nil {
+				continue
+			}
+			pol := firstNonEmptyTrimmed(string(entry.PolicyID), string(entry.PluginPolicyID), string(entry.ODPolicyID))
+			if pol != "" {
+				cleanIdx := redact.SanitizeInline(c.scrub(strings.TrimSpace(k)))
+				out[cleanIdx] = redact.SanitizeInline(c.scrub(pol))
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func (c *Client) populateRolloverPolicyDetails(
+	ctx context.Context,
+	rolloverByIdx map[string]IndexRolloverConfig,
+	snap *IndexOperationalSnapshot,
+) {
+	ilmToCheck := make(map[string]bool)
+	ismToCheck := make(map[string]bool)
+	for _, rc := range rolloverByIdx {
+		if rc.Policy == "" {
+			continue
+		}
+		if rc.Source == "ism" {
+			ismToCheck[rc.Policy] = true
+		} else {
+			ilmToCheck[rc.Policy] = true
+		}
+	}
+
+	var (
+		mu       sync.Mutex
+		polRoll  = make(map[string]bool)
+		polCond  = make(map[string]string)
+		patterns []string
+		checked  bool
+		wg       sync.WaitGroup
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		patterns, checked = c.fetchAllTemplatePatterns(ctx)
+	}()
+
+	for pol := range ilmToCheck {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			if ok, cond := c.ilmPolicyRolloverInfo(ctx, p); ok {
+				mu.Lock()
+				polRoll["ilm:"+p] = true
+				polCond["ilm:"+p] = cond
+				mu.Unlock()
+			}
+		}(pol)
+	}
+	for pol := range ismToCheck {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			if ok, cond := c.ismPolicyRolloverInfo(ctx, p); ok {
+				mu.Lock()
+				polRoll["ism:"+p] = true
+				polCond["ism:"+p] = cond
+				mu.Unlock()
+			}
+		}(pol)
+	}
+	wg.Wait()
+
+	snap.TemplatePatterns = patterns
+	snap.TemplatesChecked = checked
+
+	idxNames := make([]string, 0, len(rolloverByIdx))
+	for k := range rolloverByIdx {
+		idxNames = append(idxNames, k)
+	}
+	sort.Strings(idxNames)
+	for _, k := range idxNames {
+		rc := rolloverByIdx[k]
+		key := rc.Source + ":" + rc.Policy
+		if polRoll[key] {
+			rc.PolicyHasRollover = true
+			rc.RolloverConditions = polCond[key]
+		}
+		snap.RolloverConfigs = append(snap.RolloverConfigs, rc)
+	}
+}
+
+func (c *Client) ilmPolicyRolloverInfo(ctx context.Context, policy string) (bool, string) {
+	reqPath := "/_ilm/policy/" + url.PathEscape(policy)
+	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err != nil || status != http.StatusOK {
+		return false, ""
+	}
+	var raw map[string]struct {
+		Policy struct {
+			Phases map[string]struct {
+				Actions map[string]json.RawMessage `json:"actions"`
+			} `json:"phases"`
+		} `json:"policy"`
+	}
+	if json.Unmarshal(respBytes, &raw) != nil {
+		return false, ""
+	}
+	for _, p := range raw {
+		for _, ph := range p.Policy.Phases {
+			if actRaw, ok := ph.Actions["rollover"]; ok {
+				return true, redact.SanitizeInline(c.scrub(summarizeFlatActionJSON(actRaw)))
+			}
+		}
+	}
+	return false, ""
+}
+
+func (c *Client) ismPolicyRolloverInfo(ctx context.Context, policy string) (bool, string) {
+	escaped := url.PathEscape(policy)
+	for _, pref := range []string{"/_plugins/_ism/policies/", "/_opendistro/_ism/policies/"} {
+		status, _, respBytes, _, err := c.doHTTP(ctx, "GET", pref+escaped, nil)
+		if err != nil || status != http.StatusOK {
+			continue
+		}
+		var raw struct {
+			Policy struct {
+				States []struct {
+					Actions []map[string]json.RawMessage `json:"actions"`
+				} `json:"states"`
+			} `json:"policy"`
+		}
+		if json.Unmarshal(respBytes, &raw) != nil {
+			continue
+		}
+		for _, st := range raw.Policy.States {
+			for _, act := range st.Actions {
+				if actRaw, ok := act["rollover"]; ok {
+					return true, redact.SanitizeInline(c.scrub(summarizeFlatActionJSON(actRaw)))
+				}
+			}
+		}
+		return false, ""
+	}
+	return false, ""
+}
+
+func summarizeFlatActionJSON(raw json.RawMessage) string {
+	var m map[string]FlexString
+	if json.Unmarshal(raw, &m) != nil || len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if k == "copy_alias" && strings.EqualFold(string(m[k]), "false") {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if v := strings.TrimSpace(string(m[k])); v != "" {
+			parts = append(parts, k+"="+v)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (c *Client) fetchAllTemplatePatterns(ctx context.Context) ([]string, bool) {
+	var (
+		compStatus int
+		compBytes  []byte
+		compErr    error
+		legStatus  int
+		legBytes   []byte
+		legErr     error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		compStatus, _, compBytes, _, compErr = c.doHTTP(ctx, "GET", "/_index_template?filter_path=index_templates.name,index_templates.index_template.index_patterns", nil)
+	}()
+	go func() {
+		defer wg.Done()
+		legStatus, _, legBytes, _, legErr = c.doHTTP(ctx, "GET", "/_template?filter_path=*.index_patterns,*.template", nil)
+	}()
+	wg.Wait()
+
+	var patterns []string
+	checked := false
+	if compErr == nil && compStatus == http.StatusOK {
+		checked = true
+		var comp struct {
+			IndexTemplates []struct {
+				Name          string `json:"name"`
+				IndexTemplate struct {
+					IndexPatterns []string `json:"index_patterns"`
+				} `json:"index_template"`
+			} `json:"index_templates"`
+		}
+		if json.Unmarshal(compBytes, &comp) == nil {
+			for _, t := range comp.IndexTemplates {
+				for _, p := range t.IndexTemplate.IndexPatterns {
+					if clean := strings.TrimSpace(p); clean != "" {
+						patterns = append(patterns, clean)
+					}
+				}
+			}
+		}
+	}
+	if legErr == nil && legStatus == http.StatusOK {
+		checked = true
+		var leg map[string]struct {
+			IndexPatterns []string `json:"index_patterns"`
+			Template      string   `json:"template"`
+		}
+		if json.Unmarshal(legBytes, &leg) == nil {
+			for _, t := range leg {
+				for _, p := range t.IndexPatterns {
+					if clean := strings.TrimSpace(p); clean != "" {
+						patterns = append(patterns, clean)
+					}
+				}
+				if clean := strings.TrimSpace(t.Template); clean != "" {
+					patterns = append(patterns, clean)
+				}
+			}
+		}
+	}
+	_ = fmt.Sprint // keep fmt used if needed
+	_ = strconv.Itoa
+	return patterns, checked
 }
 
 func firstNonEmptyTrimmed(vals ...string) string {

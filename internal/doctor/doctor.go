@@ -27,6 +27,7 @@ type Snapshot struct {
 	ShardsErr       error
 	LifecycleErrors []client.LifecycleError
 	Breakers        []client.CircuitBreakerStat
+	Operational     *client.IndexOperationalSnapshot
 }
 
 // ClusterSummary aggregates high-level cluster capacity and shard state.
@@ -103,9 +104,11 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 		lcErr         error
 		breakers      []client.CircuitBreakerStat
 		breakersErr   error
+		operational   *client.IndexOperationalSnapshot
+		opErr         error
 		wg            sync.WaitGroup
 	)
-	wg.Add(5)
+	wg.Add(6)
 	go func() {
 		defer wg.Done()
 		info, infoErr = c.Info(ctx)
@@ -125,6 +128,10 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	go func() {
 		defer wg.Done()
 		breakers, breakersErr = c.NodeBreakers(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		operational, opErr = c.IndexOperationalStates(ctx, client.FlavorUnknown)
 	}()
 	wg.Wait()
 
@@ -150,6 +157,9 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	if breakersErr != nil && exitcode.CodeOf(breakersErr) == exitcode.Connection {
 		return nil, breakersErr
 	}
+	if opErr != nil && exitcode.CodeOf(opErr) == exitcode.Connection {
+		return nil, opErr
+	}
 
 	var (
 		shards    []client.ShardInfo
@@ -171,6 +181,7 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 		ShardsErr:       shardsErr,
 		LifecycleErrors: lifecycleErrs,
 		Breakers:        breakers,
+		Operational:     operational,
 	})
 	if err != nil {
 		return nil, err
@@ -240,6 +251,7 @@ func DiagnoseSnapshot(ctx context.Context, c *client.Client, snap Snapshot) (*Re
 
 	rep.Findings = append(rep.Findings, checkCircuitBreakers(snap.Breakers)...)
 	rep.Findings = append(rep.Findings, checkLifecycleErrors(snap.LifecycleErrors, flavor)...)
+	rep.Findings = append(rep.Findings, checkIndexOperationalStates(snap.Operational, status)...)
 
 	if snap.ShardsErr != nil {
 		if exitcode.CodeOf(snap.ShardsErr) == exitcode.Connection {

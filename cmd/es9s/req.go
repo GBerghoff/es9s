@@ -16,10 +16,7 @@ import (
 )
 
 func newReqCmd(rt *cliRuntime) *cobra.Command {
-	var (
-		bodyRaw string
-		compact bool
-	)
+	var bodyRaw string
 
 	cmd := &cobra.Command{
 		Use:   "req <METHOD> <PATH>",
@@ -55,12 +52,11 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 
 			resp, reqErr := c.RawRequest(ctx, method, path, bodyBytes)
 			reqErr = appendPowerShellJSONHint(reqErr, bodyBytes)
-			return writeReqResult(rt, resp, reqErr, compact)
+			return writeReqResult(rt, resp, reqErr, rt.compactFlag)
 		},
 	}
 
 	cmd.Flags().StringVarP(&bodyRaw, "data", "d", "", "JSON request body, @file path, or - for stdin")
-	cmd.Flags().BoolVarP(&compact, "compact", "c", false, "Collapse numeric vector arrays (len > 32) in JSON responses")
 	return cmd
 }
 
@@ -104,15 +100,22 @@ func writeNonEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
 	if rt.useJSON() {
 		trimmed := bytes.TrimSpace(resp.Body)
 		if json.Valid(trimmed) {
-			var indented bytes.Buffer
-			if ierr := json.Indent(&indented, trimmed, "", "  "); ierr == nil {
-				indented.WriteByte('\n')
-				_, werr := rt.output().Write(redact.EscapeJSONControls(indented.Bytes()))
+			var outBuf bytes.Buffer
+			if rt.compactFlag {
+				if cerr := json.Compact(&outBuf, trimmed); cerr == nil {
+					outBuf.WriteByte('\n')
+					_, werr := rt.output().Write(redact.EscapeJSONControls(outBuf.Bytes()))
+					return werr
+				}
+			}
+			if ierr := json.Indent(&outBuf, trimmed, "", "  "); ierr == nil {
+				outBuf.WriteByte('\n')
+				_, werr := rt.output().Write(redact.EscapeJSONControls(outBuf.Bytes()))
 				return werr
 			}
 			return nil
 		}
-		return render.WriteJSON(rt.output(), map[string]any{
+		return rt.writeJSON(map[string]any{
 			"status_code": resp.StatusCode,
 			"body":        string(trimmed),
 		})
@@ -127,7 +130,7 @@ func writeNonEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
 
 func writeEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
 	if rt.useJSON() {
-		return render.WriteJSON(rt.output(), resp)
+		return rt.writeJSON(resp)
 	}
 	if rt.shortFlag {
 		_, werr := rt.output().Write([]byte(render.RawShort(resp, rt.styles())))

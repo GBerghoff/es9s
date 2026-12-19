@@ -62,7 +62,7 @@ func newShardsCmd(rt *cliRuntime) *cobra.Command {
 			}
 
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), filtered)
+				return rt.writeJSON(filtered)
 			}
 			if rt.shortFlag {
 				_, werr := rt.output().Write([]byte(render.ShardsShort(filtered, rt.styles())))

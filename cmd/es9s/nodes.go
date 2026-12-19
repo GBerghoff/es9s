@@ -89,7 +89,7 @@ func runNodesCombined(ctx context.Context, c *client.Client, rt *cliRuntime, nod
 		return err
 	}
 	if rt.useJSON() {
-		return render.WriteJSON(rt.output(), map[string]any{
+		return rt.writeJSON(map[string]any{
 			"nodes":        nodes,
 			"thread_pools": pools,
 			"hot_threads":  hot,
@@ -135,7 +135,7 @@ func runNodesSummary(ctx context.Context, c *client.Client, rt *cliRuntime, node
 
 func writeFormattedOutput(rt *cliRuntime, jsonVal any, shortText, fullText string) error {
 	if rt.useJSON() {
-		return render.WriteJSON(rt.output(), jsonVal)
+		return rt.writeJSON(jsonVal)
 	}
 	if rt.shortFlag {
 		_, err := rt.output().Write([]byte(shortText))

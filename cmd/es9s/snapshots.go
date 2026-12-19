@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -46,9 +48,30 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			allRepos, err := c.SnapshotRepos(ctx)
-			if err != nil {
-				return err
+			var (
+				allRepos []client.SnapshotRepo
+				reposErr error
+				slmInfo  *client.SLMInfo
+				allIdx   []client.IndexInfo
+				wg       sync.WaitGroup
+			)
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				allRepos, reposErr = c.SnapshotRepos(ctx)
+			}()
+			go func() {
+				defer wg.Done()
+				slmInfo, _ = c.SLMDetails(ctx)
+			}()
+			go func() {
+				defer wg.Done()
+				allIdx, _ = c.CatIndices(ctx, "")
+			}()
+			wg.Wait()
+
+			if reposErr != nil {
+				return reposErr
 			}
 
 			repos := allRepos
@@ -59,14 +82,15 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 				}
 			}
 
-			var snaps []client.SnapshotInfo
+			var allSnaps []client.SnapshotInfo
 			if len(repos) > 0 {
-				snaps, err = c.SnapshotsForRepos(ctx, repos)
+				allSnaps, err = c.SnapshotsForRepos(ctx, repos)
 				if err != nil {
 					return err
 				}
 			}
 
+			snaps := allSnaps
 			if failedOnly {
 				filtered := make([]client.SnapshotInfo, 0, len(snaps))
 				for _, s := range snaps {
@@ -83,14 +107,18 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 			}
 
 			res := render.NewSnapshotsResult(repos, snaps)
+			res.SLM = slmInfo
+			if targetRepo == "" && !failedOnly {
+				res.UncoveredIndices = computeUncoveredUserIndices(allIdx, allSnaps)
+			}
 			if rt.useJSON() {
-				return render.WriteJSON(rt.output(), res)
+				return rt.writeJSON(res)
 			}
 			if rt.shortFlag {
-				_, werr := rt.output().Write([]byte(render.SnapshotsShort(res.Repositories, res.Snapshots, rt.styles())))
+				_, werr := rt.output().Write([]byte(render.SnapshotsShortResult(res, rt.styles())))
 				return werr
 			}
-			_, werr := rt.output().Write([]byte(render.SnapshotsText(res.Repositories, res.Snapshots, rt.styles())))
+			_, werr := rt.output().Write([]byte(render.SnapshotsTextResult(res, rt.styles())))
 			return werr
 		},
 	}
@@ -138,4 +166,58 @@ func matchAnyRepoPattern(repoName string, patterns []string) bool {
 		}
 	}
 	return false
+}
+
+func computeUncoveredUserIndices(indices []client.IndexInfo, snaps []client.SnapshotInfo) []string {
+	if len(indices) == 0 {
+		return nil
+	}
+	var userIndices []string
+	for _, idx := range indices {
+		name := strings.TrimSpace(idx.Index)
+		if name == "" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		userIndices = append(userIndices, name)
+	}
+	if len(userIndices) == 0 {
+		return nil
+	}
+	if len(snaps) == 0 {
+		sort.Strings(userIndices)
+		return userIndices
+	}
+
+	hasAnyDetail := false
+	covered := make(map[string]bool)
+	for _, s := range snaps {
+		if len(s.IndexNames) > 0 {
+			hasAnyDetail = true
+		}
+		upper := strings.ToUpper(strings.TrimSpace(s.Status))
+		if upper != "SUCCESS" && upper != "PARTIAL" {
+			continue
+		}
+		failedInSnap := make(map[string]bool, len(s.Failures))
+		for _, f := range s.Failures {
+			failedInSnap[strings.TrimSpace(f.Index)] = true
+		}
+		for _, idxName := range s.IndexNames {
+			if !failedInSnap[idxName] {
+				covered[idxName] = true
+			}
+		}
+	}
+	if !hasAnyDetail {
+		return nil
+	}
+
+	var uncovered []string
+	for _, name := range userIndices {
+		if !covered[name] {
+			uncovered = append(uncovered, name)
+		}
+	}
+	sort.Strings(uncovered)
+	return uncovered
 }
