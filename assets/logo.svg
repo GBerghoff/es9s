@@ -1,13 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 540" width="540" height="540">
-<g transform="scale(10)">
-<rect x="0" y="0" width="16" height="16" rx="2" fill="#B93220"/>
-<rect x="19" y="0" width="16" height="16" rx="2" fill="#B93220"/>
-<rect x="38" y="0" width="16" height="16" rx="2" fill="#B93220"/>
-<rect x="0" y="19" width="16" height="16" rx="2" fill="#B93220"/>
-<rect x="19" y="19" width="16" height="16" rx="2" fill="#762340"/>
-<rect x="38" y="19" width="16" height="16" rx="2" fill="#B93220"/>
-<rect x="0" y="38" width="16" height="16" rx="2" fill="#B93220" opacity="0.16"/>
-<rect x="19" y="38" width="16" height="16" rx="2" fill="#B93220"/>
-<rect x="38" y="38" width="16" height="16" rx="2" fill="#B93220"/>
-</g>
+<svg xmlns="http://www.w3.org/2000/svg" width="540" height="540" viewBox="0 0 36 36">
+  <path fill="#fa5923" d="M1 1h10v10H1zM13 1h10v10H13zM25 1h10v10H25zM1 13h10v10H1zM25 13h10v10H25zM13 25h10v10H13zM25 25h10v10H25z"/>
+  <path fill="#24251f" d="M13 13h10v10H13z"/>
 </svg>
