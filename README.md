@@ -12,7 +12,7 @@
 
 Terminal UI and CLI for inspecting and debugging Elasticsearch (7/8/9) and OpenSearch (2/3) clusters.
 
-Built for SSH sessions, port-forwards, and outages when Kibana or Dashboards is down. Runs read-only by default, supports Elastic Cloud, API keys, mTLS, and AWS SigV4, and diffs mappings or settings across clusters.
+Built for SSH sessions, port-forwards, and outages when Kibana or Dashboards is down. Supports Elastic Cloud, API keys, mTLS, and AWS SigV4, and diffs mappings or settings across clusters.
 
 ![es9s demo](assets/demo.gif)
 
