@@ -61,20 +61,22 @@ type Model struct {
 	overlay    OverlayID
 	navStack   []navCrumb
 
-	info            *client.ClusterInfo
-	health          *client.ClusterHealth
-	doctorRep       *doctor.Report
-	lastExplainFP   string
-	indices         []client.IndexInfo
-	shards          []client.ShardInfo
-	nodes           []client.NodeInfo
-	tasks           []client.TaskInfo
-	aliases         []client.AliasInfo
-	threadPools     []client.ThreadPoolInfo
-	prevPoolTotals  map[string]int64
-	poolRates       map[string]PoolRate
-	nodePressure    map[string]NodePressure
-	partialWarnings []string
+	info               *client.ClusterInfo
+	health             *client.ClusterHealth
+	lastShardHealth    client.ClusterHealth
+	hasLastShardHealth bool
+	doctorRep          *doctor.Report
+	lastExplainFP      string
+	indices            []client.IndexInfo
+	shards             []client.ShardInfo
+	nodes              []client.NodeInfo
+	tasks              []client.TaskInfo
+	aliases            []client.AliasInfo
+	threadPools        []client.ThreadPoolInfo
+	prevPoolTotals     map[string]int64
+	poolRates          map[string]PoolRate
+	nodePressure       map[string]NodePressure
+	partialWarnings    []string
 
 	loading         bool
 	pollingPaused   bool
@@ -104,10 +106,13 @@ type Model struct {
 	textSearchInInsp bool
 
 	// Synchronized Split Inspector state
+	wrapLines          bool
 	inspectorOpen      bool
 	inspectorZoom      bool
 	inspectorFocused   bool
 	inspectorLoading   bool
+	inspectorWrapSet   bool
+	inspectorWrap      bool
 	inspectorTab       InspectorTab
 	inspectorCacheKey  string
 	inspectorTitle     string
@@ -122,40 +127,41 @@ type Model struct {
 	schemaCache        map[string][]render.FieldMapping
 
 	// 7 Query Workbench state
-	queryMode           QueryMode
-	queryRestMode       bool
-	queryEditing        bool
-	queryLoading        bool
-	queryPane           QueryPane
-	querySchemaOpen     bool
-	schemaFiltering     bool
-	schemaFilter        LineEditor
-	schemaSel           int
-	targetInput         LineEditor
-	methodInput         LineEditor
-	pathInput           LineEditor
-	queryBuf            TextBuffer
-	restBodyBuf         TextBuffer
-	queryEnvelope       string
-	queryEnvelopeTone   CellTone
-	queryRawBytes       []byte
-	querySearchResp     *client.SearchResponse
-	queryPipeCols       []string
-	queryPipeRows       [][]string
-	queryResultView     ResultViewMode
-	queryRawVectors     bool
-	queryFolded         bool
-	queryOutput         []string
-	queryRespScroll     int
-	queryHitTableState  TableState
-	queryHitDetailOpen  bool
-	queryHitDetailIdx   int
-	queryHitDetailLines []string
-	querySearch         string
-	queryMatches        []int
-	queryMatchIdx       int
-	queryHistory        []QueryHistoryEntry
-	queryHistoryIdx     int
+	queryMode               QueryMode
+	queryRestMode           bool
+	queryEditing            bool
+	queryLoading            bool
+	queryPane               QueryPane
+	querySchemaOpen         bool
+	schemaFiltering         bool
+	schemaFilter            LineEditor
+	schemaSel               int
+	targetInput             LineEditor
+	methodInput             LineEditor
+	pathInput               LineEditor
+	queryBuf                TextBuffer
+	restBodyBuf             TextBuffer
+	queryEnvelope           string
+	queryEnvelopeTone       CellTone
+	queryRawBytes           []byte
+	querySearchResp         *client.SearchResponse
+	queryPipeCols           []string
+	queryPipeRows           [][]string
+	queryResultView         ResultViewMode
+	queryRawVectors         bool
+	queryFolded             bool
+	queryOutput             []string
+	queryRespScroll         int
+	queryHitTableState      TableState
+	queryHitDetailOpen      bool
+	queryHitDetailUnwrapped bool
+	queryHitDetailIdx       int
+	queryHitDetailLines     []string
+	querySearch             string
+	queryMatches            []int
+	queryMatchIdx           int
+	queryHistory            []QueryHistoryEntry
+	queryHistoryIdx         int
 
 	profileList []profileEntry
 	profileSel  int
@@ -264,6 +270,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = max(1, msg.Width)
 		m.height = max(1, msg.Height)
+		m.syncTableSelection(m.activeView)
 		return m, nil
 
 	case tickMsg:
@@ -363,6 +370,10 @@ func (m Model) handleClusterSnapshot(msg clusterSnapshotMsg) (tea.Model, tea.Cmd
 	}
 	if msg.shardsErr == nil && !msg.shardsSkipped {
 		m.shards = msg.shards
+		if msg.health != nil {
+			m.lastShardHealth = *msg.health
+			m.hasLastShardHealth = true
+		}
 	}
 	if msg.nodesErr == nil {
 		m.nodes = msg.nodes
@@ -381,7 +392,7 @@ func (m Model) handleClusterSnapshot(msg clusterSnapshotMsg) (tea.Model, tea.Cmd
 	_, _ = m.derivedSnapshot()
 	m.syncTableSelection(m.activeView)
 
-	// Keep open in-memory inspectors (Node Thread Pools live rej/s & Task Detail) fresh on every tick!
+	// Keep open in-memory inspectors (Node Thread Pools live rej/s and Task Detail) fresh on every tick.
 	if m.inspectorOpen && (m.inspectorTab == InspNodePools || m.inspectorTab == InspTaskDetail) {
 		return m, m.syncInspectorForSelection(false)
 	}
@@ -691,7 +702,7 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.switchWorkspace(orderedViews[idx])
 	}
 
-	// Global Inspector focus/zoom controls (work across ALL views including Triage & Query :doc/:analyze!).
+	// Global Inspector focus/zoom/wrap controls across all views including Triage and Query (:doc / :analyze).
 	if m.inspectorOpen {
 		if k.Code == tea.KeyTab {
 			m.inspectorFocused = !m.inspectorFocused
@@ -699,6 +710,11 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		if ks == "z" {
 			m.inspectorZoom = !m.inspectorZoom
+			m.syncTableSelection(m.activeView)
+			return m, nil
+		}
+		if ks == "w" && (m.inspectorFocused || m.inspectorZoom) {
+			m.toggleInspectorSoftWrap()
 			return m, nil
 		}
 		if m.inspectorFocused {
@@ -752,11 +768,13 @@ func (m Model) handleEscapeOrBack() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.closeInspector()
+		m.syncTableSelection(m.activeView)
 		return m, nil
 	}
 	if m.activeView == ViewQuery {
 		if m.queryHitDetailOpen {
 			m.queryHitDetailOpen = false
+			m.queryHitDetailUnwrapped = false
 			m.queryHitDetailIdx = -1
 			m.queryRespScroll = 0
 			m.recomputeQueryMatches()
@@ -772,8 +790,8 @@ func (m Model) handleEscapeOrBack() (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		return m, nil
 	}
-	// If the user typed a manual ad-hoc '/' filter on top of the current view, clear that filter FIRST
-	// before popping the breadcrumb back-stack!
+	// If the user typed a manual ad-hoc '/' filter on top of the current view, clear that filter first
+	// before popping the breadcrumb back-stack.
 	curFlt := m.currentFilter()
 	isPivotScope := len(m.navStack) > 0 &&
 		m.navStack[len(m.navStack)-1].targetView == m.activeView &&
@@ -786,7 +804,7 @@ func (m Model) handleEscapeOrBack() (tea.Model, tea.Cmd) {
 	if len(m.navStack) > 0 {
 		crumb := m.navStack[len(m.navStack)-1]
 		m.navStack = m.navStack[:len(m.navStack)-1]
-		// Clean up the temporary pivot filter we placed on the target view!
+		// Clean up the temporary pivot filter placed on the target view.
 		if m.filters[crumb.targetView] == crumb.appliedPivotScope {
 			m.filters[crumb.targetView] = crumb.targetPrevFilter
 		}
@@ -859,6 +877,7 @@ func (m *Model) applyLiveFilterText(val string) {
 	ts.Offset = 0
 	ts.SelectedKey = ""
 	m.tableStates[m.activeView] = ts
+	m.syncTableSelection(m.activeView)
 }
 
 func (m *Model) applyLiveTextSearch(val string) {
@@ -903,8 +922,8 @@ func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleHelpOverlayKey(msg tea.KeyPressMsg) Model {
 	ks := msg.String()
 	k := msg.Key()
-	page := max(1, m.height-5)
-	maxOff := max(0, len(m.helpLines())-page)
+	contentH := m.bodyHeight()
+	maxOff := max(0, len(m.helpLines())-contentH)
 	switch {
 	case k.Code == tea.KeyEscape || ks == "q" || ks == "?":
 		m.overlay = OverlayNone
@@ -913,9 +932,9 @@ func (m Model) handleHelpOverlayKey(msg tea.KeyPressMsg) Model {
 	case ks == "k" || k.Code == tea.KeyUp:
 		m.helpScroll = max(0, m.helpScroll-1)
 	case k.Code == tea.KeyPgDown || ks == "ctrl+d":
-		m.helpScroll = min(maxOff, m.helpScroll+page)
+		m.helpScroll = min(maxOff, m.helpScroll+contentH)
 	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
-		m.helpScroll = max(0, m.helpScroll-page)
+		m.helpScroll = max(0, m.helpScroll-contentH)
 	case ks == "g" || k.Code == tea.KeyHome:
 		m.helpScroll = 0
 	case ks == "G" || k.Code == tea.KeyEnd:
@@ -962,6 +981,7 @@ func (m Model) handleSortOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if r == 'R' {
 			ts.SortDesc = !ts.SortDesc
 			m.tableStates[m.activeView] = ts
+			m.syncTableSelection(m.activeView)
 			m.overlay = OverlayNone
 			return m, m.syncInspectorForSelection(false)
 		}
@@ -977,6 +997,7 @@ func (m Model) handleSortOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				ts.Offset = 0
 				ts.SelectedKey = ""
 				m.tableStates[m.activeView] = ts
+				m.syncTableSelection(m.activeView)
 				m.overlay = OverlayNone
 				return m, m.syncInspectorForSelection(false)
 			}
@@ -1112,26 +1133,57 @@ func (m Model) handleProfilesOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 	return m, nil
 }
 
+func (m Model) bodyHeight() int {
+	return max(1, max(4, m.height)-3)
+}
+
+func (m Model) inspectorViewportDims() (paneW, contentH int) {
+	w := max(1, m.width)
+	bh := m.bodyHeight()
+	if m.inspectorZoom || bh < 6 {
+		return w, max(1, bh-1)
+	}
+	if w >= 120 {
+		leftW := max(40, (w*52)/100)
+		rightW := max(30, w-leftW-1)
+		return rightW, max(1, bh-1)
+	}
+	topH := max(4, (bh*54)/100)
+	botH := max(3, bh-topH)
+	return w, max(1, botH-1)
+}
+
+func (m Model) inspectorMaxScroll() int {
+	paneW, contentH := m.inspectorViewportDims()
+	totalLines := len(m.inspectorLines)
+	if m.shouldSoftWrapInspector() {
+		totalLines = len(m.cachedSoftWrapInspectorLines(paneW, m.activeInspectorMatchLine()))
+	}
+	return max(0, totalLines-contentH)
+}
+
+func (m *Model) toggleInspectorSoftWrap() {
+	nextWrap := !m.shouldSoftWrapInspector()
+	m.inspectorWrapSet = true
+	m.inspectorWrap = nextWrap
+	m.wrapLines = nextWrap
+	m.inspectorScroll = min(m.inspectorScroll, m.inspectorMaxScroll())
+}
+
 func (m Model) handleFocusedInspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	ks := msg.String()
 	k := msg.Key()
-	page := max(1, m.height/2-2)
-	if m.inspectorZoom {
-		page = max(1, m.height-5)
-	}
-	totalLines := len(m.inspectorLines)
-	if m.shouldSoftWrapInspector() {
-		paneW := max(20, m.width)
-		if !m.inspectorZoom && m.width >= 120 {
-			paneW = max(30, m.width-(m.width*52)/100-1)
-		}
-		totalLines = len(m.cachedSoftWrapInspectorLines(paneW, m.activeInspectorMatchLine()))
-	}
-	maxOff := max(0, totalLines-max(2, page/2))
+	_, contentH := m.inspectorViewportDims()
+	page := contentH
+	maxOff := m.inspectorMaxScroll()
 
 	switch {
 	case ks == " ":
 		m.closeInspector()
+		m.syncTableSelection(m.activeView)
+		return m, nil
+	case ks == "w":
+		m.toggleInspectorSoftWrap()
 		return m, nil
 	case ks == "j" || k.Code == tea.KeyDown:
 		m.inspectorScroll = min(maxOff, m.inspectorScroll+1)
@@ -1154,13 +1206,13 @@ func (m Model) handleFocusedInspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 	case ks == "n":
 		if len(m.inspectorMatches) > 0 {
 			m.inspectorMatchIdx = (m.inspectorMatchIdx + 1) % len(m.inspectorMatches)
-			m.inspectorScroll = m.inspectorMatches[m.inspectorMatchIdx]
+			m.inspectorScroll = min(maxOff, m.inspectorMatches[m.inspectorMatchIdx])
 		}
 		return m, nil
 	case ks == "N":
 		if len(m.inspectorMatches) > 0 {
 			m.inspectorMatchIdx = (m.inspectorMatchIdx - 1 + len(m.inspectorMatches)) % len(m.inspectorMatches)
-			m.inspectorScroll = m.inspectorMatches[m.inspectorMatchIdx]
+			m.inspectorScroll = min(maxOff, m.inspectorMatches[m.inspectorMatchIdx])
 		}
 		return m, nil
 	}
@@ -1189,10 +1241,12 @@ func (m Model) handleViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case " ":
 		if m.inspectorOpen {
 			m.closeInspector()
+			m.syncTableSelection(m.activeView)
 			return m, nil
 		}
 		m.inspectorOpen = true
 		m.inspectorTab = defaultInspectorTabForView(m.activeView)
+		m.syncTableSelection(m.activeView)
 		return m, m.syncInspectorForSelection(false)
 	case "s", "S":
 		if len(m.buildSortOptions()) > 0 {
@@ -1226,15 +1280,38 @@ func (m Model) handleViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) tableVisibleRows(v ViewID) int {
+	bh := m.bodyHeight()
+	h := bh
+	if m.inspectorOpen && !m.inspectorZoom && m.width < 120 && bh >= 6 {
+		topH := max(4, (bh*54)/100)
+		botH := max(3, bh-topH)
+		h = bh - botH
+	}
+	if v == ViewTriage {
+		wantMatrixRows := 0
+		if len(m.nodes) > 0 && len(m.activePrecomputedMatrix().hotIndices) > 0 && h >= 9 {
+			unassignedExtra := 0
+			if m.health != nil && m.health.UnassignedShards > 0 {
+				unassignedExtra = 1
+			}
+			wantMatrixRows = min(h/2, 1+min(5, len(m.nodes))+unassignedExtra)
+		}
+		findingsH := max(3, h-wantMatrixRows-1)
+		if wantMatrixRows == 0 {
+			findingsH = max(2, h-1)
+		}
+		return max(1, findingsH-1)
+	}
+	return max(1, h-1)
+}
+
 func (m *Model) handleTableCursorMove(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	ks := msg.String()
 	k := msg.Key()
 	total, keyAt, findKey := m.viewKeyAccessors(m.activeView)
 	ts := m.tableStates[m.activeView]
-	vis := max(1, m.height-5)
-	if m.inspectorOpen && m.width < 120 {
-		vis = max(1, (m.height-4)/2)
-	}
+	vis := m.tableVisibleRows(m.activeView)
 
 	switch {
 	case ks == "j" || k.Code == tea.KeyDown:
@@ -1263,7 +1340,7 @@ func (m Model) handleTriageKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	total := len(items)
 	keyAt := func(i int) string { return items[i].Key }
 	ts := m.tableStates[ViewTriage]
-	vis := max(1, m.height/2)
+	vis := m.tableVisibleRows(ViewTriage)
 
 	switch {
 	case ks == "j" || k.Code == tea.KeyDown:
@@ -1271,6 +1348,12 @@ func (m Model) handleTriageKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.tableStates[ViewTriage] = ts
 	case ks == "k" || k.Code == tea.KeyUp:
 		ts.MoveCount(-1, total, vis, keyAt, nil)
+		m.tableStates[ViewTriage] = ts
+	case k.Code == tea.KeyPgDown || ks == "ctrl+d":
+		ts.MoveCount(vis, total, vis, keyAt, nil)
+		m.tableStates[ViewTriage] = ts
+	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
+		ts.MoveCount(-vis, total, vis, keyAt, nil)
 		m.tableStates[ViewTriage] = ts
 	case ks == "g" || k.Code == tea.KeyHome:
 		ts.MoveCount(-max(1, total), total, vis, keyAt, nil)
@@ -1567,7 +1650,7 @@ func (m Model) handleQueryNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case ks == "ctrl+b":
 		m.querySchemaOpen = !m.querySchemaOpen
 		return m, m.ensureQuerySchemaCmd()
-	case ks == "ctrl+e" || ks == "ctrl+o" || ks == "e":
+	case ks == "ctrl+g" || ks == "ctrl+e" || ks == "ctrl+o":
 		return m, m.launchExternalEditorCmd()
 	case ks == "ctrl+f":
 		return m.formatActiveQueryBuffer(), nil
@@ -1606,12 +1689,14 @@ func (m Model) handleQueryNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.queryResultView = ResultViewTable
 		}
 		m.queryHitDetailOpen = false
+		m.queryHitDetailUnwrapped = false
 		m.queryHitDetailIdx = -1
 		m.recomputeQueryMatches()
 		return m, nil
 	case ks == "J":
 		m.queryResultView = ResultViewJSON
 		m.queryHitDetailOpen = false
+		m.queryHitDetailUnwrapped = false
 		m.queryHitDetailIdx = -1
 		m.queryRespScroll = 0
 		m.recomputeQueryMatches()
@@ -1620,14 +1705,32 @@ func (m Model) handleQueryNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.querySearchResp != nil && len(m.querySearchResp.Aggregations) > 0 {
 			m.queryResultView = ResultViewAggs
 			m.queryHitDetailOpen = false
+			m.queryHitDetailUnwrapped = false
 			m.queryHitDetailIdx = -1
 			m.queryRespScroll = 0
 			m.recomputeQueryMatches()
 		}
 		return m, nil
+	case ks == "w":
+		if m.isQueryTextResultActive() {
+			if m.queryHitDetailOpen {
+				m.queryHitDetailUnwrapped = !m.queryHitDetailUnwrapped
+				m.wrapLines = !m.queryHitDetailUnwrapped
+			} else {
+				m.wrapLines = !m.wrapLines
+			}
+			m.queryRespScroll = min(m.queryRespScroll, m.queryResultsMaxScroll())
+			return m, nil
+		}
 	case ks == "v":
 		m.queryRawVectors = !m.queryRawVectors
+		if m.queryMode == QueryModePipe && len(m.queryRawBytes) > 0 {
+			if tabRes, err := render.ParseTabularResult(m.pipeDialectName(), m.queryRawBytes, false, 0); err == nil {
+				m.queryPipeCols, m.queryPipeRows = tabularResultToPipeStrings(tabRes, m.queryRawVectors)
+			}
+		}
 		m.rebuildQueryJSONLines()
+		m.refreshCachedHitsTable()
 		return m, nil
 	case ks == "C":
 		m.queryFolded = !m.queryFolded
@@ -1683,6 +1786,55 @@ func (m Model) handleSchemaPaneKey(msg tea.KeyPressMsg) Model {
 	return m
 }
 
+func (m Model) queryResultsViewportDims() (paneW, contentH int) {
+	w := max(1, m.width)
+	bh := m.bodyHeight()
+	if m.inspectorOpen && m.inspectorTab == InspCustom {
+		if m.inspectorZoom || bh < 6 {
+			return w, 1
+		}
+		if w >= 120 {
+			w = max(40, (w*52)/100)
+		} else {
+			topH := max(4, (bh*54)/100)
+			botH := max(3, bh-topH)
+			bh -= botH
+		}
+	}
+	if m.shouldShowQuerySchemaRail(w) {
+		railW := min(30, max(22, (w*27)/100))
+		w = max(20, w-railW-1)
+	}
+	if bh <= 2 {
+		return w, 1
+	}
+	availBelow := max(2, bh-2)
+	editorH := m.queryEditorHeight(availBelow)
+	resH := bh - (3 + editorH)
+	if resH <= 0 {
+		return w, 1
+	}
+	banner := m.queryShardBannerLines(w, resH)
+	remH := resH - len(banner)
+	if remH <= 0 {
+		return w, 1
+	}
+	if m.queryHitDetailOpen && len(m.queryHitDetailLines) > 0 {
+		return w, max(1, remH-1)
+	}
+	return w, max(1, remH)
+}
+
+func (m Model) queryResultsMaxScroll() int {
+	paneW, contentH := m.queryResultsViewportDims()
+	lines := m.activeQueryTextLines()
+	totalLines := len(lines)
+	if m.shouldSoftWrapQueryResults() {
+		totalLines = len(m.cachedSoftWrapQueryLines(lines, paneW, m.activeQueryMatchLine()))
+	}
+	return max(0, totalLines-contentH)
+}
+
 func (m Model) handleQueryResultsNavKey(msg tea.KeyPressMsg) Model {
 	ks := msg.String()
 	k := msg.Key()
@@ -1690,7 +1842,8 @@ func (m Model) handleQueryResultsNavKey(msg tea.KeyPressMsg) Model {
 	if m.queryResultView == ResultViewTable && !m.queryHitDetailOpen {
 		_, rows, _ := m.buildHitsTable()
 		if len(rows) > 0 {
-			vis := max(1, m.height/3)
+			_, contentH := m.queryResultsViewportDims()
+			vis := max(1, contentH-1)
 			switch {
 			case ks == "j" || k.Code == tea.KeyDown:
 				m.queryHitTableState.Move(1, rows, vis)
@@ -1724,9 +1877,9 @@ func (m Model) handleQueryResultsNavKey(msg tea.KeyPressMsg) Model {
 		return m
 	}
 
-	lines := m.activeQueryTextLines()
-	page := max(1, m.height/3)
-	maxOff := max(0, len(lines)-3)
+	_, contentH := m.queryResultsViewportDims()
+	page := contentH
+	maxOff := m.queryResultsMaxScroll()
 	switch {
 	case ks == "j" || k.Code == tea.KeyDown:
 		m.queryRespScroll = min(maxOff, m.queryRespScroll+1)
@@ -1753,6 +1906,7 @@ func (m *Model) openSelectedHitDetail() {
 	m.rebuildSingleHitDetailLines()
 	if len(m.queryHitDetailLines) > 0 {
 		m.queryHitDetailOpen = true
+		m.queryHitDetailUnwrapped = false
 		m.queryRespScroll = 0
 		m.recomputeQueryMatches()
 	}
@@ -1769,7 +1923,7 @@ func (m Model) handleQueryEditingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case ks == "ctrl+r":
 		cmd := m.executeWorkbenchRequest()
 		return m, cmd
-	case ks == "ctrl+o" || (ks == "ctrl+e" && m.queryPane == QPaneEditor):
+	case ks == "ctrl+g" || ks == "ctrl+o":
 		return m, m.launchExternalEditorCmd()
 	case ks == "ctrl+f":
 		return m.formatActiveQueryBuffer(), nil
@@ -1904,26 +2058,31 @@ func (m Model) executeCommand(raw string) (tea.Model, tea.Cmd) {
 	case "nodes", "node", "no":
 		if argRest != "" {
 			m.filters[ViewNodes] = argRest
+			m.resetTableSelection(ViewNodes)
 		}
 		return m.switchWorkspace(ViewNodes)
 	case "indices", "index", "idx":
 		if argRest != "" {
 			m.filters[ViewIndices] = argRest
+			m.resetTableSelection(ViewIndices)
 		}
 		return m.switchWorkspace(ViewIndices)
 	case "aliases", "alias", "al":
 		if argRest != "" {
 			m.filters[ViewAliases] = argRest
+			m.resetTableSelection(ViewAliases)
 		}
 		return m.switchWorkspace(ViewAliases)
 	case "shards", "shard", "sh":
 		if argRest != "" {
 			m.filters[ViewShards] = argRest
+			m.resetTableSelection(ViewShards)
 		}
 		return m.switchWorkspace(ViewShards)
 	case "tasks", "task", "ta":
 		if argRest != "" {
 			m.filters[ViewTasks] = argRest
+			m.resetTableSelection(ViewTasks)
 		}
 		return m.switchWorkspace(ViewTasks)
 	case "query", "search", "qry":
@@ -2006,7 +2165,7 @@ func (m Model) parseAnalyzeArgs(argRest string) (index, fieldOrAn string, isAnal
 		return index, fieldOrAn, true, text, text != ""
 	}
 
-	// Auto-detect if token 2 matches a cached field path on <index>!
+	// Auto-detect if token 2 matches a cached field path on <index>.
 	if len(remTokens) >= 2 {
 		for _, f := range m.schemaCache[index] {
 			if f.Path == first {
@@ -2099,6 +2258,47 @@ func profileAuthKind(p config.Profile) string {
 	}
 }
 
+var profileSwitchMaskedEnvKeys = map[string]bool{
+	"ES9S_URL":                   true,
+	"ES_URL":                     true,
+	"ELASTICSEARCH_URL":          true,
+	"OPENSEARCH_URL":             true,
+	"ES9S_CLOUD_ID":              true,
+	"ELASTIC_CLOUD_ID":           true,
+	"ES9S_PROFILE":               true,
+	"ES9S_AWS_SIGV4":             true,
+	"ES9S_AWS_PROFILE":           true,
+	"AWS_PROFILE":                true,
+	"ES9S_AWS_REGION":            true,
+	"ES9S_AWS_SERVICE":           true,
+	"ES9S_USER":                  true,
+	"ES_USER":                    true,
+	"ELASTICSEARCH_USER":         true,
+	"OPENSEARCH_USER":            true,
+	"ES9S_PASSWORD":              true,
+	"ES_PASSWORD":                true,
+	"ELASTICSEARCH_PASSWORD":     true,
+	"OPENSEARCH_PASSWORD":        true,
+	"ES9S_API_KEY":               true,
+	"ES_API_KEY":                 true,
+	"ELASTICSEARCH_API_KEY":      true,
+	"OPENSEARCH_API_KEY":         true,
+	"ES9S_BEARER_TOKEN":          true,
+	"ES_BEARER_TOKEN":            true,
+	"ELASTICSEARCH_BEARER_TOKEN": true,
+	"OPENSEARCH_BEARER_TOKEN":    true,
+	"ES9S_INSECURE":              true,
+	"ES_INSECURE":                true,
+	"ELASTICSEARCH_INSECURE":     true,
+	"OPENSEARCH_INSECURE":        true,
+	"ES9S_CACERT":                true,
+	"ES_CACERT":                  true,
+	"ELASTICSEARCH_CACERT":       true,
+	"OPENSEARCH_CACERT":          true,
+	"ES9S_CERT":                  true,
+	"ES9S_KEY":                   true,
+}
+
 func profileSwitchEnv(base func(string) string, targetProf config.Profile) func(string) string {
 	if base == nil {
 		base = os.Getenv
@@ -2117,19 +2317,10 @@ func profileSwitchEnv(base func(string) string, targetProf config.Profile) func(
 		if allow[key] {
 			return base(key)
 		}
-		switch key {
-		case "ES9S_URL", "ES_URL", "ELASTICSEARCH_URL", "OPENSEARCH_URL",
-			"ES9S_CLOUD_ID", "ELASTIC_CLOUD_ID",
-			"ES9S_PROFILE",
-			"ES9S_AWS_SIGV4",
-			"ES9S_USER", "ES_USER", "ELASTICSEARCH_USER", "OPENSEARCH_USER",
-			"ES9S_PASSWORD", "ES_PASSWORD", "ELASTICSEARCH_PASSWORD", "OPENSEARCH_PASSWORD",
-			"ES9S_API_KEY", "ES_API_KEY", "ELASTICSEARCH_API_KEY", "OPENSEARCH_API_KEY",
-			"ES9S_BEARER_TOKEN", "ES_BEARER_TOKEN", "ELASTICSEARCH_BEARER_TOKEN", "OPENSEARCH_BEARER_TOKEN":
+		if profileSwitchMaskedEnvKeys[key] {
 			return ""
-		default:
-			return base(key)
 		}
+		return base(key)
 	}
 }
 
@@ -2151,7 +2342,8 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	targetProf := f.Profiles[name]
-	resolved, err := config.Resolve(f, profileSwitchEnv(os.Getenv, targetProf), config.Overrides{
+	env := profileSwitchEnv(os.Getenv, targetProf)
+	resolved, err := config.Resolve(f, env, config.Overrides{
 		Profile:       name,
 		AllowWrite:    false,
 		AllowWriteSet: true,
@@ -2161,7 +2353,7 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 		m.overlay = OverlayNone
 		return m, nil
 	}
-	newClient, err := client.NewWithEnv(resolved, os.Getenv)
+	newClient, err := client.NewWithEnv(resolved, env)
 	if err != nil {
 		m.errMsg = err.Error()
 		m.overlay = OverlayNone
@@ -2191,6 +2383,8 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 	m.lastExplainFP = ""
 	m.info = nil
 	m.health = nil
+	m.lastShardHealth = client.ClusterHealth{}
+	m.hasLastShardHealth = false
 	m.doctorRep = nil
 	m.indices = nil
 	m.shards = nil
@@ -2205,6 +2399,7 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 	m.queryPipeRows = nil
 	m.queryEnvelope = ""
 	m.queryHitDetailOpen = false
+	m.queryHitDetailUnwrapped = false
 	m.queryHitDetailIdx = -1
 	m.querySearch = ""
 	m.queryMatches = nil
@@ -2296,6 +2491,7 @@ func (m *Model) resetTableSelection(v ViewID) {
 		ts.SelectedKey = ""
 		m.tableStates[v] = ts
 	}
+	m.syncTableSelection(v)
 }
 
 func (m *Model) cycleSort(reverseOnly bool) {
@@ -2324,6 +2520,7 @@ func (m *Model) cycleSort(reverseOnly bool) {
 	ts.Offset = 0
 	ts.SelectedKey = ""
 	m.tableStates[m.activeView] = ts
+	m.syncTableSelection(m.activeView)
 }
 
 func isNumericOrPressureCol(v ViewID, col int) bool {
@@ -2345,18 +2542,11 @@ func (m *Model) syncTableSelection(v ViewID) {
 	if v == ViewQuery {
 		return
 	}
-	vis := max(1, m.height-5)
+	vis := m.tableVisibleRows(v)
 	total, keyAt, findKey := m.viewKeyAccessors(v)
 	ts := m.tableStates[v]
 	ts.SyncVirtual(total, vis, keyAt, findKey)
 	m.tableStates[v] = ts
-}
-
-func (m *Model) syncAllTableSelections() {
-	views := []ViewID{ViewTriage, ViewNodes, ViewIndices, ViewAliases, ViewShards, ViewTasks}
-	for _, v := range views {
-		m.syncTableSelection(v)
-	}
 }
 
 func (m Model) viewKeyAccessors(v ViewID) (int, func(int) string, func(string) int) {
@@ -2837,7 +3027,7 @@ func (m Model) filteredAliases() []client.AliasInfo {
 func sortAliasesSlice(out []client.AliasInfo, sortCol int, sortDesc bool, writeCounts map[string]int) {
 	aliasRank := func(a client.AliasInfo) int {
 		if a.IsWriteIndex && writeCounts[a.Alias] > 1 {
-			return 0 // multi-write collision first!
+			return 0 // multi-write collision first
 		}
 		if a.IsWriteIndex {
 			return 1

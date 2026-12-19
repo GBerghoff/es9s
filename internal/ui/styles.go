@@ -11,7 +11,7 @@ import (
 
 // ANSI 256 color tokens tuned for calm slate chrome and high-salience anomalies.
 const (
-	ColorPrimary   = "110" // Steel blue: titles and primary identifiers
+	ColorPrimary   = "110" // Steel blue: primary brand palette token
 	ColorSecondary = "243" // Slate gray: column headers, muted metadata
 	ColorPass      = "42"  // Emerald green: healthy status, string literals
 	ColorFail      = "196" // Crimson red: critical errors, red cluster status, unassigned primaries
@@ -56,8 +56,6 @@ type Styles struct {
 	Masthead2   lipgloss.Style
 	BandHeader  lipgloss.Style
 	FooterBar   lipgloss.Style
-	ScopeChip   lipgloss.Style
-	PopupBorder lipgloss.Style
 }
 
 // NewStyles constructs a Styles palette. When color is false, no ANSI escapes are emitted.
@@ -90,8 +88,6 @@ func NewStyles(color bool) Styles {
 			Masthead2:   plain,
 			BandHeader:  plain,
 			FooterBar:   plain,
-			ScopeChip:   plain,
-			PopupBorder: plain,
 		}
 	}
 
@@ -124,8 +120,6 @@ func NewStyles(color bool) Styles {
 		Masthead2:   lipgloss.NewStyle().Background(lipgloss.Color(ColorBgMast2)).Foreground(lipgloss.Color(ColorValue)),
 		BandHeader:  lipgloss.NewStyle().Bold(true).Background(lipgloss.Color(ColorBgBand)).Foreground(lipgloss.Color("248")),
 		FooterBar:   lipgloss.NewStyle().Background(lipgloss.Color(ColorBgMast1)).Foreground(lipgloss.Color(ColorValue)),
-		ScopeChip:   lipgloss.NewStyle().Foreground(lipgloss.Color(ColorAccent)).Background(lipgloss.Color(ColorBgBand)).Padding(0, 1),
-		PopupBorder: lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color(ColorPrimary)).Padding(0, 1),
 	}
 }
 

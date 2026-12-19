@@ -1,15 +1,18 @@
 package doctor
 
 import (
+	"encoding/json"
 	"fmt"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
 )
+
+const maxFixTargetIndices = 10
 
 func isIgnorableOptionalDiagErr(err error) bool {
 	if err == nil {
@@ -19,7 +22,7 @@ func isIgnorableOptionalDiagErr(err error) bool {
 	if code == exitcode.BadRequest || code == exitcode.Auth {
 		return true
 	}
-	return strings.Contains(err.Error(), "(HTTP 501)")
+	return isServerlessUnsupportedErr(err)
 }
 
 type lifecycleGroupKey struct {
@@ -234,19 +237,36 @@ var breakerOrder = map[string]int{
 }
 
 type trippedNodeBreaker struct {
-	nodeName string
-	tripped  int64
-	pct      float64
-	crit92   bool
+	nodeName     string
+	tripped      int64
+	pct          float64
+	crit92       bool
+	warnPressure bool
 }
 
 func shouldFlagBreaker(b client.CircuitBreakerStat) bool {
-	if b.LimitBytes <= 0 || b.Tripped <= 0 {
+	if b.LimitBytes <= 0 {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(b.Name)) {
-	case "parent", "fielddata", "request":
-		return true
+	case "parent", "fielddata":
+		return b.Tripped > 0 || b.EstimatedBytes*100 >= b.LimitBytes*90
+	case "request":
+		return b.Tripped > 0
+	default:
+		return b.Tripped > 0 && b.EstimatedBytes*100 >= b.LimitBytes*75
+	}
+}
+
+func hasElevatedBreakerPressure(name string, b client.CircuitBreakerStat) bool {
+	if b.LimitBytes <= 0 {
+		return false
+	}
+	switch name {
+	case "parent":
+		return b.EstimatedBytes*100 >= b.LimitBytes*70
+	case "fielddata", "request":
+		return b.EstimatedBytes*100 >= b.LimitBytes*25
 	default:
 		return b.EstimatedBytes*100 >= b.LimitBytes*75
 	}
@@ -268,7 +288,8 @@ func checkCircuitBreakers(breakers []client.CircuitBreakerStat) []Finding {
 			continue
 		}
 		pct := float64(b.EstimatedBytes) * 100.0 / float64(b.LimitBytes)
-		crit92 := name == "parent" && b.EstimatedBytes*100 >= b.LimitBytes*92
+		crit92 := name == "parent" && b.Tripped > 0 && b.EstimatedBytes*100 >= b.LimitBytes*92
+		warnPressure := hasElevatedBreakerPressure(name, b)
 
 		if grouped[name] == nil {
 			grouped[name] = make(map[string]trippedNodeBreaker)
@@ -276,10 +297,11 @@ func checkCircuitBreakers(breakers []client.CircuitBreakerStat) []Finding {
 		existing, ok := grouped[name][node]
 		if !ok || pct > existing.pct || b.Tripped > existing.tripped {
 			grouped[name][node] = trippedNodeBreaker{
-				nodeName: node,
-				tripped:  b.Tripped,
-				pct:      pct,
-				crit92:   crit92 || existing.crit92,
+				nodeName:     node,
+				tripped:      max(b.Tripped, existing.tripped),
+				pct:          max(pct, existing.pct),
+				crit92:       crit92 || existing.crit92,
+				warnPressure: warnPressure || existing.warnPressure,
 			}
 		}
 	}
@@ -329,24 +351,41 @@ func buildCircuitBreakerFinding(breakerName string, byNode map[string]trippedNod
 
 	nodes := make([]string, 0, len(stats))
 	var totalTripped int64
-	sev := SeverityWarning
+	anyCrit92 := false
+	anyWarnPressure := false
 	for _, s := range stats {
 		nodes = append(nodes, s.nodeName)
 		totalTripped += s.tripped
-		if s.crit92 {
-			sev = SeverityCritical
-		}
+		anyCrit92 = anyCrit92 || s.crit92
+		anyWarnPressure = anyWarnPressure || s.warnPressure
+	}
+
+	sev := SeverityInfo
+	switch {
+	case anyCrit92:
+		sev = SeverityCritical
+	case anyWarnPressure || totalTripped == 0:
+		sev = SeverityWarning
 	}
 
 	var title, expl string
-	if len(stats) == 1 {
+	switch {
+	case len(stats) == 1 && totalTripped == 0:
+		s := stats[0]
+		title = fmt.Sprintf("JVM %s circuit breaker near limit on %s", breakerName, s.nodeName)
+		expl = fmt.Sprintf("Node %s is at %.1f%% of %q circuit breaker limit (0 trips so far, imminent trip risk).", s.nodeName, s.pct, breakerName)
+	case len(stats) == 1:
 		s := stats[0]
 		title = fmt.Sprintf("JVM %s circuit breaker tripped on %s", breakerName, s.nodeName)
-		expl = fmt.Sprintf("Node %s tripped %q circuit breaker %d time(s) (estimated %.1f%% of limit).", s.nodeName, breakerName, s.tripped, s.pct)
-	} else {
+		expl = fmt.Sprintf("Node %s %q circuit breaker tripped %d time(s) since JVM start (current estimated %.1f%% of limit).", s.nodeName, breakerName, s.tripped, s.pct)
+	case totalTripped == 0:
+		top := stats[0]
+		title = fmt.Sprintf("JVM %s circuit breaker near limit (%d nodes)", breakerName, len(stats))
+		expl = fmt.Sprintf("Nodes (%s) peak on %s is at %.1f%% of %q circuit breaker limit (0 trips so far, imminent trip risk).", strings.Join(nodes, ", "), top.nodeName, top.pct, breakerName)
+	default:
 		top := stats[0]
 		title = fmt.Sprintf("JVM %s circuit breaker tripped (%d nodes)", breakerName, len(stats))
-		expl = fmt.Sprintf("Nodes (%s) tripped %q circuit breaker %d time(s) total (peak estimated %.1f%% of limit on %s).", strings.Join(nodes, ", "), breakerName, totalTripped, top.pct, top.nodeName)
+		expl = fmt.Sprintf("Nodes (%s) %q circuit breaker tripped %d time(s) since JVM start (current estimated %.1f%% of limit), peak on %s.", strings.Join(nodes, ", "), breakerName, totalTripped, top.pct, top.nodeName)
 	}
 
 	fix := fmt.Sprintf("es9s nodes %s --thread-pools --hot-threads", formatFlagArg("--node", nodes[0]))
@@ -360,26 +399,77 @@ func buildCircuitBreakerFinding(breakerName string, byNode map[string]trippedNod
 	}
 }
 
+type indexOpContext struct {
+	closedSet       map[string]bool
+	maxOpenGen      map[string]int
+	bindingsByAlias map[string][]client.IndexAliasBinding
+	aliasesOnIndex  map[string][]client.IndexAliasBinding
+	rolloverByIndex map[string]client.IndexRolloverConfig
+}
+
+func buildIndexOperationalContext(op *client.IndexOperationalSnapshot) indexOpContext {
+	ctx := indexOpContext{
+		closedSet:       make(map[string]bool, len(op.Indices)),
+		maxOpenGen:      make(map[string]int),
+		bindingsByAlias: make(map[string][]client.IndexAliasBinding),
+		aliasesOnIndex:  make(map[string][]client.IndexAliasBinding),
+		rolloverByIndex: make(map[string]client.IndexRolloverConfig, len(op.RolloverConfigs)),
+	}
+	for _, idx := range op.Indices {
+		name := strings.TrimSpace(idx.Index)
+		if name == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(idx.Status), "close") {
+			ctx.closedSet[name] = true
+			continue
+		}
+		if prefix, gen, _, ok := parseRolloverGeneration(name); ok {
+			if prev, exists := ctx.maxOpenGen[prefix]; !exists || gen > prev {
+				ctx.maxOpenGen[prefix] = gen
+			}
+		}
+	}
+	for _, b := range op.Aliases {
+		alias := strings.TrimSpace(b.Alias)
+		index := strings.TrimSpace(b.Index)
+		if alias == "" || index == "" {
+			continue
+		}
+		norm := client.IndexAliasBinding{
+			Alias:        alias,
+			Index:        index,
+			IsWriteIndex: b.IsWriteIndex,
+		}
+		ctx.bindingsByAlias[alias] = append(ctx.bindingsByAlias[alias], norm)
+		ctx.aliasesOnIndex[index] = append(ctx.aliasesOnIndex[index], norm)
+	}
+	for _, rc := range op.RolloverConfigs {
+		if idx := strings.TrimSpace(rc.Index); idx != "" {
+			ctx.rolloverByIndex[idx] = rc
+		}
+	}
+	return ctx
+}
+
 func checkIndexOperationalStates(op *client.IndexOperationalSnapshot, clusterStatus string) []Finding {
 	if op == nil {
 		return nil
 	}
-	closed := checkClosedUserIndices(op)
-	blocks := checkIndexWriteBlocks(op)
-	rollover := checkRolloverMisconfigurations(op, clusterStatus)
-	out := make([]Finding, 0, len(closed)+len(blocks)+len(rollover))
+	opCtx := buildIndexOperationalContext(op)
+	closed := checkClosedUserIndices(op, opCtx)
+	blocks := checkIndexWriteBlocks(op, opCtx)
+	multiWrite, multiWriteAliases := checkMultiWriteAliases(opCtx)
+	rollover := checkRolloverMisconfigurations(op, opCtx, multiWriteAliases, clusterStatus)
+	out := make([]Finding, 0, len(closed)+len(blocks)+len(multiWrite)+len(rollover))
 	out = append(out, closed...)
 	out = append(out, blocks...)
+	out = append(out, multiWrite...)
 	out = append(out, rollover...)
 	return out
 }
 
-func checkClosedUserIndices(op *client.IndexOperationalSnapshot) []Finding {
-	aliasesByIndex := make(map[string][]string)
-	for _, b := range op.Aliases {
-		aliasesByIndex[b.Index] = append(aliasesByIndex[b.Index], b.Alias)
-	}
-
+func checkClosedUserIndices(op *client.IndexOperationalSnapshot, opCtx indexOpContext) []Finding {
 	var closed []string
 	for _, idx := range op.Indices {
 		name := strings.TrimSpace(idx.Index)
@@ -393,14 +483,22 @@ func checkClosedUserIndices(op *client.IndexOperationalSnapshot) []Finding {
 	if len(closed) == 0 {
 		return nil
 	}
-	sort.Strings(closed)
+	closed = uniqueSorted(closed)
 
+	var aliasedClosed []string
 	var aliasNotes []string
 	for _, name := range closed {
-		if al := aliasesByIndex[name]; len(al) > 0 {
-			sort.Strings(al)
-			aliasNotes = append(aliasNotes, fmt.Sprintf("%s (behind alias %s)", name, strings.Join(al, ", ")))
+		bindings := opCtx.aliasesOnIndex[name]
+		if len(bindings) == 0 {
+			continue
 		}
+		al := make([]string, 0, len(bindings))
+		for _, b := range bindings {
+			al = append(al, b.Alias)
+		}
+		al = uniqueSorted(al)
+		aliasedClosed = append(aliasedClosed, name)
+		aliasNotes = append(aliasNotes, fmt.Sprintf("%s (behind alias %s)", name, strings.Join(al, ", ")))
 	}
 
 	sev := SeverityInfo
@@ -408,48 +506,78 @@ func checkClosedUserIndices(op *client.IndexOperationalSnapshot) []Finding {
 		sev = SeverityWarning
 	}
 
-	var title, expl string
+	var title, expl, fix string
 	if len(closed) == 1 {
 		title = fmt.Sprintf("Closed index %s rejects read and write operations", closed[0])
 	} else {
 		title = fmt.Sprintf("%d user indices are closed", len(closed))
 	}
+
 	if len(aliasNotes) > 0 {
-		expl = fmt.Sprintf("Closed index(es) %s block all search and write requests with index_closed_exception.", strings.Join(aliasNotes, ", "))
+		shownNotes := aliasNotes
+		suffix := ""
+		if len(shownNotes) > maxFixTargetIndices {
+			shownNotes = shownNotes[:maxFixTargetIndices]
+			suffix = fmt.Sprintf(" (and %d more)", len(aliasNotes)-maxFixTargetIndices)
+		}
+		expl = fmt.Sprintf("Closed index(es) %s%s block all search and write requests with index_closed_exception.", strings.Join(shownNotes, ", "), suffix)
+		openCmd := formatOpenIndicesCmd(aliasedClosed)
+		if len(aliasedClosed) > maxFixTargetIndices {
+			fix = fmt.Sprintf("Re-open aliased closed index(es) (first %d of %d) or remove them from active aliases via POST /_aliases: %s", maxFixTargetIndices, len(aliasedClosed), openCmd)
+		} else {
+			fix = "Re-open aliased closed index(es) or remove them from active aliases via POST /_aliases: " + openCmd
+		}
 	} else {
-		expl = fmt.Sprintf("Closed index(es) (%s) reject search and write requests with index_closed_exception while closed.", strings.Join(closed, ", "))
+		shownClosed := closed
+		suffix := ""
+		if len(shownClosed) > maxFixTargetIndices {
+			shownClosed = shownClosed[:maxFixTargetIndices]
+			suffix = fmt.Sprintf(", and %d more", len(closed)-maxFixTargetIndices)
+		}
+		expl = fmt.Sprintf("Closed index(es) (%s%s) reject search and write requests with index_closed_exception while closed.", strings.Join(shownClosed, ", "), suffix)
+		openCmd := formatOpenIndicesCmd(closed)
+		if len(closed) > maxFixTargetIndices {
+			fix = fmt.Sprintf("Re-open index when searches are needed (first %d of %d): %s", maxFixTargetIndices, len(closed), openCmd)
+		} else {
+			fix = "Re-open index when searches are needed: " + openCmd
+		}
 	}
 
-	seg, quote := SafeIndexTarget(strings.Join(closed, ","))
-	openCmd := fmt.Sprintf("es9s req POST /%s/_open --allow-write", seg)
-	if quote {
-		openCmd = fmt.Sprintf("es9s req POST %s --allow-write", formatCLIArg("/"+seg+"/_open"))
-	}
 	return []Finding{{
 		Code:        "CLOSED_INDEX",
 		Severity:    sev,
 		Title:       title,
 		Explanation: expl,
-		Fix:         "Re-open index when searches are needed: " + openCmd,
+		Fix:         fix,
 		Indices:     closed,
 	}}
 }
 
-func checkIndexWriteBlocks(op *client.IndexOperationalSnapshot) []Finding {
+func formatOpenIndicesCmd(indices []string) string {
+	targets := indices
+	if len(targets) > maxFixTargetIndices {
+		targets = targets[:maxFixTargetIndices]
+	}
+	seg, quote := SafeIndexTarget(strings.Join(targets, ","))
+	if quote {
+		return fmt.Sprintf("es9s req POST %s --allow-write", formatCLIArg("/"+seg+"/_open"))
+	}
+	return fmt.Sprintf("es9s req POST /%s/_open --allow-write", seg)
+}
+
+func checkIndexWriteBlocks(op *client.IndexOperationalSnapshot, opCtx indexOpContext) []Finding {
 	if len(op.WriteBlocks) == 0 {
 		return nil
-	}
-	closedSet := make(map[string]bool)
-	for _, idx := range op.Indices {
-		if strings.EqualFold(strings.TrimSpace(idx.Status), "close") {
-			closedSet[strings.TrimSpace(idx.Index)] = true
-		}
 	}
 
 	var blocked []string
 	blockNames := make(map[string]bool)
 	for idxName, blks := range op.WriteBlocks {
-		if closedSet[idxName] || len(blks) == 0 {
+		idxName = strings.TrimSpace(idxName)
+		if idxName == "" || opCtx.closedSet[idxName] || len(blks) == 0 {
+			continue
+		}
+		if shouldSkipSupersededWriteBlock(idxName, blks, op, opCtx) {
 			continue
 		}
 		blocked = append(blocked, idxName)
@@ -460,8 +588,9 @@ func checkIndexWriteBlocks(op *client.IndexOperationalSnapshot) []Finding {
 	if len(blocked) == 0 {
 		return nil
 	}
-	sort.Strings(blocked)
-	var sortedBlks []string
+	blocked = uniqueSorted(blocked)
+
+	sortedBlks := make([]string, 0, len(blockNames))
 	for b := range blockNames {
 		sortedBlks = append(sortedBlks, "index.blocks."+b)
 	}
@@ -475,31 +604,167 @@ func checkIndexWriteBlocks(op *client.IndexOperationalSnapshot) []Finding {
 	}
 	body := fmt.Sprintf(`{"index":{"blocks":{%s}}}`, strings.Join(clearPairs, ","))
 
+	var title, expl, fix string
+	if len(blocked) > maxFixTargetIndices {
+		title = fmt.Sprintf("Write block active on %d indices", len(blocked))
+		expl = fmt.Sprintf("Setting(s) %s=true block indexing writes on %d indices (%s, and %d more).",
+			strings.Join(sortedBlks, ", "), len(blocked), strings.Join(blocked[:maxFixTargetIndices], ", "), len(blocked)-maxFixTargetIndices)
+		fix = fmt.Sprintf("After confirming disk headroom, clear block across open user indices (%d affected): es9s req PUT '/*,-.*/_settings?expand_wildcards=open&ignore_unavailable=true' --allow-write -d '%s'", len(blocked), body)
+	} else {
+		title = fmt.Sprintf("Write block active on %s", strings.Join(blocked, ", "))
+		expl = fmt.Sprintf("Setting(s) %s=true block indexing writes on %s.", strings.Join(sortedBlks, ", "), strings.Join(blocked, ", "))
+		fix = "After confirming disk headroom, clear block: " + formatSettingsPutCmd(strings.Join(blocked, ","), body)
+	}
+
 	return []Finding{{
 		Code:        "INDEX_WRITE_BLOCK",
 		Severity:    SeverityWarning,
-		Title:       fmt.Sprintf("Write block active on %s", strings.Join(blocked, ", ")),
-		Explanation: fmt.Sprintf("Setting(s) %s=true block indexing writes on %s.", strings.Join(sortedBlks, ", "), strings.Join(blocked, ", ")),
-		Fix:         "After confirming disk headroom, clear block: " + formatSettingsPutCmd(strings.Join(blocked, ","), body),
+		Title:       title,
+		Explanation: expl,
+		Fix:         fix,
 		Indices:     blocked,
 	}}
 }
 
-func checkRolloverMisconfigurations(op *client.IndexOperationalSnapshot, clusterStatus string) []Finding {
+func shouldSkipSupersededWriteBlock(idxName string, blks []string, op *client.IndexOperationalSnapshot, opCtx indexOpContext) bool {
+	for _, b := range blks {
+		if b == "read_only_allow_delete" {
+			return false
+		}
+	}
+	if indexHasEffectiveWriteAlias(idxName, opCtx) {
+		return false
+	}
+	if op != nil && op.ImmutableIndices[idxName] {
+		return true
+	}
+	if prefix, gen, _, hasGen := parseRolloverGeneration(idxName); hasGen {
+		if maxGen, ok := opCtx.maxOpenGen[prefix]; ok && maxGen > gen {
+			return true
+		}
+	}
+	if rc, ok := opCtx.rolloverByIndex[idxName]; ok && rc.RolloverAlias != "" {
+		if isSupersededByActiveWriteTarget(idxName, rc.RolloverAlias, opCtx) {
+			return true
+		}
+	}
+	for _, b := range opCtx.aliasesOnIndex[idxName] {
+		if isSupersededByActiveWriteTarget(idxName, b.Alias, opCtx) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkMultiWriteAliases(opCtx indexOpContext) ([]Finding, map[string]bool) {
+	if len(opCtx.bindingsByAlias) == 0 {
+		return nil, nil
+	}
+	aliasNames := make([]string, 0, len(opCtx.bindingsByAlias))
+	for alias := range opCtx.bindingsByAlias {
+		aliasNames = append(aliasNames, alias)
+	}
+	sort.Strings(aliasNames)
+
+	var out []Finding
+	covered := make(map[string]bool)
+	for _, alias := range aliasNames {
+		bindings := opCtx.bindingsByAlias[alias]
+		var writeIndices []string
+		for _, b := range bindings {
+			if b.IsWriteIndex != nil && *b.IsWriteIndex {
+				writeIndices = append(writeIndices, b.Index)
+			}
+		}
+		writeIndices = uniqueSorted(writeIndices)
+		if len(writeIndices) < 2 {
+			continue
+		}
+		covered[alias] = true
+		safeAlias := redact.SanitizeInline(alias)
+		safeIndices := make([]string, 0, len(writeIndices))
+		for _, idx := range writeIndices {
+			safeIndices = append(safeIndices, redact.SanitizeInline(idx))
+		}
+		out = append(out, Finding{
+			Code:        "MULTI_WRITE_ALIAS",
+			Severity:    SeverityWarning,
+			Title:       fmt.Sprintf("Alias %q marks %d indices as write index", safeAlias, len(writeIndices)),
+			Explanation: fmt.Sprintf("Multiple indices (%s) have is_write_index=true on alias %q, causing writes and rollovers to fail.", strings.Join(safeIndices, ", "), safeAlias),
+			Fix:         formatMultiWriteAliasFix(alias, writeIndices),
+			Indices:     writeIndices,
+		})
+	}
+	return out, covered
+}
+
+func formatMultiWriteAliasFix(alias string, writeIndices []string) string {
+	keep := pickNewestRolloverCandidate(writeIndices)
+	if len(writeIndices) > 5 {
+		return fmt.Sprintf("Inspect '%s' and update bindings via 'es9s req POST /_aliases --allow-write' so only %s has is_write_index=true.", formatAliasesCmd(alias), redact.SanitizeInline(keep))
+	}
+	type aliasAdd struct {
+		Index        string `json:"index"`
+		Alias        string `json:"alias"`
+		IsWriteIndex bool   `json:"is_write_index"`
+	}
+	type aliasAction struct {
+		Add aliasAdd `json:"add"`
+	}
+	actions := make([]aliasAction, 0, len(writeIndices))
+	for _, idx := range writeIndices {
+		actions = append(actions, aliasAction{
+			Add: aliasAdd{
+				Index:        redact.SanitizeInline(idx),
+				Alias:        redact.SanitizeInline(alias),
+				IsWriteIndex: idx == keep,
+			},
+		})
+	}
+	raw, err := json.Marshal(struct {
+		Actions []aliasAction `json:"actions"`
+	}{Actions: actions})
+	if err != nil {
+		return fmt.Sprintf("Inspect '%s' and set is_write_index=true on only %s via POST /_aliases.", formatAliasesCmd(alias), redact.SanitizeInline(keep))
+	}
+	bodyArg := "'" + string(raw) + "'"
+	if strings.Contains(string(raw), "'") {
+		bodyArg = formatCLIArg(string(raw))
+	}
+	return fmt.Sprintf("Keep is_write_index=true on only %s: es9s req POST /_aliases --allow-write -d %s", redact.SanitizeInline(keep), bodyArg)
+}
+
+func pickNewestRolloverCandidate(indices []string) string {
+	best := indices[len(indices)-1]
+	bestPref, bestGen, _, bestHasGen := parseRolloverGeneration(best)
+	for _, idx := range indices {
+		pref, gen, _, hasGen := parseRolloverGeneration(idx)
+		if hasGen && !bestHasGen {
+			best, bestPref, bestGen, bestHasGen = idx, pref, gen, true
+			continue
+		}
+		if hasGen && bestHasGen {
+			if gen > bestGen || (gen == bestGen && (pref > bestPref || idx > best)) {
+				best, bestPref, bestGen = idx, pref, gen
+			}
+		}
+	}
+	return best
+}
+
+func checkRolloverMisconfigurations(
+	op *client.IndexOperationalSnapshot,
+	opCtx indexOpContext,
+	multiWriteAliases map[string]bool,
+	clusterStatus string,
+) []Finding {
 	if len(op.RolloverConfigs) == 0 {
 		return nil
 	}
 
-	bindingsByAlias := make(map[string][]client.IndexAliasBinding)
-	aliasesOnIndex := make(map[string][]client.IndexAliasBinding)
-	for _, b := range op.Aliases {
-		bindingsByAlias[b.Alias] = append(bindingsByAlias[b.Alias], b)
-		aliasesOnIndex[b.Index] = append(aliasesOnIndex[b.Index], b)
-	}
-
 	out := make([]Finding, 0, len(op.RolloverConfigs))
 	for _, rc := range op.RolloverConfigs {
-		if f, ok := diagnoseRolloverConfig(rc, op, bindingsByAlias, aliasesOnIndex, clusterStatus); ok {
+		if f, ok := diagnoseRolloverConfig(rc, op, opCtx, multiWriteAliases, clusterStatus); ok {
 			out = append(out, f)
 		}
 	}
@@ -509,15 +774,18 @@ func checkRolloverMisconfigurations(op *client.IndexOperationalSnapshot, cluster
 func diagnoseRolloverConfig(
 	rc client.IndexRolloverConfig,
 	op *client.IndexOperationalSnapshot,
-	bindingsByAlias map[string][]client.IndexAliasBinding,
-	aliasesOnIndex map[string][]client.IndexAliasBinding,
+	opCtx indexOpContext,
+	multiWriteAliases map[string]bool,
 	clusterStatus string,
 ) (Finding, bool) {
 	if !rc.PolicyHasRollover {
 		return Finding{}, false
 	}
+	if shouldSkipRolloverConfig(rc, opCtx) {
+		return Finding{}, false
+	}
 
-	reasons := collectRolloverAliasReasons(rc, bindingsByAlias, aliasesOnIndex, clusterStatus)
+	reasons := collectRolloverAliasReasons(rc, opCtx.bindingsByAlias, multiWriteAliases[rc.RolloverAlias])
 	nextIdx, prefix, hasGen := nextRolloverIndexName(rc.Index)
 	if hasGen && op.TemplatesChecked && !matchesAnyTemplatePattern(nextIdx, op.TemplatePatterns) {
 		reasons = append(reasons, fmt.Sprintf("no index template matches %s-* (next rollover %s will lose mappings, replicas, and lifecycle settings)", prefix, nextIdx))
@@ -525,14 +793,17 @@ func diagnoseRolloverConfig(
 	if len(reasons) == 0 {
 		return Finding{}, false
 	}
+	if rc.Source == "ism" && strings.EqualFold(clusterStatus, "red") {
+		reasons = append(reasons, "cluster RED state pauses OpenSearch ISM job execution")
+	}
 
 	label := "ILM"
 	if rc.Source == "ism" {
 		label = "ISM"
 	}
 	targetAlias := rc.RolloverAlias
-	if targetAlias == "" && len(aliasesOnIndex[rc.Index]) > 0 {
-		targetAlias = aliasesOnIndex[rc.Index][0].Alias
+	if targetAlias == "" && len(opCtx.aliasesOnIndex[rc.Index]) > 0 {
+		targetAlias = opCtx.aliasesOnIndex[rc.Index][0].Alias
 	}
 	if targetAlias == "" {
 		targetAlias = "<rollover-alias>"
@@ -555,43 +826,105 @@ func diagnoseRolloverConfig(
 	}, true
 }
 
+func shouldSkipRolloverConfig(rc client.IndexRolloverConfig, opCtx indexOpContext) bool {
+	idx := strings.TrimSpace(rc.Index)
+	if (opCtx.closedSet[idx] || rc.IndexingComplete || rc.RolloverSkip) && !indexHasEffectiveWriteAlias(idx, opCtx) {
+		return true
+	}
+	if rc.RolloverAlias != "" && isSupersededByActiveWriteTarget(idx, rc.RolloverAlias, opCtx) {
+		return true
+	}
+	if prefix, gen, _, hasGen := parseRolloverGeneration(idx); hasGen {
+		if maxGen, ok := opCtx.maxOpenGen[prefix]; ok && maxGen > gen {
+			return true
+		}
+	}
+	return false
+}
+
+func indexHasEffectiveWriteAlias(indexName string, opCtx indexOpContext) bool {
+	for _, b := range opCtx.aliasesOnIndex[indexName] {
+		if isEffectiveAliasWriteBinding(b, len(opCtx.bindingsByAlias[b.Alias])) {
+			return true
+		}
+	}
+	return false
+}
+
+func countEffectiveWriteTargets(bindings []client.IndexAliasBinding) (int, string) {
+	count := 0
+	target := ""
+	for _, b := range bindings {
+		if isEffectiveAliasWriteBinding(b, len(bindings)) {
+			count++
+			target = b.Index
+		}
+	}
+	return count, target
+}
+
+func isSupersededByActiveWriteTarget(indexName, aliasName string, opCtx indexOpContext) bool {
+	bindings := opCtx.bindingsByAlias[aliasName]
+	count, writeTarget := countEffectiveWriteTargets(bindings)
+	if count != 1 || writeTarget == "" || writeTarget == indexName || opCtx.closedSet[writeTarget] {
+		return false
+	}
+	rcDemotedOnAlias := false
+	for _, b := range bindings {
+		if b.Index == indexName && b.IsWriteIndex != nil && !*b.IsWriteIndex {
+			rcDemotedOnAlias = true
+			break
+		}
+	}
+	_, rcGen, _, rcHasGen := parseRolloverGeneration(indexName)
+	_, wtGen, _, wtHasGen := parseRolloverGeneration(writeTarget)
+	if rcHasGen && wtHasGen {
+		if wtGen < rcGen {
+			return false
+		}
+		if wtGen > rcGen {
+			return true
+		}
+		return rcDemotedOnAlias
+	}
+	if rcHasGen && !wtHasGen {
+		return rcDemotedOnAlias
+	}
+	return wtHasGen || rcDemotedOnAlias
+}
+
 func collectRolloverAliasReasons(
 	rc client.IndexRolloverConfig,
 	bindingsByAlias map[string][]client.IndexAliasBinding,
-	aliasesOnIndex map[string][]client.IndexAliasBinding,
-	clusterStatus string,
+	multiWriteCovered bool,
 ) []string {
-	var reasons []string
 	if rc.RolloverAlias == "" {
 		settingName := "index.lifecycle.rollover_alias"
 		if rc.Source == "ism" {
 			settingName = "index.plugins.index_state_management.rollover_alias"
 		}
-		reasons = append(reasons, fmt.Sprintf("missing %s setting for rollover policy %q", settingName, rc.Policy))
-		if rc.Source == "ism" && clusterStatus == "red" {
-			reasons = append(reasons, "cluster RED state pauses OpenSearch ISM job execution")
-		}
-	} else {
-		reasons = append(reasons, checkExplicitRolloverAliasBindings(rc.Index, rc.RolloverAlias, bindingsByAlias[rc.RolloverAlias])...)
+		return []string{fmt.Sprintf("missing %s setting for rollover policy %q", settingName, rc.Policy)}
 	}
-
-	for _, b := range aliasesOnIndex[rc.Index] {
-		if b.Alias != rc.RolloverAlias && !aliasHasEffectiveWriteTarget(bindingsByAlias[b.Alias]) {
-			reasons = append(reasons, fmt.Sprintf("alias %q on %s has no write target (is_write_index=false)", b.Alias, rc.Index))
-		}
-	}
-	return reasons
+	return checkExplicitRolloverAliasBindings(rc.Index, rc.RolloverAlias, bindingsByAlias[rc.RolloverAlias], multiWriteCovered)
 }
 
-func checkExplicitRolloverAliasBindings(indexName, aliasName string, rBindings []client.IndexAliasBinding) []string {
+func checkExplicitRolloverAliasBindings(
+	indexName, aliasName string,
+	rBindings []client.IndexAliasBinding,
+	multiWriteCovered bool,
+) []string {
 	if len(rBindings) == 0 {
 		return []string{fmt.Sprintf("rollover_alias %q does not exist", aliasName)}
 	}
 	pointsHere := false
 	writeHere := false
 	anyWrite := false
+	explicitWriteTrue := 0
 	var otherTargets []string
 	for _, b := range rBindings {
+		if b.IsWriteIndex != nil && *b.IsWriteIndex {
+			explicitWriteTrue++
+		}
 		effectiveWrite := isEffectiveAliasWriteBinding(b, len(rBindings))
 		if effectiveWrite {
 			anyWrite = true
@@ -612,16 +945,10 @@ func checkExplicitRolloverAliasBindings(indexName, aliasName string, rBindings [
 	} else if pointsHere && !writeHere {
 		reasons = append(reasons, fmt.Sprintf("rollover_alias %q does not mark %s as is_write_index=true", aliasName, indexName))
 	}
-	return reasons
-}
-
-func aliasHasEffectiveWriteTarget(bindings []client.IndexAliasBinding) bool {
-	for _, b := range bindings {
-		if isEffectiveAliasWriteBinding(b, len(bindings)) {
-			return true
-		}
+	if explicitWriteTrue > 1 && !multiWriteCovered {
+		reasons = append(reasons, fmt.Sprintf("rollover_alias %q marks multiple indices as is_write_index=true", aliasName))
 	}
-	return false
+	return reasons
 }
 
 func isEffectiveAliasWriteBinding(b client.IndexAliasBinding, totalBindings int) bool {
@@ -635,38 +962,75 @@ func prefixOrIndex(prefix, idx string) string {
 	return idx
 }
 
-func nextRolloverIndexName(indexName string) (nextName string, prefix string, ok bool) {
+func parseRolloverGeneration(indexName string) (prefix string, gen int, width int, ok bool) {
 	dash := strings.LastIndexByte(indexName, '-')
 	if dash <= 0 || dash >= len(indexName)-1 {
-		return "", "", false
+		return "", 0, 0, false
 	}
 	suffix := indexName[dash+1:]
 	for i := 0; i < len(suffix); i++ {
 		if suffix[i] < '0' || suffix[i] > '9' {
-			return "", "", false
+			return "", 0, 0, false
 		}
 	}
 	num, err := strconv.Atoi(suffix)
 	if err != nil {
+		return "", 0, 0, false
+	}
+	return indexName[:dash], num, len(suffix), true
+}
+
+func nextRolloverIndexName(indexName string) (nextName string, prefix string, ok bool) {
+	pref, num, width, hasGen := parseRolloverGeneration(indexName)
+	if !hasGen {
 		return "", "", false
 	}
-	pref := indexName[:dash]
-	return fmt.Sprintf("%s-%0*d", pref, len(suffix), num+1), pref, true
+	return fmt.Sprintf("%s-%0*d", pref, width, num+1), pref, true
 }
 
 func matchesAnyTemplatePattern(indexName string, patterns []string) bool {
-	cand := strings.ToLower(strings.TrimSpace(indexName))
+	cand := strings.TrimSpace(indexName)
+	if cand == "" {
+		return false
+	}
 	for _, rawPat := range patterns {
-		pat := strings.ToLower(strings.TrimSpace(rawPat))
-		if pat == "" {
-			continue
-		}
-		if pat == "*" || pat == cand {
-			return true
-		}
-		if ok, err := path.Match(pat, cand); err == nil && ok {
+		if matchESWildcard(rawPat, cand) {
 			return true
 		}
 	}
 	return false
+}
+
+func matchESWildcard(pattern, candidate string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	s := strings.ToLower(strings.TrimSpace(candidate))
+	if p == "" {
+		return false
+	}
+	if p == "*" {
+		return true
+	}
+	pi, si := 0, 0
+	starIdx, matchIdx := -1, 0
+	for si < len(s) {
+		switch {
+		case pi < len(p) && p[pi] == '*':
+			starIdx = pi
+			matchIdx = si
+			pi++
+		case pi < len(p) && p[pi] == s[si]:
+			pi++
+			si++
+		case starIdx != -1:
+			pi = starIdx + 1
+			matchIdx++
+			si = matchIdx
+		default:
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
 }

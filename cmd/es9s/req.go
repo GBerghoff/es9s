@@ -30,7 +30,7 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			method := strings.ToUpper(strings.TrimSpace(args[0]))
-			path := strings.TrimSpace(args[1])
+			path := normalizeReqPath(strings.TrimSpace(args[1]), rt.env)
 
 			bodyBytes, err := readDataOrFile(rt.stdin, bodyRaw)
 			if err != nil {
@@ -52,7 +52,7 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 
 			resp, reqErr := c.RawRequest(ctx, method, path, bodyBytes)
 			reqErr = appendPowerShellJSONHint(reqErr, bodyBytes)
-			return writeReqResult(rt, resp, reqErr, rt.compactFlag)
+			return writeReqResult(rt, resp, reqErr)
 		},
 	}
 
@@ -60,12 +60,50 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 	return cmd
 }
 
+// normalizeReqPath reverses MSYS2 / Git Bash automatic POSIX-to-Windows path
+// conversion when a leading-slash REST endpoint (e.g. "/_ingest/pipeline") is
+// rewritten to "<EXEPATH>/_ingest/pipeline" (e.g. "C:/Program Files/Git/_ingest/pipeline").
+func normalizeReqPath(rawPath string, getenv func(string) string) string {
+	if rawPath == "" || getenv == nil {
+		return rawPath
+	}
+	exePath := strings.TrimSpace(getenv("EXEPATH"))
+	if exePath == "" {
+		return rawPath
+	}
+	prefix := msysRootFromExePath(exePath)
+	if len(prefix) < 2 || prefix[1] != ':' {
+		return rawPath
+	}
+	normalized := strings.ReplaceAll(rawPath, "\\", "/")
+	if strings.EqualFold(normalized, prefix) {
+		return "/"
+	}
+	if len(normalized) > len(prefix) &&
+		strings.EqualFold(normalized[:len(prefix)], prefix) &&
+		normalized[len(prefix)] == '/' {
+		return normalized[len(prefix):]
+	}
+	return rawPath
+}
+
+func msysRootFromExePath(exePath string) string {
+	p := strings.TrimRight(strings.ReplaceAll(exePath, "\\", "/"), "/")
+	lower := strings.ToLower(p)
+	for _, suffix := range []string{"/usr/bin", "/bin"} {
+		if strings.HasSuffix(lower, suffix) && len(p) > len(suffix)+2 {
+			return p[:len(p)-len(suffix)]
+		}
+	}
+	return p
+}
+
 func validateReqBodyJSON(method, path string, allowWrite bool, body []byte) error {
 	if !looksLikeQuoteStrippedJSON(body) {
 		return nil
 	}
-	if err := client.CheckWriteGuard(method, path, allowWrite); err != nil {
-		return err
+	if err := client.CheckWriteGuardWithBody(method, path, body, allowWrite); err != nil {
+		return appendPowerShellJSONHint(err, body)
 	}
 	var raw json.RawMessage
 	err := json.Unmarshal(bytes.TrimSpace(body), &raw)
@@ -75,13 +113,8 @@ func validateReqBodyJSON(method, path string, allowWrite bool, body []byte) erro
 	return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid JSON request body: %v %s", err, powershellQuoteHint), nil)
 }
 
-func writeReqResult(rt *cliRuntime, resp *client.RawResponse, reqErr error, compact bool) error {
+func writeReqResult(rt *cliRuntime, resp *client.RawResponse, reqErr error) error {
 	if resp != nil && len(bytes.TrimSpace(resp.Body)) > 0 {
-		if compact {
-			if trimmedBody := bytes.TrimSpace(resp.Body); json.Valid(trimmedBody) {
-				resp.Body = render.CompactJSONBytes(trimmedBody)
-			}
-		}
 		werr := writeNonEmptyRawResponse(rt, resp)
 		if reqErr == nil {
 			return werr
@@ -100,20 +133,30 @@ func writeNonEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
 	if rt.useJSON() {
 		trimmed := bytes.TrimSpace(resp.Body)
 		if json.Valid(trimmed) {
-			var outBuf bytes.Buffer
 			if rt.compactFlag {
-				if cerr := json.Compact(&outBuf, trimmed); cerr == nil {
-					outBuf.WriteByte('\n')
-					_, werr := rt.output().Write(redact.EscapeJSONControls(outBuf.Bytes()))
-					return werr
-				}
+				compacted := render.CompactJSONBytesMinified(trimmed)
+				var outBuf bytes.Buffer
+				outBuf.Grow(len(compacted) + 1)
+				outBuf.Write(compacted)
+				outBuf.WriteByte('\n')
+				_, werr := rt.output().Write(outBuf.Bytes())
+				return werr
 			}
+			var outBuf bytes.Buffer
 			if ierr := json.Indent(&outBuf, trimmed, "", "  "); ierr == nil {
 				outBuf.WriteByte('\n')
 				_, werr := rt.output().Write(redact.EscapeJSONControls(outBuf.Bytes()))
 				return werr
 			}
 			return nil
+		}
+		if !rt.jsonFlag && !rt.compactFlag {
+			clean := redact.SanitizeTerminal(string(resp.Body))
+			if !strings.HasSuffix(clean, "\n") {
+				clean += "\n"
+			}
+			_, werr := rt.output().Write([]byte(clean))
+			return werr
 		}
 		return rt.writeJSON(map[string]any{
 			"status_code": resp.StatusCode,

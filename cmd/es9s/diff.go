@@ -156,37 +156,6 @@ func runDiff(cmd *cobra.Command, rt *cliRuntime, args []string, df diffCmdFlags)
 	return nil
 }
 
-func (rt *cliRuntime) globalOverrides(cmd *cobra.Command, authVals stdinResolvedAuth) config.Overrides {
-	flags := cmd.Flags()
-	return config.Overrides{
-		Profile:       rt.profile,
-		URL:           rt.url,
-		CloudID:       rt.cloudID,
-		User:          rt.user,
-		UserSet:       flags.Changed("user"),
-		Password:      authVals.password,
-		PasswordSet:   authVals.passwordSet,
-		APIKey:        authVals.apiKey,
-		APIKeySet:     authVals.apiKeySet,
-		Bearer:        authVals.bearer,
-		BearerSet:     authVals.bearerSet,
-		AWSSigV4:      rt.awsSigV4,
-		AWSSigV4Set:   flags.Changed("aws-sigv4"),
-		AWSRegion:     rt.awsRegion,
-		AWSService:    rt.awsService,
-		AWSProfile:    rt.awsProfile,
-		CACert:        rt.cacert,
-		Cert:          rt.cert,
-		Key:           rt.key,
-		Headers:       rt.headers,
-		Insecure:      rt.insecure,
-		InsecureSet:   flags.Changed("insecure"),
-		Timeout:       rt.timeout,
-		AllowWrite:    rt.allowWrite,
-		AllowWriteSet: flags.Changed("allow-write"),
-	}
-}
-
 func writeDiffReport(rt *cliRuntime, rep *diff.Report) error {
 	if rt.useJSON() {
 		return rt.writeJSON(rep)

@@ -145,7 +145,7 @@ func TestSigV4CredentialResolution(t *testing.T) {
 		t.Fatalf("unexpected env credentials: %+v", gotEnv)
 	}
 
-	// 2. Pinned (--aws-profile / Profile.AWSProfile): explicit profile wins over ambient AWS_ACCESS_KEY_ID env vars!
+	// 2. Pinned (--aws-profile / Profile.AWSProfile): explicit profile wins over ambient AWS_ACCESS_KEY_ID env vars.
 	gotPinned, err := resolveAWSCredentials(config.Resolved{
 		AWSSigV4:         true,
 		AWSProfile:       "prod-es",
@@ -292,10 +292,32 @@ func TestSigV4ClientEndToEndAndScrub(t *testing.T) {
 		t.Fatalf("unexpected search hits: %+v", sr)
 	}
 
-	// Verify Client.Scrub scrubs both AWS SecretAccessKey and SessionToken!
+	// Verify Client.Scrub scrubs both AWS SecretAccessKey and SessionToken.
 	leaked := "err with " + testSecretKey + " and token " + testSessToken
 	scrubbed := c.Scrub(leaked)
 	if strings.Contains(scrubbed, testSecretKey) || strings.Contains(scrubbed, testSessToken) {
 		t.Fatalf("Client.Scrub leaked AWS secret or session token: %q", scrubbed)
+	}
+}
+
+func TestSigV4OversizedCredentialsFile(t *testing.T) {
+	hugeCreds := filepath.Join(t.TempDir(), "huge-aws-creds")
+	if err := os.WriteFile(hugeCreds, []byte("[default]\naws_access_key_id=AKIA\naws_secret_access_key=SEC\n#"+strings.Repeat("a", (4<<20)+64)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewWithEnv(config.Resolved{
+		URL:        "https://search-test.us-east-1.es.amazonaws.com",
+		AWSSigV4:   true,
+		AWSRegion:  "us-east-1",
+		AWSService: "es",
+		Timeout:    5 * time.Second,
+	}, func(k string) string {
+		if k == "AWS_SHARED_CREDENTIALS_FILE" {
+			return hugeCreds
+		}
+		return ""
+	})
+	if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), "4 MiB") {
+		t.Fatalf("expected BadRequest mentioning 4 MiB for oversized AWS credentials file, got %v", err)
 	}
 }

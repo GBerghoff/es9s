@@ -62,7 +62,7 @@
         }
     }
     if (-not $Version -or $Version -eq "latest") {
-        throw "Failed to resolve latest es9s release tag (repository may be private or have no stable releases yet; set `$env:ES9S_VERSION to install a specific tag once public)."
+        throw "Failed to resolve latest es9s release tag (set `$env:ES9S_VERSION to install a specific tag)."
     }
 
     $VerNoV = $Version.TrimStart('v')
@@ -147,7 +147,15 @@
                 $newSegments = @($segments) + @($InstallDir)
                 $newPath = ($newSegments -join ';')
                 $regKey.SetValue("Path", $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-                Write-Host "Added $InstallDir to user PATH (open a new terminal for already-running apps to pick it up)."
+                try {
+                    if (-not ("Es9sNative.EnvBroadcast" -as [type])) {
+                        Add-Type -Namespace Es9sNative -Name EnvBroadcast -MemberDefinition '[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+                    }
+                    $resPtr = [UIntPtr]::Zero
+                    [void][Es9sNative.EnvBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, "Environment", 0x0002, 5000, [ref]$resPtr)
+                } catch {
+                }
+                Write-Host "Added $InstallDir to user PATH (open a new terminal to pick it up)."
             }
         } finally {
             if ($regKey) { $regKey.Dispose() }

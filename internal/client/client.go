@@ -26,26 +26,10 @@ import (
 
 const maxResponseBytes = 32 << 20 // 32 MiB safety cap per API call
 
-var forbiddenBaseSuffixes = []string{
-	"/_doc",
-	"/_create",
-	"/_update",
-	"/_bulk",
-	"/_delete_by_query",
-	"/_update_by_query",
-	"/_reindex",
-	"/_flush",
-	"/_refresh",
-	"/_synced_flush",
-	"/_flush/synced",
-	"/_forcemerge",
-	"/_cache/clear",
-	"/_search/scroll",
-}
-
 // Client communicates with Elasticsearch and OpenSearch clusters via raw JSON HTTP.
 type Client struct {
 	baseURL           *url.URL
+	basePath          string
 	cfg               config.Resolved
 	awsCreds          *AWSCredentials
 	nowFunc           func() time.Time
@@ -82,7 +66,7 @@ func NewWithEnv(cfg config.Resolved, env func(string) string) (*Client, error) {
 		}
 	}
 
-	u, err := parseAndValidateBaseURL(&cfg)
+	u, basePath, err := parseAndValidateBaseURL(&cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +98,7 @@ func NewWithEnv(cfg config.Resolved, env func(string) string) (*Client, error) {
 
 	return &Client{
 		baseURL:        u,
+		basePath:       basePath,
 		cfg:            cfg,
 		awsCreds:       awsCreds,
 		httpClient:     httpClient,
@@ -122,24 +107,10 @@ func NewWithEnv(cfg config.Resolved, env func(string) string) (*Client, error) {
 	}, nil
 }
 
-func normalizeClientBasePath(rawPath string) string {
-	parts := strings.Split(strings.ToLower(rawPath), "/")
-	segs := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p != "" {
-			segs = append(segs, p)
-		}
-	}
-	if len(segs) == 0 {
-		return ""
-	}
-	return "/" + strings.Join(segs, "/")
-}
-
-func parseAndValidateBaseURL(cfg *config.Resolved) (*url.URL, error) {
+func parseAndValidateBaseURL(cfg *config.Resolved) (*url.URL, string, error) {
 	trimmedURL := strings.TrimSpace(cfg.URL)
 	if strings.ContainsAny(trimmedURL, "?#") {
-		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q: query parameters and # fragments are not allowed", redact.URL(trimmedURL)), nil)
+		return nil, "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q: query parameters and # fragments are not allowed", redact.URL(trimmedURL)), nil)
 	}
 
 	u, err := url.Parse(strings.TrimRight(trimmedURL, "/"))
@@ -150,19 +121,27 @@ func parseAndValidateBaseURL(cfg *config.Resolved) (*url.URL, error) {
 			inner = ue.Err
 		}
 		safeErr := errors.New(redact.SanitizeInline(redact.ScrubSecrets(inner.Error(), cfg.Password, cfg.APIKey, cfg.Bearer)))
-		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q", redact.URL(cfg.URL)), safeErr)
+		return nil, "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q", redact.URL(cfg.URL)), safeErr)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("unsupported cluster URL scheme %q (expected http or https)", redact.SanitizeInline(u.Scheme)), nil)
+	}
+	if u.Host == "" {
+		return nil, "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL %q: missing host", redact.SanitizeInline(redact.URL(trimmedURL))), nil)
 	}
 
-	cleanBasePath := normalizeClientBasePath(u.Path)
-	for _, suf := range forbiddenBaseSuffixes {
-		if strings.HasSuffix(cleanBasePath, suf) {
-			return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL path %q: cannot end with %q", redact.SanitizeInline(u.Path), suf), nil)
-		}
+	rawURLPath := u.Path
+	if u.RawPath != "" {
+		rawURLPath = u.RawPath
 	}
-	if strings.Contains(cleanBasePath+"/", "/_search/scroll/") {
-		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid cluster URL path %q: cannot target scroll endpoint", redact.SanitizeInline(u.Path)), nil)
+	cleanBasePath, err := config.NormalizeAndValidateBaseURLPath(rawURLPath)
+	if err != nil {
+		return nil, "", err
 	}
-	return u, nil
+	u.Path = cleanBasePath
+	u.RawPath = ""
+	return u, cleanBasePath, nil
 }
 
 func buildHTTPTransport(scheme string, cfg config.Resolved) (*http.Transport, error) {
@@ -350,14 +329,16 @@ func buildClientSecretReplacer(cfg config.Resolved, awsCreds *AWSCredentials) *s
 	if awsCreds != nil {
 		candidates = append(candidates, awsCreds.SecretAccessKey, awsCreds.SessionToken)
 	}
-	for _, hv := range cfg.Headers {
-		candidates = append(candidates, hv, strings.TrimSpace(hv))
+	for hk, hv := range cfg.Headers {
+		if redact.IsSensitiveHeader(hk) {
+			candidates = append(candidates, hv, strings.TrimSpace(hv))
+		}
 	}
 
 	seen := make(map[string]struct{}, len(candidates))
 	unique := make([]string, 0, len(candidates))
 	for _, sec := range candidates {
-		if sec == "" {
+		if len(sec) < 4 {
 			continue
 		}
 		if _, dup := seen[sec]; dup {
@@ -417,6 +398,21 @@ func (c *Client) doHTTP(ctx context.Context, method, rawPath string, body []byte
 	return c.doHTTPWithAccept(ctx, method, rawPath, body, "application/json")
 }
 
+func countBaseSegments(basePath string) int {
+	cnt := 0
+	for _, s := range strings.Split(basePath, "/") {
+		if s != "" {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func isSingleUnderscoreEndpoint(rawPath string) bool {
+	segs, ok := parsePathOnlySegments(rawPath)
+	return ok && len(segs) == 1 && strings.HasPrefix(segs[0], "_")
+}
+
 func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, body []byte, accept string) (int, http.Header, []byte, int64, error) {
 	m := strings.ToUpper(strings.TrimSpace(method))
 	if err := CheckWriteGuardWithBody(m, rawPath, body, c.cfg.AllowWrite); err != nil {
@@ -425,6 +421,17 @@ func (c *Client) doHTTPWithAccept(ctx context.Context, method, rawPath string, b
 
 	safeM := redact.SanitizeInline(m)
 	safePath := redact.SanitizeInline(c.scrub(redact.URL(rawPath)))
+	basePath := c.basePath
+	if basePath == "" && c.baseURL != nil {
+		basePath = strings.TrimRight(c.baseURL.Path, "/")
+	}
+	if !c.cfg.AllowWrite && basePath != "" && m == "POST" && countBaseSegments(basePath) >= 2 && isSingleUnderscoreEndpoint(rawPath) {
+		return 0, nil, nil, 0, exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("read-only mode blocked %s %s with multi-segment base URL path %q (pass --allow-write to allow mutations)", safeM, safePath, redact.SanitizeInline(basePath)),
+			nil,
+		)
+	}
 	targetURL := c.buildURL(rawPath)
 
 	var bodyReader io.Reader

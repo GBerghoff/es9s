@@ -26,11 +26,15 @@ func DiffText(rep *diff.Report, st ui.Styles) string {
 		rightLabel,
 		diffStatusBadge(rep, st),
 	)
-	fmt.Fprintf(&b, "Fields: %d -> %d  Summary: %s\n",
-		rep.Left.FieldCount,
-		rep.Right.FieldCount,
-		formatDiffSummaryCounts(rep, st),
-	)
+	if isSettingsOnlyDiffReport(rep) {
+		fmt.Fprintf(&b, "Summary: %s\n", formatDiffSummaryCounts(rep, st))
+	} else {
+		fmt.Fprintf(&b, "Fields: %d -> %d  Summary: %s\n",
+			rep.Left.FieldCount,
+			rep.Right.FieldCount,
+			formatDiffSummaryCounts(rep, st),
+		)
+	}
 
 	if len(rep.Warnings) > 0 {
 		b.WriteString("\n" + st.Section.Render("WARNINGS") + "\n")
@@ -96,7 +100,11 @@ func DiffShort(rep *diff.Report, st ui.Styles) string {
 	fmt.Fprintf(&b, "diff: %s -> %s\n", leftLabel, rightLabel)
 
 	if rep.Identical {
-		fmt.Fprintf(&b, "status: %s (fields=%d exit=%d)\n", st.Pass.Render("IDENTICAL"), rep.Left.FieldCount, rep.ExitCode)
+		if isSettingsOnlyDiffReport(rep) {
+			fmt.Fprintf(&b, "status: %s (exit=%d)\n", st.Pass.Render("IDENTICAL"), rep.ExitCode)
+		} else {
+			fmt.Fprintf(&b, "status: %s (fields=%d exit=%d)\n", st.Pass.Render("IDENTICAL"), rep.Left.FieldCount, rep.ExitCode)
+		}
 		if len(rep.Warnings) > 0 {
 			fmt.Fprintf(&b, "warn: %s\n", Truncate(sanitizeLine(rep.Warnings[0]), 100))
 		} else {
@@ -360,6 +368,14 @@ func diffSeverityTag(sev diff.Severity, st ui.Styles) string {
 	default:
 		return st.Accent.Render("[INFO]")
 	}
+}
+
+func isSettingsOnlyDiffReport(rep *diff.Report) bool {
+	return rep.Left.FieldCount == 0 &&
+		rep.Right.FieldCount == 0 &&
+		len(rep.MappingDiffs) == 0 &&
+		len(rep.UnchangedFields) == 0 &&
+		(len(rep.SettingDiffs) > 0 || len(rep.UnchangedSettings) > 0)
 }
 
 func diffSeverityRank(sev diff.Severity) int {

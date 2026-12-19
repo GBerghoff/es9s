@@ -17,37 +17,6 @@ import (
 	"github.com/GBerghoff/es9s/internal/redact"
 )
 
-var (
-	breakerCacheMu sync.Mutex
-	breakerCache   = make(map[*client.Client][]client.CircuitBreakerStat)
-
-	lifecycleCacheMu sync.Mutex
-	lifecycleCache   = make(map[*client.Client][]client.LifecycleError)
-)
-
-func loadCachedLifecycle(c *client.Client) ([]client.LifecycleError, bool) {
-	lifecycleCacheMu.Lock()
-	defer lifecycleCacheMu.Unlock()
-	errs, ok := lifecycleCache[c]
-	if !ok {
-		return nil, false
-	}
-	cp := make([]client.LifecycleError, len(errs))
-	copy(cp, errs)
-	return cp, true
-}
-
-func storeCachedLifecycle(c *client.Client, errs []client.LifecycleError) {
-	lifecycleCacheMu.Lock()
-	defer lifecycleCacheMu.Unlock()
-	if len(lifecycleCache) >= 16 {
-		clear(lifecycleCache)
-	}
-	cp := make([]client.LifecycleError, len(errs))
-	copy(cp, errs)
-	lifecycleCache[c] = cp
-}
-
 func isUnsupportedOrForbiddenEndpointErr(err error) bool {
 	if err == nil {
 		return false
@@ -62,29 +31,6 @@ func isUnsupportedOrForbiddenEndpointErr(err error) bool {
 		}
 	}
 	return false
-}
-
-func loadCachedBreakers(c *client.Client) ([]client.CircuitBreakerStat, bool) {
-	breakerCacheMu.Lock()
-	defer breakerCacheMu.Unlock()
-	stats, ok := breakerCache[c]
-	if !ok {
-		return nil, false
-	}
-	cp := make([]client.CircuitBreakerStat, len(stats))
-	copy(cp, stats)
-	return cp, true
-}
-
-func storeCachedBreakers(c *client.Client, stats []client.CircuitBreakerStat) {
-	breakerCacheMu.Lock()
-	defer breakerCacheMu.Unlock()
-	if len(breakerCache) >= 16 {
-		clear(breakerCache)
-	}
-	cp := make([]client.CircuitBreakerStat, len(stats))
-	copy(cp, stats)
-	breakerCache[c] = cp
 }
 
 func isIgnorableBreakerErr(err error) bool {
@@ -116,9 +62,11 @@ type NodePressure struct {
 type fetchOptions struct {
 	seq           int
 	cachedInfo    *client.ClusterInfo
+	prevHealth    *client.ClusterHealth
 	prevShards    []client.ShardInfo
 	prevExplainFP string
 	prevDoctor    *doctor.Report
+	runtimeCache  *tuiRuntimeCache
 	forceFull     bool
 	skipShards    bool
 }
@@ -148,19 +96,37 @@ type clusterSnapshotMsg struct {
 	err             error
 }
 
+func shardHealthCountsChanged(a, b *client.ClusterHealth) bool {
+	if a == nil || b == nil {
+		return true
+	}
+	return a.UnassignedShards != b.UnassignedShards ||
+		a.ActiveShards != b.ActiveShards ||
+		a.RelocatingShards != b.RelocatingShards ||
+		a.InitializingShards != b.InitializingShards
+}
+
 func (m Model) buildFetchOptions(seq int, forceFull bool) fetchOptions {
 	skipShards := false
-	if !forceFull && len(m.shards) > 2000 && m.activeView != ViewDoctor && m.activeView != ViewIndices && m.activeView != ViewShards {
-		if seq%3 != 0 {
+	var prevHealth *client.ClusterHealth
+	if m.health != nil {
+		cp := *m.health
+		prevHealth = &cp
+	}
+	if !forceFull && len(m.shards) > 2000 && m.activeView != ViewShards && m.health != nil {
+		changed := m.hasLastShardHealth && shardHealthCountsChanged(&m.lastShardHealth, m.health)
+		if !changed && seq%3 != 0 {
 			skipShards = true
 		}
 	}
 	return fetchOptions{
 		seq:           seq,
 		cachedInfo:    m.info,
+		prevHealth:    prevHealth,
 		prevShards:    m.shards,
 		prevExplainFP: m.lastExplainFP,
 		prevDoctor:    m.doctorRep,
+		runtimeCache:  m.activeRuntimeCache(),
 		forceFull:     forceFull,
 		skipShards:    skipShards,
 	}
@@ -231,10 +197,13 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		return clusterSnapshotMsg{seq: opts.seq, fetchedAt: time.Now(), pollMs: time.Since(start).Milliseconds(), info: info, err: err}
 	}
 
-	// Always fetch shards if unassigned count changed from what prevShards reflected.
+	// Always fetch shards if shard counts in health changed since the last fetch.
 	skipShards := opts.skipShards
-	if skipShards && !healthUnavailable && countUnassignedInSlice(opts.prevShards) != health.UnassignedShards {
-		skipShards = false
+	if skipShards {
+		if healthUnavailable || opts.prevHealth == nil || shardHealthCountsChanged(opts.prevHealth, health) ||
+			countUnassignedInSlice(opts.prevShards) != health.UnassignedShards {
+			skipShards = false
+		}
 	}
 
 	var (
@@ -254,14 +223,21 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		threadPoolsErr error
 		lifecycleErrs  []client.LifecycleError
 		breakers       []client.CircuitBreakerStat
+		operational    *client.IndexOperationalSnapshot
 		wg             sync.WaitGroup
 	)
 
-	cachedBreakers, haveCachedBreakers := loadCachedBreakers(c)
-	refreshBreakers := opts.forceFull || opts.seq <= 1 || opts.seq%3 == 0 || !haveCachedBreakers
+	rc := opts.runtimeCache
+	isCadenceTick := opts.forceFull || opts.seq <= 1 || opts.seq%3 == 0
 
-	cachedLifecycle, haveCachedLifecycle := loadCachedLifecycle(c)
-	refreshLifecycle := opts.forceFull || opts.seq <= 1 || opts.seq%3 == 0 || !haveCachedLifecycle
+	cachedBreakers, haveCachedBreakers := rc.loadBreakers(c)
+	refreshBreakers := isCadenceTick || !haveCachedBreakers
+
+	cachedLifecycle, haveCachedLifecycle := rc.loadLifecycle(c)
+	refreshLifecycle := isCadenceTick || !haveCachedLifecycle
+
+	cachedOperational, haveCachedOperational := rc.loadOperational(c)
+	refreshOperational := isCadenceTick || !haveCachedOperational
 
 	wg.Add(5)
 	go func() { defer wg.Done(); indices, indicesLocal, indicesErr = c.CatIndicesResilient(ctx, "") }()
@@ -274,13 +250,7 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetchedLC, lcErr := c.LifecycleErrorsForFlavor(ctx, info.Flavor)
-			if lcErr == nil || isIgnorableBreakerErr(lcErr) || isUnsupportedOrForbiddenEndpointErr(lcErr) {
-				storeCachedLifecycle(c, fetchedLC)
-				lifecycleErrs = fetchedLC
-			} else if haveCachedLifecycle {
-				lifecycleErrs = cachedLifecycle
-			}
+			lifecycleErrs = fetchLifecycleForPoll(ctx, c, info.Flavor, rc, cachedLifecycle, haveCachedLifecycle)
 		}()
 	} else {
 		lifecycleErrs = cachedLifecycle
@@ -290,16 +260,20 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			fetched, bErr := c.NodeBreakers(ctx)
-			if bErr == nil || isIgnorableBreakerErr(bErr) || isUnsupportedOrForbiddenEndpointErr(bErr) {
-				storeCachedBreakers(c, fetched)
-				breakers = fetched
-			} else if haveCachedBreakers {
-				breakers = cachedBreakers
-			}
+			breakers = fetchBreakersForPoll(ctx, c, rc, cachedBreakers, haveCachedBreakers)
 		}()
 	} else {
 		breakers = cachedBreakers
+	}
+
+	if refreshOperational {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			operational = fetchOperationalForPoll(ctx, c, info.Flavor, rc, cachedOperational, haveCachedOperational)
+		}()
+	} else {
+		operational = cachedOperational
 	}
 
 	if skipShards {
@@ -332,6 +306,7 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		ShardsErr:       shardsErr,
 		LifecycleErrors: lifecycleErrs,
 		Breakers:        breakers,
+		Operational:     operational,
 	}
 
 	var rep *doctor.Report
@@ -382,6 +357,64 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 	}
 }
 
+func fetchLifecycleForPoll(
+	ctx context.Context,
+	c *client.Client,
+	flavor client.Flavor,
+	rc *tuiRuntimeCache,
+	cached []client.LifecycleError,
+	haveCached bool,
+) []client.LifecycleError {
+	fetchedLC, lcErr := c.LifecycleErrorsForFlavor(ctx, flavor)
+	if lcErr == nil || isIgnorableBreakerErr(lcErr) || isUnsupportedOrForbiddenEndpointErr(lcErr) {
+		rc.storeLifecycle(c, fetchedLC)
+		return fetchedLC
+	}
+	if haveCached {
+		return cached
+	}
+	return nil
+}
+
+func fetchBreakersForPoll(
+	ctx context.Context,
+	c *client.Client,
+	rc *tuiRuntimeCache,
+	cached []client.CircuitBreakerStat,
+	haveCached bool,
+) []client.CircuitBreakerStat {
+	fetched, bErr := c.NodeBreakers(ctx)
+	if bErr == nil || isIgnorableBreakerErr(bErr) || isUnsupportedOrForbiddenEndpointErr(bErr) {
+		rc.storeBreakers(c, fetched)
+		return fetched
+	}
+	if haveCached {
+		return cached
+	}
+	return nil
+}
+
+func fetchOperationalForPoll(
+	ctx context.Context,
+	c *client.Client,
+	flavor client.Flavor,
+	rc *tuiRuntimeCache,
+	cached *client.IndexOperationalSnapshot,
+	haveCached bool,
+) *client.IndexOperationalSnapshot {
+	opCtx, cancel := context.WithTimeout(ctx, cmdTimeout(c, 5*time.Second))
+	defer cancel()
+	fetchedOp, opErr := c.IndexOperationalStates(opCtx, flavor)
+	if opErr == nil || isIgnorableBreakerErr(opErr) || isUnsupportedOrForbiddenEndpointErr(opErr) {
+		rc.storeOperational(c, fetchedOp)
+		return fetchedOp
+	}
+	if haveCached {
+		return cached
+	}
+	return nil
+}
+
 func backfillDegradedHealth(
 	health *client.ClusterHealth,
 	nodes []client.NodeInfo,
@@ -396,7 +429,7 @@ func backfillDegradedHealth(
 		health.NumberOfNodes = len(nodes)
 		dataCount := 0
 		for _, n := range nodes {
-			if isDataNodeRole(n.Role) {
+			if doctor.IsDataCapableRole(n.Role) {
 				dataCount++
 			}
 		}
@@ -457,7 +490,14 @@ func isNodeResourceFinding(code string) bool {
 }
 
 func isLifecycleFinding(code string) bool {
-	return code == "ILM_POLICY_ERROR" || code == "ISM_POLICY_ERROR"
+	switch code {
+	case "ILM_POLICY_ERROR", "ISM_POLICY_ERROR",
+		"CLOSED_INDEX", "INDEX_WRITE_BLOCK",
+		"ROLLOVER_MISCONFIGURED", "MULTI_WRITE_ALIAS":
+		return true
+	default:
+		return false
+	}
 }
 
 func mergeCachedExplainFindings(fresh, prev []doctor.Finding) []doctor.Finding {

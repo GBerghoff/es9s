@@ -317,7 +317,7 @@ func renderSurfaceLine(plainOrStyled string, width int, barStyle lipgloss.Style,
 	// Lipgloss v2 barStyle.Render wraps "\x1b[<sgr>m" + str + "\x1b[m".
 	// If str contains inner styled tokens ending in "\x1b[m" or "\x1b[0m", re-inject the
 	// outer bar's SGR prefix immediately after each inner reset so background surfaces
-	// (such as the [RW] maroon danger bar or slate masthead) never drop mid-line!
+	// (such as the [RW] maroon danger bar or slate masthead) never drop mid-line.
 	sample := barStyle.Render("X")
 	if idx := strings.IndexByte(sample, 'X'); idx > 0 {
 		prefix := sample[:idx]
@@ -500,8 +500,8 @@ func equalFoldASCIIPrefix(hay, lowerNeedle string) bool {
 	return true
 }
 
-// matchesFilter performs search-engineer friendly multi-token AND + !negation matching across fields.
-// For example, "/yellow checkout !kibana" requires both "yellow" AND "checkout" somewhere across the row's
+// matchesFilter performs multi-token AND and negation-prefix matching across fields.
+// For example, "/yellow checkout -kibana" requires both "yellow" and "checkout" across the row's
 // fields while excluding any row containing "kibana".
 func matchesFilter(query string, fields ...string) bool {
 	return compileFilter(query).matches(fields...)

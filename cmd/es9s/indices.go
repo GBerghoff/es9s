@@ -37,6 +37,7 @@ func newIndicesCmd(rt *cliRuntime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 

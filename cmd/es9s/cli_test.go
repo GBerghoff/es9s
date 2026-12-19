@@ -317,8 +317,16 @@ func TestCLIReadCommands(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "status") || !strings.Contains(out, "[<numeric_array len=64>]") {
 		t.Fatalf("inspect failed vector compaction (code=%d):\n%s", code, out)
 	}
+	out, _, code = runTestCLI(cfgPath, true, "inspect", "app-logs", "--url", srv.URL, "--raw", "--sample", "1", "--short", "--no-color")
+	if code != 0 || strings.Contains(out, "[<numeric_array len=64>]") || !strings.Contains(out, "0.01") {
+		t.Fatalf("inspect --raw --short failed to preserve raw vector (code=%d):\n%s", code, out)
+	}
+	out, _, code = runTestCLI(cfgPath, true, "inspect", "app-logs", "--url", srv.URL, "--settings", "--short", "--no-color")
+	if code != 0 || strings.Contains(out, "fields:") || !strings.Contains(out, "settings: 1 index") {
+		t.Fatalf("inspect --settings --short should omit fields: (code=%d):\n%s", code, out)
+	}
 
-	// Query compacts large vectors by default and keeps them with --raw.
+	// Query compacts large vectors by default and keeps them with --raw (including --raw --short).
 	out, _, code = runTestCLI(cfgPath, false, "query", "app-logs", "--url", srv.URL, "-q", "status:500")
 	if code != 0 || !strings.Contains(out, `"status": 500`) || !strings.Contains(out, "[<numeric_array len=64>]") {
 		t.Fatalf("query failed (code=%d):\n%s", code, out)
@@ -328,8 +336,12 @@ func TestCLIReadCommands(t *testing.T) {
 		t.Fatalf("query --raw missing raw vector elements (code=%d):\n%s", code, out)
 	}
 	out, _, code = runTestCLI(cfgPath, true, "query", "app-logs", "--url", srv.URL, "-q", "status:500", "--short", "--no-color")
-	if code != 0 || !strings.Contains(out, "hits:") {
+	if code != 0 || !strings.Contains(out, "hits:") || !strings.Contains(out, "[<numeric_array len=64>]") {
 		t.Fatalf("query --short failed (code=%d):\n%s", code, out)
+	}
+	out, _, code = runTestCLI(cfgPath, true, "query", "app-logs", "--url", srv.URL, "-q", "status:500", "--raw", "--short", "--no-color")
+	if code != 0 || strings.Contains(out, "[<numeric_array len=64>]") || !strings.Contains(out, "0.01") {
+		t.Fatalf("query --raw --short failed to preserve raw vector (code=%d):\n%s", code, out)
 	}
 }
 
@@ -699,14 +711,26 @@ func TestCLIReqCompact(t *testing.T) {
 		t.Fatalf("req --compact lost 64-bit int precision or JSON keys:\n%s", out)
 	}
 
-	// Short flag -c works identically; non-JSON plain text passes through safely.
-	shortFlagOut, _, code := runTestCLI(cfgPath, true, "req", "POST", "/vectors/_search", "--url", srv.URL, "-c", "--text", "--no-color")
-	if code != exitcode.OK || !strings.Contains(shortFlagOut, "[<numeric_array len=64>]") {
-		t.Fatalf("req -c --text failed (code=%d):\n%s", code, shortFlagOut)
+	// Short flag -c works on interactive terminals without --json, and rejects --short / --text.
+	ttyCompactOut, _, code := runTestCLI(cfgPath, true, "req", "POST", "/vectors/_search", "--url", srv.URL, "-c")
+	if code != exitcode.OK || !json.Valid([]byte(ttyCompactOut)) || strings.Count(strings.TrimSpace(ttyCompactOut), "\n") != 0 || !strings.Contains(ttyCompactOut, "[<numeric_array len=64>]") {
+		t.Fatalf("req -c on TTY failed (code=%d):\n%s", code, ttyCompactOut)
 	}
-	plainOut, _, code := runTestCLI(cfgPath, true, "req", "GET", "/_nodes/hot_threads", "--url", srv.URL, "--compact", "--text", "--no-color")
-	if code != exitcode.OK || !strings.Contains(plainOut, "42% cpu") {
-		t.Fatalf("req --compact on plain text failed (code=%d):\n%s", code, plainOut)
+	if _, errOut, badCode := runTestCLI(cfgPath, true, "req", "GET", "/_nodes/hot_threads", "--url", srv.URL, "-c", "--text"); badCode != exitcode.BadRequest || !strings.Contains(errOut, "--compact cannot be combined with --short or --text") {
+		t.Fatalf("expected -c --text conflict exit 5, got code=%d err=%q", badCode, errOut)
+	}
+	if _, errOut, badCode := runTestCLI(cfgPath, true, "req", "GET", "/_nodes/hot_threads", "--url", srv.URL, "--compact", "--short"); badCode != exitcode.BadRequest || !strings.Contains(errOut, "--compact cannot be combined with --short or --text") {
+		t.Fatalf("expected --compact --short conflict exit 5, got code=%d err=%q", badCode, errOut)
+	}
+
+	// Explicit --compact or --json on plain-text endpoints emits valid JSON envelope; implicit piped stdout emits sanitized plain text.
+	compactPlainOut, _, code := runTestCLI(cfgPath, true, "req", "GET", "/_nodes/hot_threads", "--url", srv.URL, "--compact")
+	if code != exitcode.OK || !json.Valid([]byte(compactPlainOut)) || !strings.Contains(compactPlainOut, "42% cpu") {
+		t.Fatalf("req --compact on plain text failed (code=%d):\n%s", code, compactPlainOut)
+	}
+	pipedPlainOut, _, code := runTestCLI(cfgPath, false, "req", "GET", "/_nodes/hot_threads", "--url", srv.URL)
+	if code != exitcode.OK || strings.Contains(pipedPlainOut, `"status_code"`) || !strings.Contains(pipedPlainOut, "::: {n1}\n  42% cpu\n") {
+		t.Fatalf("piped req without --json/-c should emit plain text directly (code=%d):\n%q", code, pipedPlainOut)
 	}
 }
 
@@ -724,11 +748,19 @@ func TestCLIShellCompletionsAndDynamicProfiles(t *testing.T) {
 		t.Fatalf("expected exit 5 for unsupported shell, got code=%d err=%q", code, errOut)
 	}
 
-	// Save two profiles (including credentials in URL) and verify offline dynamic completion + redaction.
-	if _, _, code := runTestCLI(cfgPath, false, "profile", "add", "prod", "--url", "https://admin:topsecret@es-prod.internal:9200"); code != exitcode.OK {
+	// Reject inline credentials in --url on profile add so cleartext URL passwords are never written to config.yaml.
+	if _, errOut, code := runTestCLI(cfgPath, false, "profile", "add", "prod", "--url", "https://admin:topsecret@es-prod.internal:9200"); code != exitcode.BadRequest || !strings.Contains(errOut, "refusing to save inline credentials in --url") {
+		t.Fatalf("expected profile add to reject inline user:pass@ URL, got code=%d err=%q", code, errOut)
+	}
+	if _, errOut, code := runTestCLI(cfgPath, false, "profile", "add", "prod", "--url", "http://admin@es-prod.internal:9200"); code != exitcode.BadRequest || !strings.Contains(errOut, "refusing to save inline credentials in --url") {
+		t.Fatalf("expected profile add to reject inline user@ URL, got code=%d err=%q", code, errOut)
+	}
+
+	// Save two profiles using clean --user + --password-env / --password flags and verify offline dynamic completion + redaction.
+	if _, _, code := runTestCLI(cfgPath, false, "profile", "add", "prod", "--url", "https://es-prod.internal:9200", "--user", "admin", "--password-env", "ES_PROD_PASS"); code != exitcode.OK {
 		t.Fatalf("profile add prod failed: code=%d", code)
 	}
-	if _, _, code := runTestCLI(cfgPath, false, "profile", "add", "staging", "--url", "http://es-staging.internal:9200"); code != exitcode.OK {
+	if _, _, code := runTestCLI(cfgPath, false, "profile", "add", "staging", "--url", "http://es-staging.internal:9200", "--user", "admin", "--password", "topsecret"); code != exitcode.OK {
 		t.Fatalf("profile add staging failed: code=%d", code)
 	}
 
@@ -798,10 +830,14 @@ func TestCLIStdinCollisionsAndPowerShellHints(t *testing.T) {
 	if code != exitcode.BadRequest || !strings.Contains(errOut, "Windows PowerShell 5.1 strips double quotes") {
 		t.Fatalf("expected PowerShell quote hint on req -d, got code=%d err=%q", code, errOut)
 	}
-	// Read-only guard still takes precedence over quote-stripped body on disallowed DELETE.
+	// Read-only guard still takes precedence over quote-stripped body on disallowed DELETE and mutating SQL POST.
 	_, errOut, code = runTestCLI(cfgPath, false, "req", "DELETE", "/app-logs", "-d", "{query:1}", "--url", srv.URL)
 	if code != exitcode.BadRequest || !strings.Contains(errOut, "read-only mode blocked") {
 		t.Fatalf("expected read-only guard error on DELETE, got code=%d err=%q", code, errOut)
+	}
+	_, errOut, code = runTestCLI(cfgPath, false, "req", "POST", "/_plugins/_sql", "-d", "{query:DELETE FROM app-logs}", "--url", srv.URL)
+	if code != exitcode.BadRequest || !strings.Contains(errOut, "read-only mode blocked") {
+		t.Fatalf("expected read-only guard error on mutating SQL POST, got code=%d err=%q", code, errOut)
 	}
 }
 
@@ -838,15 +874,15 @@ func TestCLIESQLVersionHintAndPPLEmbeddedStatus(t *testing.T) {
 		defer srv.Close()
 
 		_, errOut, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-*")
-		if code != exitcode.Critical || !strings.Contains(errOut, "ppl query failed:") || !strings.Contains(errOut, reasonToSend) {
-			t.Fatalf("expected exit 2 with 'ppl query failed', got code=%d err=%q", code, errOut)
+		if code != exitcode.Critical || !strings.Contains(errOut, "ppl query failed (HTTP 500):") || strings.Contains(errOut, "ppl query failed: ppl query failed") || !strings.Contains(errOut, reasonToSend) {
+			t.Fatalf("expected exit 2 with single 'ppl query failed (HTTP 500):', got code=%d err=%q", code, errOut)
 		}
 
 		statusToSend = 400
 		reasonToSend = "field [foo] not found"
 		_, errOut, code = runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-* | fields foo")
-		if code != exitcode.BadRequest || !strings.Contains(errOut, "ppl query failed:") || !strings.Contains(errOut, reasonToSend) {
-			t.Fatalf("expected exit 5 with 'ppl query failed', got code=%d err=%q", code, errOut)
+		if code != exitcode.BadRequest || !strings.Contains(errOut, "ppl query failed (HTTP 400):") || strings.Contains(errOut, "ppl query failed: ppl query failed") || !strings.Contains(errOut, reasonToSend) {
+			t.Fatalf("expected exit 5 with single 'ppl query failed (HTTP 400):', got code=%d err=%q", code, errOut)
 		}
 	})
 }
@@ -899,7 +935,8 @@ func TestCLIServerlessUnhealthyAndMultiIndexInspect(t *testing.T) {
 		t.Fatalf("multi-index inspect failed: code=%d out=%s", code, inspOut)
 	}
 	var parsed struct {
-		Summary *struct {
+		MatchedIndices int `json:"matched_indices"`
+		Summary        *struct {
 			Index         string `json:"index"`
 			Health        string `json:"health"`
 			Status        string `json:"status"`
@@ -915,8 +952,9 @@ func TestCLIServerlessUnhealthyAndMultiIndexInspect(t *testing.T) {
 	if err := json.Unmarshal([]byte(inspOut), &parsed); err != nil {
 		t.Fatalf("unmarshal multi-index inspect JSON: %v\n%s", err, inspOut)
 	}
-	if parsed.Summary == nil ||
-		parsed.Summary.Index != "payments-* (2 indices)" ||
+	if parsed.MatchedIndices != 2 ||
+		parsed.Summary == nil ||
+		parsed.Summary.Index != "payments-*" ||
 		parsed.Summary.Health != "yellow" ||
 		parsed.Summary.Status != "open" ||
 		parsed.Summary.Pri != 3 ||
@@ -925,9 +963,81 @@ func TestCLIServerlessUnhealthyAndMultiIndexInspect(t *testing.T) {
 		parsed.Summary.DocsDeleted != 7 ||
 		parsed.Summary.StoreBytes != 12288 ||
 		parsed.Summary.PriStoreBytes != 6144 {
-		t.Fatalf("unexpected aggregated summary: %+v", parsed.Summary)
+		t.Fatalf("unexpected aggregated summary (matched=%d): %+v", parsed.MatchedIndices, parsed.Summary)
 	}
 	if len(parsed.Warnings) != 0 {
 		t.Fatalf("expected 0 warnings on clean nested schema, got %+v", parsed.Warnings)
+	}
+
+	shortInsp, _, code := runTestCLI(cfgPath, true, "inspect", "payments-*", "--sample", "0", "--short", "--no-color", "--url", srv.URL)
+	if code != exitcode.OK || !strings.Contains(shortInsp, "index:   payments-* (2 indices)") {
+		t.Fatalf("expected multi-index count in inspect --short, got code=%d:\n%s", code, shortInsp)
+	}
+	textInsp, _, code := runTestCLI(cfgPath, true, "inspect", "payments-*", "--sample", "0", "--text", "--no-color", "--url", srv.URL)
+	if code != exitcode.OK || !strings.Contains(textInsp, "payments-* (2 indices)") {
+		t.Fatalf("expected multi-index count in inspect --text, got code=%d:\n%s", code, textInsp)
+	}
+}
+
+func TestNormalizeReqPathMSYSGitBashAndWriteGuard(t *testing.T) {
+	msysEnv := func(k string) string {
+		if k == "EXEPATH" {
+			return `C:\Program Files\Git\bin`
+		}
+		return ""
+	}
+	if got := msysRootFromExePath(`C:\Program Files\Git\usr\bin`); got != "C:/Program Files/Git" {
+		t.Fatalf("msysRootFromExePath(/usr/bin) = %q", got)
+	}
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"C:/Program Files/Git/_ingest/pipeline", "/_ingest/pipeline"},
+		{"c:/program files/git/telemetry-2026.12/_mapping", "/telemetry-2026.12/_mapping"},
+		{`C:\Program Files\Git`, "/"},
+		{"/_cluster/health", "/_cluster/health"},
+		{"telemetry-2026.12/_mapping", "telemetry-2026.12/_mapping"},
+	}
+	for _, tc := range cases {
+		if got := normalizeReqPath(tc.in, msysEnv); got != tc.want {
+			t.Fatalf("normalizeReqPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	rt := &cliRuntime{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		env:    msysEnv,
+		isTTY:  func(any) bool { return false },
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	err := executeCLI(rt, []string{"--config", cfgPath, "--url", srv.URL, "req", "GET", "C:/Program Files/Git/_cluster/settings"})
+	if err != nil || gotPath != "/_cluster/settings" {
+		t.Fatalf("expected MSYS-mangled GET path to resolve to /_cluster/settings, got path=%q err=%v", gotPath, err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	rt2 := &cliRuntime{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		env:    msysEnv,
+		isTTY:  func(any) bool { return false },
+	}
+	err = executeCLI(rt2, []string{"--config", cfgPath, "--url", srv.URL, "req", "POST", "C:/Program Files/Git/logs/_flush"})
+	if exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected MSYS-mangled mutating path to remain blocked by write guard, got err=%v", err)
 	}
 }

@@ -215,11 +215,11 @@ func TestTUIWorkflowGridInvariantsAndPivots(t *testing.T) {
 	if !strings.Contains(m.View().Content, "REJECTING_REQUESTS (es1)") || !strings.Contains(m.View().Content, "+30 rej/s") {
 		t.Fatalf("expected live rejection surge to surface on Triage:\n%s", m.View().Content)
 	}
-	// Verify entity-ID cursor locking kept selection on row 1 (SINGLE_NODE_REPLICA) when row 0 inserted above it!
+	// Verify entity-ID cursor locking kept selection on row 1 (SINGLE_NODE_REPLICA) when row 0 inserted above it.
 	if m.tableStates[ViewTriage].Selected != 1 {
 		t.Fatalf("expected entity-ID cursor lock on row 1, got %d", m.tableStates[ViewTriage].Selected)
 	}
-	// Move up ('k') to row 0 (rejection surge on es1) and pivot via Enter -> Nodes + Inspector, then Esc back!
+	// Move up ('k') to row 0 (rejection surge on es1) and pivot via Enter to Nodes + Inspector, then Esc back.
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
 	m = next.(Model)
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -258,7 +258,7 @@ func TestTUIWorkflowGridInvariantsAndPivots(t *testing.T) {
 		t.Fatalf("expected .kibana visible after '.' toggle")
 	}
 
-	// Multi-token + alias + !negation '/' filter, plus safe Esc edit cancellation!
+	// Multi-token + alias + negation '/' filter, plus safe Esc edit cancellation.
 	next, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
 	m = next.(Model)
 	for _, kp := range pressText("payments-write !kibana") {
@@ -270,7 +270,7 @@ func TestTUIWorkflowGridInvariantsAndPivots(t *testing.T) {
 	if !strings.Contains(m.View().Content, "app-logs") || strings.Contains(m.View().Content, ".kibana") {
 		t.Fatalf("expected multi-token alias filter to match app-logs only:\n%s", m.View().Content)
 	}
-	// Re-open '/', type garbage, press Esc -> must revert to "payments-write !kibana"!
+	// Re-open '/', type garbage, press Esc -> must revert to prior filter.
 	next, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
 	m = next.(Model)
 	for _, kp := range pressText("zzzz") {
@@ -283,7 +283,7 @@ func TestTUIWorkflowGridInvariantsAndPivots(t *testing.T) {
 		t.Fatalf("expected Esc during filter edit to restore prior filter, got %q", m.filters[ViewIndices])
 	}
 
-	// Open Split Inspector on Mappings via 'm' (verifying OSC-52 sanitization, nested! badge, & horizontal split <120 cols).
+	// Open Split Inspector on Mappings via 'm' (verifying OSC-52 sanitization, nested badge, and horizontal split <120 cols).
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
 	m = runModelCmd(t, next.(Model), cmd)
 	mappingView := m.View().Content
@@ -304,7 +304,7 @@ func TestTUIWorkflowGridInvariantsAndPivots(t *testing.T) {
 	}
 	assertFixedGridBounds(t, m)
 
-	// Test which-key 'y' Yank chord -> 'c' redacted curl (must never leak "supersecretkey"!).
+	// Test which-key 'y' Yank chord -> 'c' redacted curl (must never leak "supersecretkey").
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	m = next.(Model)
 	if m.overlay != OverlayYank {
@@ -326,7 +326,7 @@ func TestTUIWorkflowGridInvariantsAndPivots(t *testing.T) {
 		t.Fatalf("expected shard explain in Inspector:\n%s", m.View().Content)
 	}
 
-	// Verify 6 Tasks hides <2s internal cluster:monitor/* tasks by default until '!' is pressed.
+	// Verify 6 Tasks hides <2s internal cluster:monitor/* tasks by default until monitor toggle is pressed.
 	next, _ = m.Update(tea.KeyPressMsg{Code: '6', Text: "6"})
 	m = next.(Model)
 	m.closeInspector()
@@ -422,7 +422,7 @@ func TestTUIQueryWorkbenchSchemaEditorHistoryAndProfileReset(t *testing.T) {
 	}
 	m.closeInspector()
 
-	// Handoff from 3 Indices -> 'Q' opens 7 Query pre-targeted to write alias "payments-write" and loads schema!
+	// Handoff from 3 Indices -> 'Q' opens 7 Query pre-targeted to write alias "payments-write" and loads schema.
 	next, _ = m.Update(tea.KeyPressMsg{Code: '3', Text: "3"})
 	m = next.(Model)
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'Q', Text: "Q"})
@@ -434,7 +434,7 @@ func TestTUIQueryWorkbenchSchemaEditorHistoryAndProfileReset(t *testing.T) {
 		t.Fatal("expected schemaCache loaded for payments-write")
 	}
 
-	// Verify multi-line cursor editing (Left arrow + insert + Ctrl+F JSON format) and $EDITOR reload!
+	// Verify multi-line cursor editing (Left arrow + insert + Ctrl+F JSON format) and $EDITOR reload.
 	m.queryBuf.SetText(`{"query":{"match_all":{}}}`)
 	_ = m.queryBuf.HandleKey(tea.KeyPressMsg{Code: tea.KeyLeft})
 	m = m.formatActiveQueryBuffer()
@@ -451,7 +451,7 @@ func TestTUIQueryWorkbenchSchemaEditorHistoryAndProfileReset(t *testing.T) {
 		t.Fatalf("expected external editor reload to update buffer and mark dirty")
 	}
 
-	// Dirty draft quit guard: first bare 'q' in normal mode warns instead of quitting!
+	// Dirty draft quit guard: first bare 'q' in normal mode warns instead of quitting.
 	m.queryEditing = false
 	next, quitCmd := m.Update(tea.KeyPressMsg{Code: 'q', Text: "q"})
 	m = next.(Model)
@@ -504,7 +504,7 @@ func TestTUIQueryWorkbenchSchemaEditorHistoryAndProfileReset(t *testing.T) {
 		t.Fatalf("expected persistent history.jsonl written, err=%v", rerr)
 	}
 
-	// Profile switch via 'c' to OpenSearch cluster-b must reset write mode to [RO], block DELETE, and run PPL!
+	// Profile switch via 'c' to OpenSearch cluster-b must reset write mode to [RO], block DELETE, and run PPL.
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
 	m = next.(Model)
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
@@ -514,13 +514,13 @@ func TestTUIQueryWorkbenchSchemaEditorHistoryAndProfileReset(t *testing.T) {
 	if !m.readOnly || m.profileName != "beta" || !strings.Contains(m.View().Content, "[RO]") || !strings.Contains(m.View().Content, "cluster-b") {
 		t.Fatalf("expected profile switch to beta in [RO], got profile=%q ro=%v", m.profileName, m.readOnly)
 	}
-	// DELETE must now be blocked by read-only guard!
+	// DELETE must now be blocked by read-only guard.
 	next, cmd = m.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
 	m = next.(Model)
 	if cmd != nil || !strings.Contains(m.errMsg, "read-only mode blocked DELETE") {
 		t.Fatalf("expected RO guard block after profile switch, got err=%q", m.errMsg)
 	}
-	// Pipe mode on OpenSearch must auto-select PPL (/_plugins/_ppl)!
+	// Pipe mode on OpenSearch must auto-select PPL (/_plugins/_ppl).
 	m.setQueryMode(QueryModePipe)
 	if m.pipeDialectName() != "PPL" {
 		t.Fatalf("expected PPL dialect on OpenSearch, got %q", m.pipeDialectName())

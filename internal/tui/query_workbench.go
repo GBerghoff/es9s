@@ -13,11 +13,11 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/redact"
@@ -230,7 +230,7 @@ func (m *Model) insertSchemaFieldIntoQuery(f render.FieldMapping, asClause bool)
 	rawPath := redact.SanitizeInline(f.Path)
 	cleanType := strings.TrimSpace(redact.SanitizeInline(f.Type))
 	if !asClause {
-		// Bare Enter inserts the exact selected field path without rewriting text -> .keyword!
+		// Bare Enter inserts the exact selected field path without rewriting text to .keyword.
 		if m.queryMode == QueryModeREST {
 			m.restBodyBuf.InsertText(rawPath)
 		} else {
@@ -375,7 +375,7 @@ func (m Model) launchExternalEditorCmd() tea.Cmd {
 	}
 
 	cmdArgs := append(append([]string(nil), args...), tmpPath)
-	//nolint:gosec // Launching the user's own configured $VISUAL / $EDITOR is the explicit purpose of Ctrl+E / Ctrl+O.
+	//nolint:gosec // Launching the user's own configured $VISUAL / $EDITOR is the explicit purpose of ^G / ^E.
 	proc := exec.Command(bin, cmdArgs...)
 	return tea.ExecProcess(proc, func(runErr error) tea.Msg {
 		return editorFinishedMsg{tempPath: tmpPath, err: runErr}
@@ -413,7 +413,7 @@ func splitCommandSpec(spec string) []string {
 
 func (m *Model) executeWorkbenchRequest() tea.Cmd {
 	m.errMsg = ""
-	// Leave editing mode on run so result hotkeys (t, J, a, v, /, j/k, Enter, y) work immediately!
+	// Leave editing mode on run so result hotkeys (t, J, a, w, v, /, j/k, Enter, y) work immediately.
 	m.queryEditing = false
 	if m.queryRestMode {
 		m.queryMode = QueryModeREST
@@ -431,9 +431,10 @@ func (m *Model) executeWorkbenchRequest() tea.Cmd {
 			m.pathInput.SetText(reqPath)
 		}
 		body := m.restBodyBuf.Text()
-		if err := client.CheckWriteGuard(method, reqPath, false); err != nil {
+		if err := client.CheckWriteGuardWithBody(method, reqPath, []byte(body), false); err != nil {
 			if m.readOnly {
-				m.errMsg = fmt.Sprintf("read-only mode blocked %s %s (relaunch es9s with --allow-write, or press y e / y c to yank CLI/curl)", method, reqPath)
+				safeReqPath := redact.SanitizeInline(redact.URL(reqPath))
+				m.errMsg = fmt.Sprintf("read-only mode blocked %s %s (relaunch es9s with --allow-write, or press y e / y c to yank CLI/curl)", method, safeReqPath)
 				return nil
 			}
 			m.pendingMethod = method
@@ -683,6 +684,7 @@ func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 		flavor = m.info.Flavor
 	}
 	dialect := m.pipeDialectName()
+	rawVectors := m.queryRawVectors
 
 	return func() tea.Msg {
 		if c == nil {
@@ -747,7 +749,7 @@ func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 			}
 		}
 
-		cols, rows := tabularResultToPipeStrings(tabRes)
+		cols, rows := tabularResultToPipeStrings(tabRes, rawVectors)
 		tone := TonePass
 		flags := ""
 		if shardsFailed > 0 {
@@ -820,7 +822,7 @@ func (m Model) runRestWorkbenchCmd(method, reqPath, body string, wasWrite bool) 
 	}
 }
 
-func tabularResultToPipeStrings(tr *render.TabularResult) ([]string, [][]string) {
+func tabularResultToPipeStrings(tr *render.TabularResult, rawVectors bool) ([]string, [][]string) {
 	if tr == nil || len(tr.Columns) == 0 {
 		return nil, nil
 	}
@@ -833,7 +835,7 @@ func tabularResultToPipeStrings(tr *render.TabularResult) ([]string, [][]string)
 		cells := make([]string, len(cols))
 		for cIdx := range cols {
 			if cIdx < len(rv) {
-				cells[cIdx] = formatScalarCell(rv[cIdx])
+				cells[cIdx] = formatScalarCell(rv[cIdx], rawVectors)
 			}
 		}
 		rows[rIdx] = cells
@@ -841,7 +843,7 @@ func tabularResultToPipeStrings(tr *render.TabularResult) ([]string, [][]string)
 	return cols, rows
 }
 
-func formatScalarCell(v any) string {
+func formatScalarCell(v any, rawVectors bool) string {
 	if v == nil {
 		return "null"
 	}
@@ -856,8 +858,8 @@ func formatScalarCell(v any) string {
 		}
 		return "false"
 	case []any:
-		if len(val) > 16 && isNumericAnySlice(val) {
-			return fmt.Sprintf("[vec×%d]", len(val))
+		if !rawVectors && len(val) > 32 && isNumericAnySlice(val) {
+			return fmt.Sprintf("[<numeric_array len=%d>]", len(val))
 		}
 		b, _ := json.Marshal(val)
 		return redact.SanitizeInline(string(b))
@@ -870,9 +872,12 @@ func formatScalarCell(v any) string {
 }
 
 func isNumericAnySlice(s []any) bool {
-	for i := 0; i < min(len(s), 8); i++ {
-		switch s[i].(type) {
-		case float64, json.Number, int, int64:
+	if len(s) == 0 {
+		return false
+	}
+	for _, elem := range s {
+		switch elem.(type) {
+		case float64, float32, json.Number, int, int64, int32:
 		default:
 			return false
 		}
@@ -886,6 +891,7 @@ func (m *Model) applyQueryResult(msg queryResultMsg) {
 	m.queryEnvelopeTone = msg.envelopeTone
 	m.queryRespScroll = 0
 	m.queryHitDetailOpen = false
+	m.queryHitDetailUnwrapped = false
 	m.queryHitDetailIdx = -1
 	m.querySearch = ""
 	m.queryMatches = nil
@@ -912,7 +918,7 @@ func (m *Model) applyQueryResult(msg queryResultMsg) {
 		return
 	}
 
-	// Never paint shard-failure or timed-out envelopes in green Pass status!
+	// Do not paint shard-failure or timed-out envelopes in green Pass status.
 	if msg.envelopeTone == TonePass {
 		m.setTimedStatus(msg.envelope, 4*time.Second)
 	} else {
@@ -947,7 +953,7 @@ func (m *Model) rebuildQueryJSONLines() {
 	if len(m.queryRawBytes) > 0 {
 		src := m.queryRawBytes
 		if !m.queryRawVectors {
-			// Preserves _score, _explanation, inner_hits, highlight, sort, matched_queries while compacting float vectors!
+			// Preserves _score, _explanation, inner_hits, highlight, sort, and matched_queries while compacting float vectors.
 			src = render.CompactJSONBytes(src)
 		}
 		formatted := render.FormatJSON(src, st)
@@ -1011,7 +1017,7 @@ func foldPrettyJSONLines(lines []string, maxIndentSpaces int) []string {
 	out := make([]string, 0, len(lines)/2+1)
 	skipped := false
 	for _, l := range lines {
-		plain := stripANSISimple(l)
+		plain := ansi.Strip(l)
 		spaces := 0
 		for spaces < len(plain) && plain[spaces] == ' ' {
 			spaces++
@@ -1049,6 +1055,7 @@ type preparedSearchHitsEntry struct {
 	searchResp  *client.SearchResponse
 	firstHitPtr *client.SearchHit
 	hitsLen     int
+	rawVectors  bool
 	cols        []Column
 	allRows     []TableRow
 	allOrig     []int
@@ -1064,6 +1071,7 @@ type hitsTableCacheKey struct {
 	pipeRowsFirst *[]string
 	pipeRowsLen   int
 	querySearch   string
+	rawVectors    bool
 }
 
 type hitsTableCacheEntry struct {
@@ -1072,14 +1080,6 @@ type hitsTableCacheEntry struct {
 	rows []TableRow
 	orig []int
 }
-
-var (
-	preparedHitsRing [hitsCacheSlots]atomic.Pointer[preparedSearchHitsEntry]
-	preparedHitsNext atomic.Uint32
-
-	hitsTableRing [hitsCacheSlots]atomic.Pointer[hitsTableCacheEntry]
-	hitsTableNext atomic.Uint32
-)
 
 func sliceFirstPtr[T any](s []T) *T {
 	if len(s) == 0 {
@@ -1104,6 +1104,7 @@ func (m Model) currentHitsTableCacheKey() hitsTableCacheKey {
 		pipeRowsFirst: sliceFirstPtr(m.queryPipeRows),
 		pipeRowsLen:   len(m.queryPipeRows),
 		querySearch:   m.querySearch,
+		rawVectors:    m.queryRawVectors,
 	}
 }
 
@@ -1117,9 +1118,10 @@ func (m Model) buildHitsTable() ([]Column, []TableRow, []int) {
 	if len(m.queryPipeCols) == 0 && (m.querySearchResp == nil || len(m.querySearchResp.Hits) == 0) {
 		return nil, nil, nil
 	}
+	rc := m.activeRuntimeCache()
 	key := m.currentHitsTableCacheKey()
 	for i := 0; i < hitsCacheSlots; i++ {
-		if e := hitsTableRing[i].Load(); e != nil && e.key == key {
+		if e := rc.hitsTableRing[i].Load(); e != nil && e.key == key {
 			return e.cols, e.rows, e.orig
 		}
 	}
@@ -1134,8 +1136,8 @@ func (m Model) buildHitsTable() ([]Column, []TableRow, []int) {
 	} else {
 		cols, rows, orig = m.buildSearchHitsTable()
 	}
-	slot := (hitsTableNext.Add(1) - 1) % hitsCacheSlots
-	hitsTableRing[slot].Store(&hitsTableCacheEntry{
+	slot := (rc.hitsTableNext.Add(1) - 1) % hitsCacheSlots
+	rc.hitsTableRing[slot].Store(&hitsTableCacheEntry{
 		key:  key,
 		cols: cols,
 		rows: rows,
@@ -1179,16 +1181,19 @@ func (m Model) buildPipeHitsTable() ([]Column, []TableRow, []int) {
 	return cols, rows, orig
 }
 
-func loadOrPrepareSearchHits(sr *client.SearchResponse) *preparedSearchHitsEntry {
+func loadOrPrepareSearchHits(rc *tuiRuntimeCache, sr *client.SearchResponse, rawVectors bool) *preparedSearchHitsEntry {
 	firstHit := sliceFirstPtr(sr.Hits)
 	hitsLen := len(sr.Hits)
 	for i := 0; i < hitsCacheSlots; i++ {
-		if e := preparedHitsRing[i].Load(); e != nil && e.searchResp == sr && e.firstHitPtr == firstHit && e.hitsLen == hitsLen {
+		if e := rc.preparedHitsRing[i].Load(); e != nil && e.searchResp == sr && e.firstHitPtr == firstHit && e.hitsLen == hitsLen && e.rawVectors == rawVectors {
 			return e
 		}
 	}
 
-	hits := render.CompactSearchHits(sr.Hits)
+	hits := sr.Hits
+	if !rawVectors {
+		hits = render.CompactSearchHits(sr.Hits)
+	}
 	hasScore := false
 	for _, h := range hits {
 		if h.Score != nil {
@@ -1223,7 +1228,7 @@ func loadOrPrepareSearchHits(sr *client.SearchResponse) *preparedSearchHitsEntry
 		fullBag := redact.SanitizeInline(string(fullCompactedJSON))
 		row := TableRow{
 			Key:   fmt.Sprintf("%d:%s/%s", hIdx, h.Index, h.ID),
-			Cells: buildSearchHitRowCells(h, hasScore, showIdx, topKeys),
+			Cells: buildSearchHitRowCells(h, hasScore, showIdx, topKeys, rawVectors),
 		}
 		allRows[hIdx] = row
 		allOrig[hIdx] = hIdx
@@ -1239,13 +1244,14 @@ func loadOrPrepareSearchHits(sr *client.SearchResponse) *preparedSearchHitsEntry
 		searchResp:  sr,
 		firstHitPtr: firstHit,
 		hitsLen:     hitsLen,
+		rawVectors:  rawVectors,
 		cols:        cols,
 		allRows:     allRows,
 		allOrig:     allOrig,
 		items:       items,
 	}
-	slot := (preparedHitsNext.Add(1) - 1) % hitsCacheSlots
-	preparedHitsRing[slot].Store(entry)
+	slot := (rc.preparedHitsNext.Add(1) - 1) % hitsCacheSlots
+	rc.preparedHitsRing[slot].Store(entry)
 	return entry
 }
 
@@ -1253,7 +1259,7 @@ func (m Model) buildSearchHitsTable() ([]Column, []TableRow, []int) {
 	if m.querySearchResp == nil || len(m.querySearchResp.Hits) == 0 {
 		return nil, nil, nil
 	}
-	prep := loadOrPrepareSearchHits(m.querySearchResp)
+	prep := loadOrPrepareSearchHits(m.activeRuntimeCache(), m.querySearchResp, m.queryRawVectors)
 	if m.querySearch == "" {
 		return prep.cols, prep.allRows, prep.allOrig
 	}
@@ -1269,7 +1275,7 @@ func (m Model) buildSearchHitsTable() ([]Column, []TableRow, []int) {
 	return prep.cols, rows, orig
 }
 
-func buildSearchHitRowCells(h client.SearchHit, hasScore, showIdx bool, topKeys []string) []Cell {
+func buildSearchHitRowCells(h client.SearchHit, hasScore, showIdx bool, topKeys []string, rawVectors bool) []Cell {
 	cells := []Cell{
 		{Text: redact.SanitizeInline(h.ID), Tone: ToneBright, TruncMiddle: true},
 	}
@@ -1289,7 +1295,7 @@ func buildSearchHitRowCells(h client.SearchHit, hasScore, showIdx bool, topKeys 
 		return cells
 	}
 	for _, k := range topKeys {
-		valStr := formatScalarCell(lookupDotKey(h.Source, k))
+		valStr := formatScalarCell(lookupDotKey(h.Source, k), rawVectors)
 		cells = append(cells, Cell{Text: valStr, Tone: classifyHitCellTone(k, valStr)})
 	}
 	return cells
@@ -1417,7 +1423,7 @@ func lookupDotKey(m map[string]any, key string) any {
 func classifyHitCellTone(key, val string) CellTone {
 	lk := strings.ToLower(key)
 	lv := strings.ToLower(val)
-	if strings.HasPrefix(val, "[<numeric_array") || strings.HasPrefix(val, "[vec×") {
+	if strings.HasPrefix(val, "[<numeric_array") {
 		return ToneDim
 	}
 	if lk == "status" || lk == "level" || lk == "severity" {
@@ -1585,16 +1591,7 @@ func compactSchemaTypeBadge(f render.FieldMapping) string {
 	}
 }
 
-func (m Model) renderQueryMainColumn(width, height int) []string {
-	st := m.styles
-	if height <= 2 {
-		return make([]string, max(0, height))
-	}
-
-	topBar := m.renderQueryModeBar(width)
-	targetLine := m.renderQueryTargetBar(width)
-
-	availBelow := max(2, height-2)
+func (m Model) queryEditorHeight(availBelow int) int {
 	editorH := min(max(3, (availBelow*2)/5), 10)
 	if m.queryMode == QueryModeLucene {
 		editorH = min(2, max(1, availBelow/4))
@@ -1606,6 +1603,25 @@ func (m Model) renderQueryMainColumn(width, height int) []string {
 	}
 	if !editorFocused && m.queryEnvelope != "" && m.queryMode != QueryModeLucene {
 		editorH = min(editorH, max(3, activeBuf.LineCount()))
+	}
+	return editorH
+}
+
+func (m Model) renderQueryMainColumn(width, height int) []string {
+	st := m.styles
+	if height <= 2 {
+		return make([]string, max(0, height))
+	}
+
+	topBar := m.renderQueryModeBar(width)
+	targetLine := m.renderQueryTargetBar(width)
+
+	availBelow := max(2, height-2)
+	editorH := m.queryEditorHeight(availBelow)
+	editorFocused := m.queryEditing && m.queryPane == QPaneEditor
+	activeBuf := &m.queryBuf
+	if m.queryMode == QueryModeREST {
+		activeBuf = &m.restBodyBuf
 	}
 	editorLines := activeBuf.Render(width, editorH, st, editorFocused)
 
@@ -1640,12 +1656,12 @@ func (m Model) renderQueryModeBar(width int) string {
 			modeChips = append(modeChips, st.Dim.Render(lbl))
 		}
 	}
-	histTag := "Ctrl+R run · Ctrl+E $EDITOR"
+	histTag := "Ctrl+R run · ^G editor"
 	if len(m.queryHistory) > 0 {
 		if m.queryHistoryIdx >= 0 && m.queryHistoryIdx < len(m.queryHistory) {
 			histTag = fmt.Sprintf("hist %d/%d · Ctrl+R run", m.queryHistoryIdx+1, len(m.queryHistory))
 		} else {
-			histTag = fmt.Sprintf("hist %d · Ctrl+R run · Ctrl+E $EDITOR", len(m.queryHistory))
+			histTag = fmt.Sprintf("hist %d · Ctrl+R run · ^G editor", len(m.queryHistory))
 		}
 	}
 	return renderBandBetween("MODE "+strings.Join(modeChips, " "), histTag, width, st)
@@ -1718,20 +1734,90 @@ func (m Model) renderQueryResultsBar(width int) string {
 	return renderBandBetween(envLeft, strings.Join(viewTabs, " · "), width, st)
 }
 
+func (m Model) isQueryTextResultActive() bool {
+	if m.queryHitDetailOpen {
+		return true
+	}
+	if m.queryResultView == ResultViewJSON || m.queryResultView == ResultViewAggs {
+		return true
+	}
+	cols, _, _ := m.buildHitsTable()
+	return len(cols) == 0 && len(m.queryOutput) > 0
+}
+
+func (m Model) shouldSoftWrapQueryResults() bool {
+	if m.queryHitDetailOpen {
+		return !m.queryHitDetailUnwrapped
+	}
+	return m.wrapLines
+}
+
+func (m Model) activeQueryMatchLine() int {
+	if len(m.queryMatches) > 0 && m.queryMatchIdx < len(m.queryMatches) {
+		return m.queryMatches[m.queryMatchIdx]
+	}
+	return -1
+}
+
+func (m Model) cachedSoftWrapQueryLines(lines []string, width, activeMatchLine int) []string {
+	if width <= 0 || len(lines) == 0 {
+		return nil
+	}
+	rc := m.activeRuntimeCache()
+	key := inspectorWrapCacheKey{
+		firstLinePtr:    sliceFirstPtr(lines),
+		linesLen:        len(lines),
+		width:           width,
+		activeMatchLine: activeMatchLine,
+		hasColor:        m.styles.Color,
+	}
+	rc.mu.Lock()
+	if rc.queryWrapValid && rc.queryWrapKey == key {
+		wrapped := rc.queryWrapped
+		rc.mu.Unlock()
+		return wrapped
+	}
+	rc.mu.Unlock()
+
+	wrapped := softWrapStyledLines(lines, width, activeMatchLine, m.styles)
+
+	rc.mu.Lock()
+	rc.queryWrapKey = key
+	rc.queryWrapped = wrapped
+	rc.queryWrapValid = true
+	rc.mu.Unlock()
+	return wrapped
+}
+
+func (m Model) renderQueryTextSlice(lines []string, height, width, activeMatch int) []string {
+	if m.shouldSoftWrapQueryResults() {
+		wrapped := m.cachedSoftWrapQueryLines(lines, width, activeMatch)
+		return sliceLinesFixed(wrapped, m.queryRespScroll, height)
+	}
+	return sliceAndClampLines(lines, m.queryRespScroll, height, width, activeMatch, m.styles)
+}
+
+func (m Model) queryShardBannerLines(width, height int) []string {
+	if m.querySearchResp == nil || m.querySearchResp.ShardFailed <= 0 || m.querySearchResp.Shards == nil || height < 4 {
+		return nil
+	}
+	banner := formatShardFailureBanner(m.querySearchResp.Shards, width, m.styles)
+	if len(banner) > height/2 {
+		banner = banner[:max(1, height/2)]
+	}
+	return banner
+}
+
 func (m Model) renderQueryResultsBody(width, height int) []string {
 	st := m.styles
 	if len(m.queryOutput) == 0 && len(m.queryPipeCols) == 0 && m.querySearchResp == nil {
-		hint := " Press i to edit query, Ctrl+E to open $EDITOR, Ctrl+B for field schema, Ctrl+R to run."
+		hint := " Press i to edit query, ^E/^G editor, Ctrl+B for field schema, Ctrl+R to run."
 		return padLinesToHeight([]string{st.Dim.Render(render.Truncate(hint, width))}, height)
 	}
 
 	var out []string
-	// Always show partial shard failure warning banner across ALL result views (Table, Aggs, JSON)!
-	if m.querySearchResp != nil && m.querySearchResp.ShardFailed > 0 && m.querySearchResp.Shards != nil && height >= 4 {
-		banner := formatShardFailureBanner(m.querySearchResp.Shards, width, st)
-		if len(banner) > height/2 {
-			banner = banner[:max(1, height/2)]
-		}
+	// Show partial shard failure warning banner across all result views (Table, Aggs, JSON).
+	if banner := m.queryShardBannerLines(width, height); len(banner) > 0 {
 		out = append(out, banner...)
 	}
 	remH := height - len(out)
@@ -1739,22 +1825,23 @@ func (m Model) renderQueryResultsBody(width, height int) []string {
 		return padLinesToHeight(out, height)
 	}
 
-	activeMatch := -1
-	if len(m.queryMatches) > 0 && m.queryMatchIdx < len(m.queryMatches) {
-		activeMatch = m.queryMatches[m.queryMatchIdx]
-	}
+	activeMatch := m.activeQueryMatchLine()
 
 	if m.queryHitDetailOpen && len(m.queryHitDetailLines) > 0 {
 		vecMode := "v raw vectors"
 		if m.queryRawVectors {
 			vecMode = "v compact vectors"
 		}
-		hdr := st.Key.Render(fmt.Sprintf(" Single Hit Detail (Esc table · %s · y j yank hit JSON)", vecMode))
+		wrapMode := "w unwrap"
+		if !m.shouldSoftWrapQueryResults() {
+			wrapMode = "w wrap"
+		}
+		hdr := st.Key.Render(fmt.Sprintf(" Single Hit Detail (Esc table · %s · %s · y j yank hit JSON)", wrapMode, vecMode))
 		if remH == 1 {
 			out = append(out, render.Truncate(hdr, width))
 			return padLinesToHeight(out, height)
 		}
-		body := sliceAndClampLines(m.queryHitDetailLines, m.queryRespScroll, remH-1, width, activeMatch, st)
+		body := m.renderQueryTextSlice(m.queryHitDetailLines, remH-1, width, activeMatch)
 		out = append(out, render.Truncate(hdr, width))
 		out = append(out, body...)
 		return padLinesToHeight(out, height)
@@ -1772,12 +1859,12 @@ func (m Model) renderQueryResultsBody(width, height int) []string {
 	case ResultViewAggs:
 		if m.querySearchResp != nil && len(m.querySearchResp.Aggregations) > 0 {
 			lines := m.activeQueryTextLines()
-			out = append(out, sliceAndClampLines(lines, m.queryRespScroll, remH, width, activeMatch, st)...)
+			out = append(out, m.renderQueryTextSlice(lines, remH, width, activeMatch)...)
 			return padLinesToHeight(out, height)
 		}
 	}
 
-	out = append(out, sliceAndClampLines(m.queryOutput, m.queryRespScroll, remH, width, activeMatch, st)...)
+	out = append(out, m.renderQueryTextSlice(m.queryOutput, remH, width, activeMatch)...)
 	return padLinesToHeight(out, height)
 }
 
@@ -1835,7 +1922,8 @@ func (m *Model) saveQueryHistoryToDisk() {
 	if m.historyPath == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(m.historyPath), 0o700); err != nil {
+	dir := filepath.Dir(m.historyPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
 	var buf bytes.Buffer
@@ -1855,5 +1943,38 @@ func (m *Model) saveQueryHistoryToDisk() {
 			buf.WriteByte('\n')
 		}
 	}
-	_ = os.WriteFile(m.historyPath, buf.Bytes(), 0o600)
+	_ = writeHistoryFileAtomic(m.historyPath, buf.Bytes())
+}
+
+func writeHistoryFileAtomic(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".history-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }

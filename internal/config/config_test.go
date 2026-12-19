@@ -613,7 +613,7 @@ func TestProfileEnvSecretsAndStdinReader(t *testing.T) {
 		t.Fatalf("expected Bearer from BearerEnv, got=%+v err=%v", r3, err)
 	}
 
-	// Missing profile *_env var is NOT an error if overridden by CLI auth flag or higher-precedence ES_* env!
+	// Missing profile *_env var is not an error if overridden by CLI auth flag or higher-precedence ES_* env.
 	rOverrideFlag, err := Resolve(file, nil, Overrides{Profile: "p-apikey", Bearer: "cli-tok", BearerSet: true})
 	if err != nil || rOverrideFlag.Bearer != "cli-tok" || rOverrideFlag.APIKey != "" {
 		t.Fatalf("expected CLI --bearer to override missing APIKeyEnv cleanly: got=%+v err=%v", rOverrideFlag, err)
@@ -702,5 +702,173 @@ func TestLoadScrubsMalformedYAMLSecretsAndCapsFileSize(t *testing.T) {
 	}
 	if reg := LookupAWSConfigRegion(oversizedCfg, "default"); reg != "" {
 		t.Fatalf("expected empty region for oversized >4 MiB AWS config file, got %q", reg)
+	}
+}
+
+func TestNormalizeAndValidateBaseURLPath(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"/", ""},
+		{"///", ""},
+		{"/es", "/es"},
+		{"/es/prod/", "/es/prod"},
+		{"/api/v1/OpenSearch", "/api/v1/OpenSearch"},
+	}
+	for _, tc := range valid {
+		got, err := NormalizeAndValidateBaseURLPath(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeAndValidateBaseURLPath(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	invalid := []string{
+		"/_cache",
+		"/_search",
+		"/_doc",
+		"/_sql",
+		"/_plugins",
+		"/idx/_doc",
+		"/idx/_cache",
+		"/es/%5Fsearch",
+		"/es/%5fcache",
+		"/es/..",
+		"/es/.",
+		"/es/%2e%2e/prod",
+		"/es%2Fprod",
+		"/es%2F_doc",
+		"/es;v=1",
+		`/es\prod`,
+		"/es?foo=1",
+		"/es#frag",
+		"/es\x00bad",
+		"/es/%00bad",
+		"/es/%zz",
+	}
+	for _, bad := range invalid {
+		if got, err := NormalizeAndValidateBaseURLPath(bad); exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("NormalizeAndValidateBaseURLPath(%q) = (%q, %v), want BadRequest", bad, got, err)
+		}
+	}
+}
+
+func TestValidateEnvVarNameDollarAndProfileAuthClearsURLUserinfo(t *testing.T) {
+	err := ValidateEnvVarName("$ES_API_KEY")
+	if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), "must not start with '$'; pass VAR_NAME instead of $VAR_NAME") {
+		t.Fatalf("expected clear leading '$' rejection, got %v", err)
+	}
+
+	file := &File{
+		Profiles: map[string]Profile{
+			"url-plus-apikey": {
+				URL:    "https://urluser:urlpass@es.internal:9200",
+				APIKey: "id:explicit-key",
+			},
+			"url-plus-bearer-env": {
+				URL:       "https://urluser:urlpass@es.internal:9200",
+				BearerEnv: "CUSTOM_BEARER_TOK",
+			},
+			"url-plus-sigv4": {
+				URL:      "https://urluser:urlpass@search-prod.us-east-1.es.amazonaws.com",
+				AWSSigV4: true,
+			},
+			"url-plus-diff-user": {
+				URL:  "https://urluser:urlpass@es.internal:9200",
+				User: "admin",
+			},
+			"bad-dollar-env": {
+				URL:       "https://es.internal:9200",
+				APIKeyEnv: "$MY_SECRET",
+			},
+		},
+	}
+	envFn := func(k string) string {
+		if k == "CUSTOM_BEARER_TOK" {
+			return "bearer-secret-tok"
+		}
+		return ""
+	}
+
+	rKey, err := Resolve(file, envFn, Overrides{Profile: "url-plus-apikey"})
+	if err != nil || rKey.APIKey != "id:explicit-key" || rKey.User != "" || rKey.Password != "" {
+		t.Fatalf("expected explicit profile APIKey to clear URL userinfo: got=%+v err=%v", rKey, err)
+	}
+
+	rBearer, err := Resolve(file, envFn, Overrides{Profile: "url-plus-bearer-env"})
+	if err != nil || rBearer.Bearer != "bearer-secret-tok" || rBearer.User != "" || rBearer.Password != "" {
+		t.Fatalf("expected explicit profile BearerEnv to clear URL userinfo: got=%+v err=%v", rBearer, err)
+	}
+
+	rSig, err := Resolve(file, envFn, Overrides{Profile: "url-plus-sigv4"})
+	if err != nil || !rSig.AWSSigV4 || rSig.User != "" || rSig.Password != "" {
+		t.Fatalf("expected explicit profile AWSSigV4 to clear URL userinfo: got=%+v err=%v", rSig, err)
+	}
+
+	rUser, err := Resolve(file, envFn, Overrides{Profile: "url-plus-diff-user"})
+	if err != nil || rUser.User != "admin" || rUser.Password != "" {
+		t.Fatalf("expected different profile User without Password to clear URL password: got=%+v err=%v", rUser, err)
+	}
+
+	if _, err := Resolve(file, envFn, Overrides{Profile: "bad-dollar-env"}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for $MY_SECRET in profile, got %v", err)
+	}
+}
+
+func TestMaskAmbientClusterEnv(t *testing.T) {
+	ambient := map[string]string{
+		"ES9S_PROFILE":                "wrong-prof",
+		"ES9S_URL":                    "https://wrong1:9200",
+		"ES_URL":                      "https://wrong2:9200",
+		"ELASTICSEARCH_URL":           "https://wrong3:9200",
+		"OPENSEARCH_URL":              "https://wrong4:9200",
+		"ES9S_CLOUD_ID":               "bad:cloud",
+		"ELASTIC_CLOUD_ID":            "bad:cloud",
+		"ES9S_USER":                   "wrongu",
+		"ES_PASSWORD":                 "wrongp",
+		"ELASTICSEARCH_API_KEY":       "wrongk",
+		"OPENSEARCH_BEARER_TOKEN":     "wrongb",
+		"ES9S_INSECURE":               "true",
+		"ES_CACERT":                   "/wrong/ca.pem",
+		"ES9S_CERT":                   "/wrong/client.crt",
+		"ES9S_KEY":                    "/wrong/client.key",
+		"ES9S_AWS_SIGV4":              "true",
+		"ES9S_AWS_REGION":             "eu-north-1",
+		"ES9S_AWS_PROFILE":            "wrong-aws",
+		"AWS_PROFILE":                 "ambient-aws",
+		"TARGET_CLUSTER_API_KEY":      "target-id:target-secret",
+		"ES9S_CONFIG":                 "/custom/es9s/config.yaml",
+		"AWS_SHARED_CREDENTIALS_FILE": "/custom/aws/creds",
+	}
+
+	masked := MaskAmbientClusterEnv(func(k string) string { return ambient[k] })
+	for k := range ambient {
+		switch k {
+		case "TARGET_CLUSTER_API_KEY", "ES9S_CONFIG", "AWS_SHARED_CREDENTIALS_FILE":
+			if masked(k) != ambient[k] {
+				t.Fatalf("expected %s to remain visible, got %q", k, masked(k))
+			}
+		default:
+			if masked(k) != "" {
+				t.Fatalf("expected ambient cluster variable %s to be masked, got %q", k, masked(k))
+			}
+		}
+	}
+
+	file := &File{
+		Profiles: map[string]Profile{
+			"staging": {
+				URL:       "https://staging.internal:9200",
+				APIKeyEnv: "TARGET_CLUSTER_API_KEY",
+			},
+		},
+	}
+	res, err := Resolve(file, masked, Overrides{Profile: "staging"})
+	if err != nil {
+		t.Fatalf("Resolve with MaskAmbientClusterEnv failed: %v", err)
+	}
+	if res.URL != "https://staging.internal:9200" || res.APIKey != "target-id:target-secret" || res.Insecure || res.AWSSigV4 || res.CACert != "" || res.Cert != "" {
+		t.Fatalf("ambient env leaked into masked Resolve: %+v", res)
 	}
 }

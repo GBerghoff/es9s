@@ -232,8 +232,7 @@ func BenchmarkCatThreadPool1400Pools(b *testing.B) {
 	}
 }
 
-func TestNoClusterManagerFallbackFlexStringFastPathAndCachedScrub(t *testing.T) {
-	// 1. HTTP 503 mentioning "no_cluster_manager" triggers local=true fallback.
+func TestNoClusterManagerLocalFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		payload := []byte(`{"cluster_name":"os-cm","status":"yellow","number_of_nodes":2}`)
 		if r.URL.Query().Get("local") != "true" {
@@ -248,12 +247,8 @@ func TestNoClusterManagerFallbackFlexStringFastPathAndCachedScrub(t *testing.T) 
 	defer srv.Close()
 
 	c, err := New(config.Resolved{
-		URL:      srv.URL,
-		User:     "admin",
-		Password: "my-super-secret-password",
-		APIKey:   "kid:my-api-key-secret",
-		Headers:  map[string]string{"X-Proxy-Secret": "proxy-secret-val"},
-		Timeout:  5 * time.Second,
+		URL:     srv.URL,
+		Timeout: 5 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -264,8 +259,9 @@ func TestNoClusterManagerFallbackFlexStringFastPathAndCachedScrub(t *testing.T) 
 	if err != nil || !usedLocal || h.ClusterName != "os-cm" {
 		t.Fatalf("expected no_cluster_manager 503 to fallback to local=true, got (%+v, local=%v, err=%v)", h, usedLocal, err)
 	}
+}
 
-	// 2. FlexString.UnmarshalJSON fast-path matches json.Unmarshal across unescaped, escaped, numeric, null, and invalid inputs.
+func TestFlexStringUnmarshal(t *testing.T) {
 	cases := []struct {
 		raw     string
 		want    string
@@ -295,7 +291,6 @@ func TestNoClusterManagerFallbackFlexStringFastPathAndCachedScrub(t *testing.T) 
 		}
 	}
 
-	// Fast-path unescaped JSON string must allocate at most 1 time (the resulting string) vs multiple reflection allocs.
 	sample := []byte(`"logs-app-2026.12.18-000042"`)
 	var sink FlexString
 	allocs := testing.AllocsPerRun(200, func() {
@@ -307,15 +302,37 @@ func TestNoClusterManagerFallbackFlexStringFastPathAndCachedScrub(t *testing.T) 
 		t.Fatalf("expected FlexString fast-path <= 1 alloc/op, got %.1f", allocs)
 	}
 
-	// Verify decodeCatShards works cleanly via json.Unmarshal with FlexString fast-path.
-	var rows []ShardInfo
 	shardsJSON := []byte(`[{"index":"logs-1","shard":"0","prirep":"p","state":"STARTED","docs":"1250","store":"65536","node":"es-data-01","unassigned.reason":null}]`)
-	rows, err = decodeCatShards(shardsJSON)
+	rows, err := decodeCatShards(shardsJSON)
 	if err != nil || len(rows) != 1 || rows[0].Docs != 1250 || rows[0].Node != "es-data-01" {
 		t.Fatalf("decodeCatShards failed: rows=%+v err=%v", rows, err)
 	}
 
-	// 3. Cached secretReplacer on Client scrubs raw + base64 secrets without re-compiling replacer each call.
+	var wrapper struct {
+		Val FlexString `json:"val"`
+	}
+	if err := json.Unmarshal([]byte(`{"val":"fast-value"}`), &wrapper); err != nil || wrapper.Val != "fast-value" {
+		t.Fatalf("json.Unmarshal into FlexString struct failed: val=%q err=%v", wrapper.Val, err)
+	}
+}
+
+func TestClientScrubSecrets(t *testing.T) {
+	c, err := New(config.Resolved{
+		URL:      "http://localhost:9200",
+		User:     "admin",
+		Password: "my-super-secret-password",
+		APIKey:   "kid:my-api-key-secret",
+		Headers: map[string]string{
+			"X-Proxy-Secret": "proxy-secret-val",
+			"X-Debug":        "true",
+		},
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
 	if c.secretReplacer == nil {
 		t.Fatal("expected Client.secretReplacer to be pre-compiled at construction time")
 	}
@@ -325,11 +342,24 @@ func TestNoClusterManagerFallbackFlexStringFastPathAndCachedScrub(t *testing.T) 
 		t.Fatalf("cached Client.Scrub leaked secret: %q", scrubbed)
 	}
 
-	// Ensure struct-literal JSON roundtrip with FlexString still works.
-	var wrapper struct {
-		Val FlexString `json:"val"`
+	// Non-sensitive custom header ("X-Debug: true") and short <4 char password ("1") must not corrupt JSON literals.
+	cShort, err := New(config.Resolved{
+		URL:      "http://localhost:9200",
+		User:     "elastic",
+		Password: "1",
+		Headers: map[string]string{
+			"X-Debug":  "true",
+			"X-Auth-K": "123",
+		},
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := json.Unmarshal([]byte(`{"val":"fast-value"}`), &wrapper); err != nil || wrapper.Val != "fast-value" {
-		t.Fatalf("json.Unmarshal into FlexString struct failed: val=%q err=%v", wrapper.Val, err)
+	defer cShort.Close()
+
+	const errJSON = `{"error":true,"status":401,"code":123}`
+	if got := cShort.Scrub(errJSON); got != errJSON {
+		t.Fatalf("short secret or non-sensitive header corrupted JSON error: got %q, want %q", got, errJSON)
 	}
 }

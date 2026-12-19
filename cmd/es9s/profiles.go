@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -242,6 +243,19 @@ func newProfileAddCmd(rt *cliRuntime) *cobra.Command {
 func (rt *cliRuntime) buildProfileForSave(cmd *cobra.Command, opts profileAddOpts) (config.Profile, error) {
 	if strings.TrimSpace(rt.url) == "" && strings.TrimSpace(rt.cloudID) == "" {
 		return config.Profile{}, exitcode.New(exitcode.BadRequest, "--url or --cloud-id is required when adding a profile", nil)
+	}
+	if rawURL := strings.TrimSpace(rt.url); rawURL != "" {
+		parseTarget := rawURL
+		if !strings.Contains(parseTarget, "://") {
+			parseTarget = "https://" + parseTarget
+		}
+		if u, err := url.Parse(parseTarget); err == nil && u.User != nil {
+			return config.Profile{}, exitcode.New(
+				exitcode.BadRequest,
+				"refusing to save inline credentials in --url; pass --user with --password-env or --password-stdin",
+				nil,
+			)
+		}
 	}
 	authVals, err := rt.resolveAuthWithStdin(cmd)
 	if err != nil {

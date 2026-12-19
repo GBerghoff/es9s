@@ -160,6 +160,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 	decider, deciderExpl, deniedNodes := pickPrimaryDecider(exp)
 	lowerDecider := strings.ToLower(decider)
 	lowerExpl := strings.ToLower(exp.AllocateExplanation + " " + deciderExpl)
+	sameShardOnlyNodes, allOthersTierOrFilter := countTieredSameShardNodes(exp)
 
 	reason := ""
 	details := ""
@@ -182,32 +183,13 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 		}
 	}
 
+	if !exp.Primary && sameShardOnlyNodes >= 1 && allOthersTierOrFilter {
+		return buildReplicaCapacityFinding(targetIndex, dataNodes, effectiveNodes, sameShardOnlyNodes, shardCount, indices, deniedNodes, "same_shard")
+	}
+
 	switch lowerDecider {
 	case "same_shard":
-		if effectiveNodes <= 1 {
-			return Finding{
-				Code:        "SINGLE_NODE_REPLICA",
-				Severity:    SeverityWarning,
-				Title:       "Replica shards unassigned on single-node cluster",
-				Explanation: "Primary and replica copies of the same shard cannot live on the same data node (cluster has 1 data node).",
-				Fix:         "Set replicas to 0 for single-node clusters: " + formatSettingsPutCmd(targetIndex, `{"index":{"number_of_replicas":0}}`),
-				Indices:     indices,
-				Nodes:       deniedNodes,
-				ShardCount:  shardCount,
-				RawDecider:  decider,
-			}
-		}
-		return Finding{
-			Code:        "EXCESS_REPLICAS",
-			Severity:    SeverityWarning,
-			Title:       "Replica count exceeds available data nodes",
-			Explanation: fmt.Sprintf("Cluster has %d data nodes, which is not enough to hold all replica copies without co-locating with an existing shard copy.", effectiveNodes),
-			Fix:         fmt.Sprintf("Add data nodes or reduce number_of_replicas below %d: %s", effectiveNodes, formatSettingsPutCmd(targetIndex, fmt.Sprintf(`{"index":{"number_of_replicas":%d}}`, max(0, effectiveNodes-1)))),
-			Indices:     indices,
-			Nodes:       deniedNodes,
-			ShardCount:  shardCount,
-			RawDecider:  decider,
-		}
+		return buildReplicaCapacityFinding(targetIndex, dataNodes, effectiveNodes, sameShardOnlyNodes, shardCount, indices, deniedNodes, decider)
 
 	case "disk_threshold":
 		sev := SeverityWarning
@@ -236,7 +218,7 @@ func TranslateExplain(exp *client.AllocationExplain, dataNodes int, shardCount i
 			Severity:    sev,
 			Title:       "Shard allocation is disabled by cluster or index settings",
 			Explanation: firstSentence(deciderExpl, exp.AllocateExplanation, "Shard allocation is disabled via cluster.routing.allocation.enable or index.routing.allocation.enable."),
-			Fix:         `Re-enable shard allocation: es9s req PUT /_cluster/settings --allow-write -d '{"transient":{"cluster.routing.allocation.enable":null}}'`,
+			Fix:         allocationDisabledFix(lowerExpl, targetIndex),
 			Indices:     indices,
 			Nodes:       deniedNodes,
 			ShardCount:  shardCount,
@@ -398,12 +380,109 @@ func firstSentence(parts ...string) string {
 	return ""
 }
 
+func buildReplicaCapacityFinding(
+	targetIndex string,
+	dataNodes, effectiveNodes, sameShardOnlyNodes, shardCount int,
+	indices, deniedNodes []string,
+	rawDecider string,
+) Finding {
+	if dataNodes == 1 || (dataNodes <= 0 && effectiveNodes <= 1) {
+		return Finding{
+			Code:        "SINGLE_NODE_REPLICA",
+			Severity:    SeverityWarning,
+			Title:       "Replica shards unassigned on single-node cluster",
+			Explanation: "Primary and replica copies of the same shard cannot live on the same data node (cluster has 1 data node).",
+			Fix:         "Set replicas to 0 for single-node clusters: " + formatSettingsPutCmd(targetIndex, `{"index":{"number_of_replicas":0}}`),
+			Indices:     indices,
+			Nodes:       deniedNodes,
+			ShardCount:  shardCount,
+			RawDecider:  rawDecider,
+		}
+	}
+
+	eligibleNodes := effectiveNodes
+	if sameShardOnlyNodes >= 1 && sameShardOnlyNodes < eligibleNodes {
+		eligibleNodes = sameShardOnlyNodes
+	}
+	maxReplicas := max(0, eligibleNodes-1)
+
+	expl := fmt.Sprintf("Cluster has %d data nodes, which is not enough to hold all replica copies without co-locating with an existing shard copy.", effectiveNodes)
+	if eligibleNodes < effectiveNodes {
+		expl = fmt.Sprintf("Only %d of %d data node(s) satisfy the index tier, routing, or awareness constraints and already hold copies of this shard.", eligibleNodes, effectiveNodes)
+	}
+	fix := fmt.Sprintf("Add eligible data nodes or reduce number_of_replicas to %d: %s",
+		maxReplicas,
+		formatSettingsPutCmd(targetIndex, fmt.Sprintf(`{"index":{"number_of_replicas":%d}}`, maxReplicas)),
+	)
+	return Finding{
+		Code:        "EXCESS_REPLICAS",
+		Severity:    SeverityWarning,
+		Title:       "Replica count exceeds available data nodes",
+		Explanation: expl,
+		Fix:         fix,
+		Indices:     indices,
+		Nodes:       deniedNodes,
+		ShardCount:  shardCount,
+		RawDecider:  rawDecider,
+	}
+}
+
+func countTieredSameShardNodes(exp *client.AllocationExplain) (sameShardOnlyNodes int, allOthersTierOrFilter bool) {
+	if exp == nil || len(exp.NodeAllocationDecisions) == 0 {
+		return 0, false
+	}
+	otherTierFilterNodes := 0
+	for _, nd := range exp.NodeAllocationDecisions {
+		hasSameShard := false
+		hasTierOrFilter := false
+		for _, d := range nd.Deciders {
+			dec := strings.ToUpper(strings.TrimSpace(d.Decision))
+			if dec == "THROTTLED" {
+				return 0, false
+			}
+			if dec != "NO" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(d.Decider)) {
+			case "same_shard":
+				hasSameShard = true
+			case "data_tier", "filter", "awareness":
+				hasTierOrFilter = true
+			default:
+				return 0, false
+			}
+		}
+		if !hasSameShard && !hasTierOrFilter {
+			return 0, false
+		}
+		if hasSameShard && !hasTierOrFilter {
+			sameShardOnlyNodes++
+		} else {
+			otherTierFilterNodes++
+		}
+	}
+	return sameShardOnlyNodes, sameShardOnlyNodes >= 1 && otherTierFilterNodes >= 1
+}
+
+func allocationDisabledFix(lowerExpl, targetIndex string) string {
+	if strings.Contains(lowerExpl, "index.routing.allocation.enable") {
+		return "Re-enable index shard allocation: " + formatSettingsPutCmd(targetIndex, `{"index":{"routing":{"allocation":{"enable":null}}}}`)
+	}
+	return `Re-enable shard allocation: es9s req PUT /_cluster/settings --allow-write -d '{"persistent":{"cluster.routing.allocation.enable":null},"transient":{"cluster.routing.allocation.enable":null}}'`
+}
+
 func routingMismatchFix(index, lowerDecider, expl string) string {
+	inspectCmd := formatInspectSettingsCmd(index)
 	if op, attr, ok := parseRoutingAllocationFilter(expl); ok {
+		if strings.EqualFold(attr, "_tier_preference") {
+			return fmt.Sprintf("Verify target data-tier nodes are online ('es9s nodes') and inspect tier preference (%s) before modifying routing settings.", inspectCmd)
+		}
+		if op == "exclude" {
+			return fmt.Sprintf("Verify non-excluded data nodes are online ('es9s nodes'), inspect node attrs (es9s req GET /_cat/nodeattrs), and review exclusions (%s) before modifying routing filters.", inspectCmd)
+		}
 		body := fmt.Sprintf(`{"index":{"routing":{"allocation":{"%s":{"%s":null}}}}}`, op, attr)
 		return "Check node attrs (es9s req GET /_cat/nodeattrs) or clear filter: " + formatSettingsPutCmd(index, body)
 	}
-	inspectCmd := formatInspectSettingsCmd(index)
 	if lowerDecider == "filter" || lowerDecider == "awareness" {
 		return fmt.Sprintf("Inspect index routing settings (%s) and node attrs (es9s req GET /_cat/nodeattrs).", inspectCmd)
 	}

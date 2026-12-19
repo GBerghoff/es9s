@@ -201,7 +201,7 @@ func TestQueryHitsTableCacheZeroAllocAndFilterInvalidation(t *testing.T) {
 		t.Fatalf("selectedFilteredHitIndex() = %d, want 17", gotSel)
 	}
 
-	// Filtered buildHitsTable() must also hit cache with 0 allocs/op!
+	// Filtered buildHitsTable() must also hit cache with 0 allocs/op.
 	filteredAllocs := testing.AllocsPerRun(50, func() {
 		_, r, _ := m.buildHitsTable()
 		if len(r) != 8 {

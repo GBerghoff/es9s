@@ -2,8 +2,6 @@ module github.com/GBerghoff/es9s
 
 go 1.26.0
 
-toolchain go1.26.12
-
 require (
 	charm.land/bubbletea/v2 v2.3.0
 	charm.land/lipgloss/v2 v2.1.1

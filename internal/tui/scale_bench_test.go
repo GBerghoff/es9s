@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -223,7 +222,7 @@ func build10kMappingFields() ([]render.FieldMapping, string) {
 	return flat, `{"mappings":{"properties":{"synthetic":{"type":"keyword"}}}}`
 }
 
-func BenchmarkScale50Nodes5kIndices30kShards(b *testing.B) {
+func BenchmarkScale30kShardsKeypress(b *testing.B) {
 	base := buildSynthetic30kClusterModel(b)
 	downKey := tea.KeyPressMsg{Code: 'j', Text: "j"}
 	upKey := tea.KeyPressMsg{Code: 'k', Text: "k"}
@@ -355,38 +354,37 @@ func BenchmarkScale50Nodes5kIndices30kShards(b *testing.B) {
 	})
 }
 
-func TestScale30kShardsSub2msAndSecurityRegressions(t *testing.T) {
-	t.Run("Scale30kMemoryBudgetAndCacheInvalidation", testScale30kMemoryBudgetAndCacheInvalidation)
-	t.Run("SecurityYankCurlAndCLIQuoting", testSecurityYankCurlAndCLIQuoting)
-	t.Run("SecurityTaskEscapeSanitizeAndEditorIsolation", testSecurityTaskEscapeSanitizeAndEditorIsolation)
-	t.Run("CompatProfileSwitchCloudIDAndEnv", testCompatProfileSwitchCloudIDAndEnv)
-	t.Run("CompatPPLFallbacksEmbeddedErrorsAndPartial", testCompatPPLFallbacksEmbeddedErrorsAndPartial)
-	t.Run("CompatAnalyzeDocAliasesDataStreamAndClosedIndex", testCompatAnalyzeDocAliasesDataStreamAndClosedIndex)
-	t.Run("CompatServerlessPollingLifecycleThrottleAndNodeRoles", testCompatServerlessPollingLifecycleThrottleAndNodeRoles)
-	t.Run("CompatModernSchemaBadgesAndSemanticInsert", testCompatModernSchemaBadgesAndSemanticInsert)
-}
-
-func measureBytesPerKeypress(runs uint64, fn func()) uint64 {
-	fn() // warm cache
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for i := uint64(0); i < runs; i++ {
-		fn()
-	}
-	runtime.ReadMemStats(&after)
-	return (after.TotalAlloc - before.TotalAlloc) / runs
-}
-
-func testScale30kMemoryBudgetAndCacheInvalidation(t *testing.T) {
-	const maxBytesPerKeypress = 1_000_000
-
+func TestScale30kShardsViewportVirtualization(t *testing.T) {
 	base := buildSynthetic30kClusterModel(t)
 	downKey := tea.KeyPressMsg{Code: 'j', Text: "j"}
 
-	// Verify bounded baseKey in Triage even when Finding.Indices has 5,000 entries!
+	// Verify bounded baseKey in Triage even when Finding.Indices has 5,000 entries.
 	triageItems := base.buildTriageItems()
 	if len(triageItems) == 0 || len(triageItems[0].Key) > 200 {
 		t.Fatalf("expected bounded triage key (<200 bytes), got len=%d", len(triageItems))
+	}
+
+	// Verify renderVirtualStyledTable only builds visible viewport rows, not all 30,000 rows.
+	var builtRows int
+	cols := []Column{{Title: "SHARD", MinWidth: 12, Weight: 1}}
+	ts := TableState{Selected: 0}
+	rendered := renderVirtualStyledTable(
+		cols,
+		len(base.shards),
+		func(i int) string { return formatShardKey(base.shards[i]) },
+		nil,
+		func(i int) TableRow {
+			builtRows++
+			return TableRow{Key: formatShardKey(base.shards[i]), Cells: []Cell{{Text: base.shards[i].Index}}}
+		},
+		&ts,
+		120,
+		28,
+		"none",
+		base.styles,
+	)
+	if len(rendered) != 28 || builtRows != 27 {
+		t.Fatalf("expected virtual table to build 27 visible rows for height 28, built=%d lines=%d", builtRows, len(rendered))
 	}
 
 	views := []struct {
@@ -405,21 +403,61 @@ func testScale30kMemoryBudgetAndCacheInvalidation(t *testing.T) {
 		m := base
 		next, _ := m.switchWorkspace(tc.view)
 		m = next.(Model)
-		_ = m.View() // warm snapshot/slice cache
+		assertFixedGridBounds(t, m)
 
-		cur := m
-		bytesPerOp := measureBytesPerKeypress(25, func() {
-			nm, _ := cur.Update(downKey)
-			cur = nm.(Model)
-			_ = cur.View()
-		})
-		if bytesPerOp >= maxBytesPerKeypress {
-			t.Fatalf("%s allocated %d B/op on 30k-shard keypress, want < %d B/op", tc.name, bytesPerOp, maxBytesPerKeypress)
-		}
+		nm, _ := m.Update(downKey)
+		m = nm.(Model)
+		assertFixedGridBounds(t, m)
 	}
 
-	// Verify 10k-field mapping inspector omits 100k-line RAW MAPPING JSON while keeping inspectorRawJSON intact,
-	// and scrolls under < 1,000,000 B/op (both clamped and zoomed soft-wrap!).
+	// Verify cached filtered slices reuse backing arrays across consecutive reads and invalidate on state change.
+	shardsA := base.filteredShards()
+	shardsB := base.filteredShards()
+	if len(shardsA) == 0 || &shardsA[0] != &shardsB[0] {
+		t.Fatal("expected consecutive filteredShards calls to hit tuiRuntimeCache")
+	}
+	filteredModel := base
+	filteredModel.activeView = ViewShards
+	filteredModel.unassignedOnly = true
+	if got := len(filteredModel.filteredShards()); got != 23 {
+		t.Fatalf("expected 23 user unassigned shards, got %d", got)
+	}
+	filteredModel.showSystem = true
+	if got := len(filteredModel.filteredShards()); got != 24 {
+		t.Fatalf("expected 24 total unassigned shards with showSystem=true, got %d", got)
+	}
+
+	// Verify 30k-shard _cat/shards 3-tick throttling on ViewTriage and ViewIndices,
+	// and immediate refresh if health is nil or shard counts change.
+	for _, view := range []ViewID{ViewTriage, ViewIndices} {
+		mv := base
+		mv.activeView = view
+		if opts := mv.buildFetchOptions(2, false); !opts.skipShards {
+			t.Fatalf("view %v seq=2: expected _cat/shards skipped on >2000-shard cluster", view)
+		}
+		if opts := mv.buildFetchOptions(3, false); opts.skipShards {
+			t.Fatalf("view %v seq=3: expected _cat/shards refreshed on 3rd tick", view)
+		}
+		mvNilHealth := mv
+		mvNilHealth.health = nil
+		if opts := mvNilHealth.buildFetchOptions(2, false); opts.skipShards {
+			t.Fatalf("view %v: expected _cat/shards fetched when health is nil", view)
+		}
+		mvReloc := mv
+		hCopy := *mv.health
+		hCopy.RelocatingShards = 2
+		mvReloc.health = &hCopy
+		if opts := mvReloc.buildFetchOptions(2, false); opts.skipShards {
+			t.Fatalf("view %v: expected _cat/shards fetched when RelocatingShards changed", view)
+		}
+	}
+	mvShards := base
+	mvShards.activeView = ViewShards
+	if opts := mvShards.buildFetchOptions(2, false); opts.skipShards {
+		t.Fatal("ViewShards must not skip _cat/shards fetches")
+	}
+
+	// Verify 10k-field mapping inspector omits 100k-line RAW MAPPING JSON while keeping inspectorRawJSON intact.
 	flat, rawJSON := build10kMappingFields()
 	mInsp := base
 	next, _ := mInsp.switchWorkspace(ViewIndices)
@@ -434,19 +472,9 @@ func testScale30kMemoryBudgetAndCacheInvalidation(t *testing.T) {
 	mInsp.inspectorCacheKey = "0:mappings:test"
 	mInsp.inspectorLines = lines
 	mInsp.inspectorRawJSON = rawJSON
-	_ = mInsp.View()
+	assertFixedGridBounds(t, mInsp)
 
-	curInsp := mInsp
-	inspBytesPerOp := measureBytesPerKeypress(25, func() {
-		nm, _ := curInsp.Update(downKey)
-		curInsp = nm.(Model)
-		_ = curInsp.View()
-	})
-	if inspBytesPerOp >= maxBytesPerKeypress {
-		t.Fatalf("10k-mapping Inspector scroll allocated %d B/op, want < %d B/op", inspBytesPerOp, maxBytesPerKeypress)
-	}
-
-	// Also verify direct struct literal Model{indices: ...} (nil runtimeCache) and direct field mutation work 100%!
+	// Verify direct struct literal Model (nil runtimeCache) and direct field mutation invalidate derived cache.
 	direct := Model{
 		width:       100,
 		height:      24,
@@ -466,8 +494,8 @@ func testScale30kMemoryBudgetAndCacheInvalidation(t *testing.T) {
 	}
 }
 
-func testSecurityYankCurlAndCLIQuoting(t *testing.T) {
-	// 1. OS-aware shellQuoteSafeForOS & leading '-' / '*' quoting.
+func TestYankCurlSingleLineControlEscape(t *testing.T) {
+	// 1. OS-aware shellQuoteSafeForOS and leading '-' / '*' quoting.
 	if got := shellQuoteSafeForOS("a'b", "windows"); got != "'a''b'" {
 		t.Fatalf("windows shellQuoteSafeForOS = %q, want 'a''b'", got)
 	}
@@ -481,7 +509,7 @@ func testSecurityYankCurlAndCLIQuoting(t *testing.T) {
 		t.Fatalf("wildcard '*' arg must be quoted, got %q", got)
 	}
 
-	// 2. formatSafeCurl hardening: single-quote %27 encoding, method validation, AWS token validation, header sanitization.
+	// 2. formatSafeCurl hardening: single-quote %27 encoding, control/newline scrubbing, method validation, AWS token validation.
 	c, err := client.NewWithEnv(config.Resolved{
 		URL:        "https://es.us-east-1.amazonaws.com",
 		AWSSigV4:   true,
@@ -504,9 +532,12 @@ func testSecurityYankCurlAndCLIQuoting(t *testing.T) {
 	defer c.Close()
 
 	m := NewModel(c, ui.NewStyles(false), Options{DisableOSClipboard: true})
-	curlCmd := m.formatSafeCurl("POST -o /tmp/pwn", "/idx'break/_search", "")
+	curlCmd := m.formatSafeCurl("POST -o /tmp/pwn", "/idx'break\n\x1b]52;c;x\x07/_search", "")
 	if strings.Contains(curlCmd, "-o /tmp/pwn") || strings.Contains(curlCmd, "-X ") {
 		t.Fatalf("invalid HTTP method must normalize to GET, got %q", curlCmd)
+	}
+	if strings.ContainsAny(curlCmd, "\r\n\x1b\x07") {
+		t.Fatalf("expected yanked curl command to be single-line and free of control chars, got %q", curlCmd)
 	}
 	if !strings.Contains(curlCmd, "%27break") || strings.Contains(curlCmd, "idx'break") {
 		t.Fatalf("single quote in path must be percent-encoded as %%27, got %q", curlCmd)
@@ -546,7 +577,7 @@ func findYankPayload(opts []YankOption, key rune) string {
 	return ""
 }
 
-func testSecurityTaskEscapeSanitizeAndEditorIsolation(t *testing.T) {
+func TestTaskCancelPathSegmentEscape(t *testing.T) {
 	m := NewModel(nil, ui.NewStyles(false), Options{DisableOSClipboard: true})
 
 	// 1. TaskID path escaping across chords.go, triage.go, inspector.go, and 'C' REST staging.
@@ -608,7 +639,7 @@ func testSecurityTaskEscapeSanitizeAndEditorIsolation(t *testing.T) {
 		t.Fatalf("expected :ctx palette drawer sanitized, got %q", drawer)
 	}
 
-	// 3. Isolated 0700 es9s-edit-* directory removal (wiping .swp files) & 4 MiB LimitReader cap!
+	// 3. Isolated 0700 es9s-edit-* directory removal (wiping .swp files) and 4 MiB LimitReader cap.
 	editDir, err := os.MkdirTemp("", "es9s-edit-*")
 	if err != nil {
 		t.Fatal(err)
@@ -643,7 +674,7 @@ func testSecurityTaskEscapeSanitizeAndEditorIsolation(t *testing.T) {
 	}
 }
 
-func testCompatProfileSwitchCloudIDAndEnv(t *testing.T) {
+func TestProfileSwitchScrubsAmbientEnv(t *testing.T) {
 	var gotAuth atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth.Store(r.Header.Get("Authorization"))
@@ -661,6 +692,14 @@ func testCompatProfileSwitchCloudIDAndEnv(t *testing.T) {
 
 	t.Setenv("ES_URL", "http://127.0.0.1:1")
 	t.Setenv("ES_API_KEY", "wrong:ambient")
+	t.Setenv("ES_INSECURE", "true")
+	t.Setenv("ES9S_INSECURE", "true")
+	t.Setenv("OPENSEARCH_INSECURE", "true")
+	t.Setenv("ES_CACERT", "/nonexistent/ambient-ca.pem")
+	t.Setenv("ES9S_CERT", "/nonexistent/ambient-cert.pem")
+	t.Setenv("ES9S_KEY", "/nonexistent/ambient-key.pem")
+	t.Setenv("AWS_PROFILE", "ambient-hijack-profile")
+	t.Setenv("ES9S_AWS_REGION", "eu-west-9")
 	t.Setenv("TARGET_PROF_KEY", "id1:secretKey1")
 
 	cloudPayload := base64.StdEncoding.EncodeToString([]byte("us-east-1.aws.found.io$abcd1234$efgh5678"))
@@ -701,13 +740,19 @@ func testCompatProfileSwitchCloudIDAndEnv(t *testing.T) {
 	if m.errMsg != "" || m.profileName != "env-srv" {
 		t.Fatalf("switchProfile(env-srv) failed: errMsg=%q", m.errMsg)
 	}
+	if m.client.Config().Insecure {
+		t.Fatal("ambient ES_INSECURE=true must not disable TLS verification on switched profile")
+	}
+	if m.client.Config().AWSProfile != "" || m.client.Config().AWSRegion != "" {
+		t.Fatalf("ambient AWS_PROFILE/ES9S_AWS_REGION must not leak into switched profile, got %+v", m.client.Config())
+	}
 	wantHeader := "ApiKey " + base64.StdEncoding.EncodeToString([]byte("id1:secretKey1"))
 	if got, _ := gotAuth.Load().(string); got != wantHeader {
 		t.Fatalf("Authorization header = %q, want %q (ambient ES_API_KEY/ES_URL must not hijack :ctx switch)", got, wantHeader)
 	}
 }
 
-func testCompatPPLFallbacksEmbeddedErrorsAndPartial(t *testing.T) {
+func TestPPLLegacyEndpointFallbacks(t *testing.T) {
 	var mode atomic.Int32 // 0 = fallback to /_ppl, 1 = HTTP-200 embedded error, 2 = partial shard failure
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -723,7 +768,7 @@ func testCompatPPLFallbacksEmbeddedErrorsAndPartial(t *testing.T) {
 				return
 			}
 		case 1:
-			// OpenSearch HTTP 200 with embedded error/status 400!
+			// OpenSearch HTTP 200 with embedded error and status 400.
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"error":{"reason":"Invalid Query","details":"line 1:8 mismatched input","type":"SyntaxCheckException"},"status":400}`))
 			return
@@ -753,14 +798,14 @@ func testCompatPPLFallbacksEmbeddedErrorsAndPartial(t *testing.T) {
 		t.Fatalf("expected fallback to /_ppl to succeed, tone=%v env=%q rows=%v", m.queryEnvelopeTone, m.queryEnvelope, m.queryPipeRows)
 	}
 
-	// Case 1: HTTP 200 with embedded error -> must render ToneFail, NOT green 0 rows!
+	// Case 1: HTTP 200 with embedded error renders ToneFail rather than green 0 rows.
 	mode.Store(1)
 	m = runModelCmd(t, m, m.runPipeWorkbenchCmd("source = bad"))
 	if m.queryEnvelopeTone != ToneFail || len(m.queryPipeCols) != 0 || !strings.Contains(strings.Join(m.queryOutput, "\n"), "mismatched input") {
 		t.Fatalf("expected HTTP-200 embedded PPL error to render as ToneFail, tone=%v env=%q out=%v", m.queryEnvelopeTone, m.queryEnvelope, m.queryOutput)
 	}
 
-	// Case 2: ES|QL is_partial:true & _shards.failed:1 -> must render ToneWarn!
+	// Case 2: ES|QL is_partial:true and _shards.failed:1 renders ToneWarn.
 	mode.Store(2)
 	m.info = &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"}
 	m = runModelCmd(t, m, m.runPipeWorkbenchCmd("FROM logs | STATS cnt = COUNT(*)"))
@@ -769,7 +814,7 @@ func testCompatPPLFallbacksEmbeddedErrorsAndPartial(t *testing.T) {
 	}
 }
 
-func testCompatAnalyzeDocAliasesDataStreamAndClosedIndex(t *testing.T) {
+func TestAnalyzeDocumentTargetGuard(t *testing.T) {
 	var lastPath atomic.Value
 	var lastSearchBody atomic.Value
 
@@ -818,39 +863,39 @@ func testCompatAnalyzeDocAliasesDataStreamAndClosedIndex(t *testing.T) {
 	}
 	m.aliases = []client.AliasInfo{
 		{Alias: "orders-all", Index: "orders-000001", IsWriteIndex: false},
-		{Alias: "orders-all", Index: "orders-000002", IsWriteIndex: true}, // closed!
+		{Alias: "orders-all", Index: "orders-000002", IsWriteIndex: true}, // closed
 		{Alias: "orders-all", Index: "orders-000003", IsWriteIndex: false},
 	}
 
-	// 1. :analyze on multi-index alias in m.aliases picks newest OPEN index (skipping closed write index).
+	// 1. :analyze on multi-index alias in m.aliases picks newest open index (skipping closed write index).
 	next, cmd := m.executeCommand("analyze orders-all hello")
 	m = runModelCmd(t, next.(Model), cmd)
 	if got, _ := lastPath.Load().(string); got != "/orders-000003/_analyze" {
 		t.Fatalf("expected multi-index alias :analyze to resolve to open orders-000003, got %q", got)
 	}
 
-	// 2. :analyze on data stream resolves HTTP 400 via CatIndices to open .ds-logs-stream-000002!
+	// 2. :analyze on data stream resolves HTTP 400 via CatIndices to open .ds-logs-stream-000002.
 	next, cmd = m.executeCommand("analyze logs-stream hello")
 	m = runModelCmd(t, next.(Model), cmd)
 	if got, _ := lastPath.Load().(string); got != "/.ds-logs-stream-000002/_analyze" {
 		t.Fatalf("expected data stream :analyze fallback to /.ds-logs-stream-000002/_analyze, got %q", got)
 	}
 
-	// 3. :doc with slash ID ("acct/42/item") goes straight to _search ids query (size: 10)!
+	// 3. :doc with slash ID ("acct/42/item") goes straight to _search ids query (size: 10).
 	next, cmd = m.executeCommand("doc logs-alias acct/42/item")
 	m = runModelCmd(t, next.(Model), cmd)
 	if body, _ := lastSearchBody.Load().(string); !strings.Contains(body, `"acct/42/item"`) || !strings.Contains(body, `"size":10`) {
 		t.Fatalf("expected slash docID to use _search ids size:10, got body=%q", body)
 	}
 
-	// 4. :doc returning 404 where _search fallback finds 0 hits keeps the HTTP 404 result!
+	// 4. :doc returning 404 where _search fallback finds 0 hits keeps the HTTP 404 result.
 	next, cmd = m.executeCommand("doc logs-alias missing-doc")
 	m = runModelCmd(t, next.(Model), cmd)
 	if !strings.Contains(m.inspectorTitle, "HTTP 404") || !strings.Contains(m.inspectorRawJSON, `"found": false`) {
 		t.Fatalf("expected 0-hit 404 fallback to preserve HTTP 404 response, title=%q json=%q", m.inspectorTitle, m.inspectorRawJSON)
 	}
 
-	// 5. handleDetailResult on index_closed_exception clears stale inspectorRawJSON and shows friendly message!
+	// 5. handleDetailResult on index_closed_exception clears stale inspectorRawJSON and shows friendly message.
 	m.inspectorCacheKey = "0:docs:closed-idx"
 	m.inspectorTitle = "Sample Docs · previous-open-idx"
 	m.inspectorLines = []string{"STALE_SECRET_DOC_CONTENT"}
@@ -867,16 +912,16 @@ func testCompatAnalyzeDocAliasesDataStreamAndClosedIndex(t *testing.T) {
 	}
 }
 
-func testCompatServerlessPollingLifecycleThrottleAndNodeRoles(t *testing.T) {
-	// 1. Verify isDataNodeRole gating.
+func TestServerlessDegradedPolling(t *testing.T) {
+	// 1. Verify doctor.IsDataCapableRole gating.
 	for _, nonData := range []string{"-", "m", "mi", "i", "master", "cluster_manager", "ingest", "coordinating", "coordinating_only", "ml"} {
-		if isDataNodeRole(nonData) {
-			t.Fatalf("isDataNodeRole(%q) = true, want false", nonData)
+		if doctor.IsDataCapableRole(nonData) {
+			t.Fatalf("doctor.IsDataCapableRole(%q) = true, want false", nonData)
 		}
 	}
 	for _, dataRole := range []string{"d", "dh", "w", "c", "f", "s", "cdfhilmrstw", "data", "data_hot", "master,data_warm", "search"} {
-		if !isDataNodeRole(dataRole) {
-			t.Fatalf("isDataNodeRole(%q) = false, want true", dataRole)
+		if !doctor.IsDataCapableRole(dataRole) {
+			t.Fatalf("doctor.IsDataCapableRole(%q) = false, want true", dataRole)
 		}
 	}
 
@@ -967,7 +1012,7 @@ func testCompatServerlessPollingLifecycleThrottleAndNodeRoles(t *testing.T) {
 	}
 }
 
-func testCompatModernSchemaBadgesAndSemanticInsert(t *testing.T) {
+func TestVectorAndSemanticSchemaBadges(t *testing.T) {
 	cases := []struct {
 		field render.FieldMapping
 		want  string

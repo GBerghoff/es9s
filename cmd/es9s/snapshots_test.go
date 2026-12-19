@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GBerghoff/es9s/internal/exitcode"
@@ -192,6 +193,7 @@ func TestCLISnapshotsEmptyClusterEmitsEmptyArrays(t *testing.T) {
 func TestCLISnapshotsEnrichedDetailSLMUncoveredAndCompactJSON(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 
+	var catIndicesCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -206,6 +208,7 @@ func TestCLISnapshotsEnrichedDetailSLMUncoveredAndCompactJSON(t *testing.T) {
 		case "/_slm/policy":
 			_, _ = w.Write([]byte(`{}`))
 		case "/_cat/indices":
+			catIndicesCalls.Add(1)
 			_, _ = w.Write([]byte(`[{"health":"green","status":"open","index":"orders","pri":"1","rep":"0"},{"health":"green","status":"open","index":"billing","pri":"1","rep":"0"},{"health":"red","status":"open","index":"analytics","pri":"1","rep":"0"}]`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -213,6 +216,17 @@ func TestCLISnapshotsEnrichedDetailSLMUncoveredAndCompactJSON(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+
+	// Scoped repo or --failed must skip /_cat/indices completely.
+	if _, _, code := runSnapshotsCLI(cfgPath, false, "snapshots", "dr-repo", "--url", srv.URL); code != exitcode.OK {
+		t.Fatalf("snapshots dr-repo failed: code=%d", code)
+	}
+	if _, _, code := runSnapshotsCLI(cfgPath, false, "snapshots", "--failed", "--url", srv.URL); code != exitcode.OK {
+		t.Fatalf("snapshots --failed failed: code=%d", code)
+	}
+	if got := catIndicesCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 /_cat/indices calls for scoped repo or --failed, got %d", got)
+	}
 
 	compactOut, errOut, code := runSnapshotsCLI(cfgPath, false, "snapshots", "--url", srv.URL, "--json", "-c")
 	if code != exitcode.OK || errOut != "" {

@@ -52,6 +52,7 @@ var safePostTargetOps = map[string]bool{
 
 var safePostThreeClusterEndpoints = map[string]bool{
 	"_cluster/allocation/explain": true,
+	"_ingest/pipeline/_simulate":  true,
 	"_plugins/_sql/_explain":      true,
 	"_plugins/_ppl/_explain":      true,
 	"_opendistro/_sql/_explain":   true,
@@ -144,7 +145,7 @@ func isSafeReadOnlyQuery(rawQuery string) bool {
 			return false
 		}
 		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "scroll", "_method":
+		case "scroll", "_method", "sql", "keep_alive":
 			return false
 		}
 	}
@@ -188,8 +189,33 @@ func isDateMathTarget(unesc string) bool {
 		if strings.Contains(part, "..") {
 			return false
 		}
+		if !hasSlashesOnlyInsideBraces(part) {
+			return false
+		}
 	}
 	return true
+}
+
+func hasSlashesOnlyInsideBraces(part string) bool {
+	depth := 0
+	sawBraces := false
+	for i := 0; i < len(part); i++ {
+		switch part[i] {
+		case '{':
+			depth++
+			sawBraces = true
+		case '}':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		case '/':
+			if depth <= 0 {
+				return false
+			}
+		}
+	}
+	return sawBraces && depth == 0
 }
 
 func isSafeGetSegments(segs []string) bool {
@@ -238,6 +264,9 @@ func isSafePostSegments(segs []string) bool {
 		if (prefix3 == "_plugins/_ism/explain" || prefix3 == "_opendistro/_ism/explain") && validTarget(segs[3]) {
 			return true
 		}
+		if segs[0] == "_ingest" && segs[1] == "pipeline" && segs[2] != "" && !strings.HasPrefix(segs[2], "_") && segs[3] == "_simulate" {
+			return true
+		}
 		return validTarget(segs[0]) && segs[1] != "" && segs[2] != "" && segs[3] == "_explain"
 	default:
 		return false
@@ -259,40 +288,75 @@ func CheckWriteGuard(method, rawPath string, allowWrite bool) error {
 	)
 }
 
-// CheckWriteGuardWithBody enforces CheckWriteGuard and additionally inspects
-// SQL execution POST payloads (`/_sql`, `/_plugins/_sql`, `/_opendistro/_sql`)
-// to block mutating SQL statements (such as OpenSearch `DELETE FROM ...`) when allowWrite is false.
+// CheckWriteGuardWithBody enforces CheckWriteGuard and additionally rejects
+// non-empty bodies on GET/HEAD/OPTIONS, async-search persistence keys on POST /_query,
+// and mutating SQL statements on SQL execution endpoints when allowWrite is false.
 func CheckWriteGuardWithBody(method, rawPath string, body []byte, allowWrite bool) error {
 	if err := CheckWriteGuard(method, rawPath, allowWrite); err != nil {
 		return err
 	}
-	if allowWrite || !strings.EqualFold(strings.TrimSpace(method), "POST") {
+	if allowWrite {
 		return nil
 	}
-	if !isSQLExecEndpoint(rawPath) {
+
+	m := strings.ToUpper(strings.TrimSpace(method))
+	switch m {
+	case "GET", "HEAD", "OPTIONS":
+		if len(bytes.TrimSpace(body)) > 0 {
+			safeM := redact.SanitizeInline(m)
+			safePath := redact.SanitizeInline(redact.URL(rawPath))
+			return exitcode.New(
+				exitcode.BadRequest,
+				fmt.Sprintf("read-only mode blocked non-empty request body on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
+				nil,
+			)
+		}
+		return nil
+	case "POST":
+	default:
+		return nil
+	}
+
+	segs, ok := parsePathOnlySegments(rawPath)
+	if !ok {
+		return nil
+	}
+	if len(segs) == 1 && segs[0] == "_query" {
+		if !isSafeReadOnlyESQLQueryBody(body) {
+			safeM := redact.SanitizeInline(m)
+			safePath := redact.SanitizeInline(redact.URL(rawPath))
+			return exitcode.New(
+				exitcode.BadRequest,
+				fmt.Sprintf("read-only mode blocked async persistence parameters on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
+				nil,
+			)
+		}
+		return nil
+	}
+	if !isSQLExecSegments(segs) {
 		return nil
 	}
 	if isSafeReadOnlySQLBody(body) {
 		return nil
 	}
-	m := redact.SanitizeInline(strings.ToUpper(strings.TrimSpace(method)))
+	safeM := redact.SanitizeInline(m)
 	safePath := redact.SanitizeInline(redact.URL(rawPath))
 	return exitcode.New(
 		exitcode.BadRequest,
-		fmt.Sprintf("read-only mode blocked mutating SQL query on %s %s (pass --allow-write to allow mutations)", m, safePath),
+		fmt.Sprintf("read-only mode blocked mutating SQL query on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
 		nil,
 	)
 }
 
-func isSQLExecEndpoint(rawPath string) bool {
+func parsePathOnlySegments(rawPath string) ([]string, bool) {
 	p := strings.TrimSpace(rawPath)
 	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
 		p = p[:qIdx]
 	}
-	segs, ok := parseAndValidateSegments(p)
-	if !ok {
-		return false
-	}
+	return parseAndValidateSegments(p)
+}
+
+func isSQLExecSegments(segs []string) bool {
 	switch len(segs) {
 	case 1:
 		return segs[0] == "_sql"
@@ -302,6 +366,51 @@ func isSQLExecEndpoint(rawPath string) bool {
 	default:
 		return false
 	}
+}
+
+func isSafeReadOnlyESQLQueryBody(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if trimmed[0] != '{' {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return false
+	}
+	for dec.More() {
+		kTok, kerr := dec.Token()
+		if kerr != nil {
+			return false
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return false
+		}
+		var rawVal json.RawMessage
+		if verr := dec.Decode(&rawVal); verr != nil {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "keep_on_completion", "wait_for_completion_timeout", "keep_alive":
+			return false
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return false
+	}
+	_, err = dec.Token()
+	return err == io.EOF
 }
 
 func isSafeReadOnlySQLBody(body []byte) bool {
@@ -364,6 +473,22 @@ func isSafeReadOnlySQLBody(body []byte) bool {
 	return queryKeys == 1 || (queryKeys == 0 && hasCursor)
 }
 
+var forbiddenSQLKeywords = map[string]bool{
+	"ALTER":    true,
+	"ANALYZE":  true,
+	"CREATE":   true,
+	"DELETE":   true,
+	"DROP":     true,
+	"GRANT":    true,
+	"INSERT":   true,
+	"INTO":     true,
+	"MERGE":    true,
+	"REPLACE":  true,
+	"REVOKE":   true,
+	"TRUNCATE": true,
+	"UPDATE":   true,
+}
+
 func isReadOnlySQLQuery(sql string) bool {
 	pos, ok := skipSQLTrivia(sql, 0, true)
 	if !ok || pos >= len(sql) || !isASCIIAlpha(sql[pos]) {
@@ -378,7 +503,7 @@ func isReadOnlySQLQuery(sql string) bool {
 	default:
 		return false
 	}
-	return isSingleSQLStatement(sql, end)
+	return isSingleReadOnlySQLStatement(sql, end)
 }
 
 func skipSQLTrivia(s string, i int, allowOpenParen bool) (int, bool) {
@@ -412,7 +537,7 @@ func skipSQLTrivia(s string, i int, allowOpenParen bool) (int, bool) {
 	return i, true
 }
 
-func isSingleSQLStatement(s string, i int) bool {
+func isSingleReadOnlySQLStatement(s string, i int) bool {
 	for i < len(s) {
 		next, ok := skipSQLTrivia(s, i, false)
 		if !ok {
@@ -429,6 +554,8 @@ func isSingleSQLStatement(s string, i int) bool {
 				return false
 			}
 			i = endQuote
+		case '#':
+			return false
 		case ';':
 			for i < len(s) && s[i] == ';' {
 				rest, rok := skipSQLTrivia(s, i+1, false)
@@ -439,6 +566,17 @@ func isSingleSQLStatement(s string, i int) bool {
 			}
 			return i >= len(s)
 		default:
+			if isSQLIdentByte(s[i]) {
+				start := i
+				i++
+				for i < len(s) && isSQLIdentByte(s[i]) {
+					i++
+				}
+				if forbiddenSQLKeywords[strings.ToUpper(s[start:i])] {
+					return false
+				}
+				continue
+			}
 			i++
 		}
 	}
@@ -450,6 +588,9 @@ func skipSQLQuoted(s string, start int) (int, bool) {
 	i := start + 1
 	for i < len(s) {
 		if s[i] == '\\' && quote != '`' {
+			if i+1 >= len(s) {
+				return 0, false
+			}
 			i += 2
 			continue
 		}

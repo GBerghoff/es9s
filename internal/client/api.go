@@ -334,6 +334,26 @@ func decodeCatShards(body []byte) ([]ShardInfo, error) {
 	return out, nil
 }
 
+func catShardsRoutingPath(pattern string) string {
+	reqPath := "/_cat/shards"
+	escaped := escapeIndexPattern(pattern)
+	if escaped != "" {
+		reqPath += "/" + escaped
+	}
+	reqPath += "?format=json&h=index,shard,prirep,state,node,unassigned.reason"
+	return reqPath
+}
+
+// CatShardsRouting queries `/_cat/shards` with routing-only columns so shard placement
+// is read from cluster state without scattering stats requests across data nodes.
+func (c *Client) CatShardsRouting(ctx context.Context, pattern string) ([]ShardInfo, error) {
+	_, body, err := c.Do(ctx, "GET", catShardsRoutingPath(pattern), nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeCatShards(body)
+}
+
 // CatShards queries `/_cat/shards` optionally scoped to an index pattern.
 func (c *Client) CatShards(ctx context.Context, index string) ([]ShardInfo, error) {
 	_, body, err := c.Do(ctx, "GET", catShardsPath(index, false), nil)
@@ -604,30 +624,32 @@ func (c *Client) AllocationExplain(ctx context.Context, req *ExplainRequest) (*A
 	return &exp, nil
 }
 
-func needsExpandWildcardsAll(trimmed string) bool {
-	if strings.HasPrefix(trimmed, ".") || strings.Contains(trimmed, "*") || strings.Contains(trimmed, ",.") {
-		return true
-	}
-	for _, part := range strings.Split(trimmed, ",") {
-		if strings.HasPrefix(strings.TrimSpace(part), ".") {
-			return true
-		}
-	}
-	return false
-}
-
-// IndexMappings returns the decoded `/<index>/_mapping` response.
-func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]any, error) {
+func (c *Client) fetchIndexMetadataJSON(ctx context.Context, index, endpointSuffix string) ([]byte, error) {
 	trimmed := strings.TrimSpace(index)
 	escaped := escapeIndexPattern(trimmed)
 	if escaped == "" {
 		return nil, exitcode.New(exitcode.BadRequest, "index name or pattern is required", nil)
 	}
-	reqPath := "/" + escaped + "/_mapping"
-	if needsExpandWildcardsAll(trimmed) {
-		reqPath += "?expand_wildcards=all"
+	basePath := "/" + escaped + "/" + endpointSuffix
+	if hasDotOrDataStreamTarget(trimmed) {
+		_, body, err := c.Do(ctx, "GET", basePath+"?expand_wildcards=all", nil)
+		return body, err
 	}
-	_, body, err := c.Do(ctx, "GET", reqPath, nil)
+	if strings.Contains(trimmed, "*") {
+		_, body, err := c.Do(ctx, "GET", basePath+"?expand_wildcards=open", nil)
+		if err != nil || !isEmptyJSONPayload(body) {
+			return body, err
+		}
+		_, body, err = c.Do(ctx, "GET", basePath+"?expand_wildcards=open,closed", nil)
+		return body, err
+	}
+	_, body, err := c.Do(ctx, "GET", basePath, nil)
+	return body, err
+}
+
+// IndexMappings returns the decoded `/<index>/_mapping` response.
+func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]any, error) {
+	body, err := c.fetchIndexMetadataJSON(ctx, index, "_mapping")
 	if err != nil {
 		return nil, err
 	}
@@ -638,26 +660,143 @@ func (c *Client) IndexMappings(ctx context.Context, index string) (map[string]an
 	return out, nil
 }
 
-// IndexSettings returns the decoded `/<index>/_settings` response.
+// IndexSettings returns the decoded `/<index>/_settings` response with sensitive settings scrubbed.
 func (c *Client) IndexSettings(ctx context.Context, index string) (map[string]any, error) {
-	trimmed := strings.TrimSpace(index)
-	escaped := escapeIndexPattern(trimmed)
-	if escaped == "" {
-		return nil, exitcode.New(exitcode.BadRequest, "index name or pattern is required", nil)
-	}
-	reqPath := "/" + escaped + "/_settings"
-	if needsExpandWildcardsAll(trimmed) {
-		reqPath += "?expand_wildcards=all"
-	}
-	_, body, err := c.Do(ctx, "GET", reqPath, nil)
+	body, err := c.fetchIndexMetadataJSON(ctx, index, "_settings")
 	if err != nil {
 		return nil, err
 	}
+	body = redact.ScrubSensitiveJSON(body)
 	var out map[string]any
 	if err := unmarshalJSONUseNumber(body, &out); err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, "decode index settings", err)
 	}
 	return out, nil
+}
+
+// IndexAliases queries `/<target>/_alias?expand_wildcards=open,closed&ignore_unavailable=true`
+// for exact target-scoped alias bindings.
+func (c *Client) IndexAliases(ctx context.Context, target string) ([]AliasInfo, error) {
+	escaped := escapeIndexPattern(target)
+	if escaped == "" {
+		return nil, exitcode.New(exitcode.BadRequest, "index or alias target is required", nil)
+	}
+	reqPath := "/" + escaped + "/_alias?expand_wildcards=open,closed&ignore_unavailable=true"
+	_, body, err := c.Do(ctx, "GET", reqPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	if isEmptyJSONPayload(body) {
+		return []AliasInfo{}, nil
+	}
+
+	var raw map[string]struct {
+		Aliases map[string]struct {
+			IsWriteIndex  *bool           `json:"is_write_index"`
+			Filter        json.RawMessage `json:"filter"`
+			IndexRouting  FlexString      `json:"index_routing"`
+			SearchRouting FlexString      `json:"search_routing"`
+			Routing       FlexString      `json:"routing"`
+		} `json:"aliases"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, exitcode.New(exitcode.BadRequest, "decode _alias response", err)
+	}
+
+	out := make([]AliasInfo, 0, len(raw))
+	for idxName, entry := range raw {
+		cleanIdx := strings.TrimSpace(idxName)
+		for aliasName, meta := range entry.Aliases {
+			cleanAlias := strings.TrimSpace(aliasName)
+			if cleanAlias == "" {
+				continue
+			}
+			trimmedFilter := bytes.TrimSpace(meta.Filter)
+			hasFilter := len(trimmedFilter) > 0 &&
+				!bytes.Equal(trimmedFilter, []byte("null")) &&
+				!bytes.Equal(trimmedFilter, []byte("{}"))
+			routingIdx := strings.TrimSpace(string(meta.IndexRouting))
+			if routingIdx == "" {
+				routingIdx = strings.TrimSpace(string(meta.Routing))
+			}
+			routingSearch := strings.TrimSpace(string(meta.SearchRouting))
+			if routingSearch == "" {
+				routingSearch = strings.TrimSpace(string(meta.Routing))
+			}
+			out = append(out, AliasInfo{
+				Alias:         cleanAlias,
+				Index:         cleanIdx,
+				IsWriteIndex:  meta.IsWriteIndex != nil && *meta.IsWriteIndex,
+				HasFilter:     hasFilter,
+				RoutingIndex:  routingIdx,
+				RoutingSearch: routingSearch,
+			})
+		}
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Alias != out[j].Alias {
+			return out[i].Alias < out[j].Alias
+		}
+		return out[i].Index < out[j].Index
+	})
+	return out, nil
+}
+
+// ExecutePPL executes a read-only Piped Processing Language query across OpenSearch
+// (`/_plugins/_ppl`, `/_opendistro/_ppl`) and generic `/_ppl` endpoints.
+func (c *Client) ExecutePPL(ctx context.Context, query string) ([]byte, error) {
+	if strings.TrimSpace(query) == "" {
+		return nil, exitcode.New(exitcode.BadRequest, "PPL query is required", nil)
+	}
+	payload, err := json.Marshal(struct {
+		Query string `json:"query"`
+	}{Query: query})
+	if err != nil {
+		return nil, exitcode.New(exitcode.BadRequest, "encode PPL query body", err)
+	}
+
+	endpoints := []string{"/_plugins/_ppl", "/_opendistro/_ppl", "/_ppl"}
+	var lastStatus int
+	var lastBody []byte
+	var lastPath string
+	for i, ep := range endpoints {
+		status, _, respBytes, _, reqErr := c.doHTTP(ctx, "POST", ep, payload)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		if status >= 200 && status < 300 {
+			return respBytes, nil
+		}
+		lastStatus, lastBody, lastPath = status, respBytes, ep
+		if i < len(endpoints)-1 && isMissingPPLEndpoint(status, respBytes) {
+			continue
+		}
+		return nil, c.mapHTTPError(status, respBytes, ep)
+	}
+	return nil, c.mapHTTPError(lastStatus, lastBody, lastPath)
+}
+
+func isMissingPPLEndpoint(status int, body []byte) bool {
+	switch status {
+	case http.StatusMethodNotAllowed, http.StatusGone, http.StatusNotImplemented:
+		return true
+	case http.StatusNotFound:
+		lower := strings.ToLower(string(body))
+		if strings.Contains(lower, "index_not_found") || strings.Contains(lower, "nosuchindex") || strings.Contains(lower, "no such index") {
+			return false
+		}
+		return true
+	case http.StatusBadRequest:
+		lower := strings.ToLower(string(body))
+		return strings.Contains(lower, "no handler found") ||
+			strings.Contains(lower, "invalid_index_name_exception") ||
+			strings.Contains(lower, "[_plugins]") ||
+			strings.Contains(lower, "[_opendistro]") ||
+			strings.Contains(lower, "[_ppl]")
+	default:
+		return false
+	}
 }
 
 // SearchOptions configures optional overrides for Client.SearchWithOptions.
@@ -933,7 +1072,9 @@ func (c *Client) RawRequest(ctx context.Context, method, reqPath string, body []
 		return nil, err
 	}
 	safeRespBody := respBytes
-	if status >= 300 && len(respBytes) > 0 {
+	if status >= 200 && status < 300 && len(respBytes) > 0 && isSensitiveAdminMetadataPath(p) {
+		safeRespBody = redact.ScrubSensitiveJSON(respBytes)
+	} else if status >= 300 && len(respBytes) > 0 {
 		safeRespBody = []byte(c.scrub(string(respBytes)))
 	}
 	res := &RawResponse{
@@ -948,6 +1089,44 @@ func (c *Client) RawRequest(ctx context.Context, method, reqPath string, body []
 		return res, err
 	}
 	return res, nil
+}
+
+func isSensitiveAdminMetadataPath(rawPath string) bool {
+	p := strings.TrimSpace(rawPath)
+	if fIdx := strings.IndexByte(p, '#'); fIdx >= 0 {
+		p = p[:fIdx]
+	}
+	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
+		p = p[:qIdx]
+	}
+	parts := strings.Split(p, "/")
+	segs := make([]string, 0, len(parts))
+	for _, rawSeg := range parts {
+		if rawSeg == "" {
+			continue
+		}
+		unesc, err := url.PathUnescape(rawSeg)
+		if err != nil {
+			unesc = rawSeg
+		}
+		segs = append(segs, strings.ToLower(strings.TrimSpace(unesc)))
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(segs[0], "_snapshot"),
+		strings.HasPrefix(segs[0], "_nodes"),
+		strings.HasPrefix(segs[0], "_security"),
+		strings.HasPrefix(segs[0], "_watcher"):
+		return true
+	case segs[0] == "_cluster" && len(segs) >= 2 && strings.HasPrefix(segs[1], "settings"):
+		return true
+	case (segs[0] == "_plugins" || segs[0] == "_opendistro") && len(segs) >= 2 && strings.HasPrefix(segs[1], "_security"):
+		return true
+	default:
+		return false
+	}
 }
 
 // CatAliases queries `/_cat/aliases` and optionally filters by glob or substring pattern

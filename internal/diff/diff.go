@@ -131,15 +131,15 @@ type Report struct {
 
 // FieldMapping represents one flattened field extracted from a raw _mapping response.
 type FieldMapping struct {
-	Path           string
-	Type           string
-	Subfields      []string
-	NestedParent   string
-	Meta           string
-	Analyzer       string
-	SearchAnalyzer string
-	Normalizer     string
-	Similarity     string
+	Path           string   `json:"path"`
+	Type           string   `json:"type"`
+	Subfields      []string `json:"subfields,omitempty"`
+	NestedParent   string   `json:"-"`
+	Meta           string   `json:"meta,omitempty"`
+	Analyzer       string   `json:"-"`
+	SearchAnalyzer string   `json:"-"`
+	Normalizer     string   `json:"-"`
+	Similarity     string   `json:"-"`
 }
 
 // SideInput carries CLI target arguments and side-specific flags for resolution.
@@ -379,7 +379,10 @@ func maskCrossOriginEnv(env func(string) string, scrubAuth bool, keep map[string
 				"ES9S_BEARER_TOKEN", "ES_BEARER_TOKEN", "ELASTICSEARCH_BEARER_TOKEN", "OPENSEARCH_BEARER_TOKEN",
 				"ES9S_AWS_SIGV4",
 				"ES9S_AWS_PROFILE", "AWS_PROFILE",
-				"ES9S_CERT", "ES9S_KEY":
+				"ES9S_AWS_REGION", "ES9S_AWS_SERVICE",
+				"ES9S_CERT", "ES9S_KEY",
+				"ES9S_CACERT", "ES_CACERT", "ELASTICSEARCH_CACERT", "OPENSEARCH_CACERT",
+				"ES9S_INSECURE", "ES_INSECURE", "ELASTICSEARCH_INSECURE", "OPENSEARCH_INSECURE":
 				return ""
 			}
 		}
@@ -600,10 +603,25 @@ func Compare(ctx context.Context, left, right Target, opts Options) (*Report, er
 	if rightLabel == "" {
 		rightLabel = defaultSingleLabel(right.Profile, right.Index)
 	}
+	if len(leftMappings) == 0 && len(leftSettings) == 0 {
+		return nil, noIndicesMatchedErr(left.Index, leftLabel)
+	}
+	if len(rightMappings) == 0 && len(rightSettings) == 0 {
+		return nil, noIndicesMatchedErr(right.Index, rightLabel)
+	}
 
 	leftSummary := TargetSummary{Label: leftLabel, Profile: left.Profile, Index: left.Index}
 	rightSummary := TargetSummary{Label: rightLabel, Profile: right.Profile, Index: right.Index}
 	return CompareRaw(leftSummary, rightSummary, leftMappings, leftSettings, rightMappings, rightSettings, opts), nil
+}
+
+func noIndicesMatchedErr(indexTarget, label string) error {
+	cleanIdx := redact.SanitizeInline(strings.TrimSpace(indexTarget))
+	cleanLabel := redact.SanitizeInline(strings.TrimSpace(label))
+	if cleanLabel != "" && cleanLabel != cleanIdx {
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("no indices matched %q (%s)", cleanIdx, cleanLabel), nil)
+	}
+	return exitcode.New(exitcode.BadRequest, fmt.Sprintf("no indices matched %q", cleanIdx), nil)
 }
 
 func wrapCCSHintError(t Target, err error) error {
@@ -900,7 +918,7 @@ func extractMappingMeta(rawTyp string, def map[string]any) (meta, analyzer, sear
 
 func appendTypeSpecificMeta(parts []string, rawTyp string, def map[string]any) []string {
 	switch rawTyp {
-	case "date":
+	case "date", "date_nanos":
 		if fmtStr := cleanMappingStr(def["format"]); fmtStr != "" {
 			parts = append(parts, fmtStr)
 		}
@@ -1050,51 +1068,158 @@ func formatCopyToMeta(v any) string {
 	}
 }
 
+type rootMappingOptions struct {
+	dynamicMode      string
+	sourceDesc       string
+	routingDesc      string
+	dateDetection    string
+	numericDetection string
+	dynamicDateFmts  string
+	dynamicTemplates map[string]dynamicTemplateSpec
+}
+
+type dynamicTemplateSpec struct {
+	targetType string
+	canonical  string
+}
+
 func diffRootMappingOptionsWithUnchanged(leftRaw, rightRaw map[string]any) ([]FieldDiff, string) {
-	lDyn, lSrc, lRout := extractRootMappingOptions(leftRaw)
-	rDyn, rSrc, rRout := extractRootMappingOptions(rightRaw)
+	lOpt := extractAllRootMappingOptions(leftRaw)
+	rOpt := extractAllRootMappingOptions(rightRaw)
 
 	var out []FieldDiff
 	var same []string
-	if lDyn != rDyn {
+	if lOpt.dynamicMode != rOpt.dynamicMode {
 		out = append(out, FieldDiff{
 			Path:      "_dynamic",
 			Kind:      MappingTypeMismatch,
 			Severity:  SeverityBreaking,
-			LeftType:  lDyn,
-			RightType: rDyn,
-			Detail:    fmt.Sprintf("root dynamic mapping %s -> %s", lDyn, rDyn),
+			LeftType:  lOpt.dynamicMode,
+			RightType: rOpt.dynamicMode,
+			Detail:    fmt.Sprintf("root dynamic mapping %s -> %s", lOpt.dynamicMode, rOpt.dynamicMode),
 		})
 	} else {
-		same = append(same, "_dynamic="+lDyn)
+		same = append(same, "_dynamic="+lOpt.dynamicMode)
 	}
-	if lSrc != rSrc {
+	if lOpt.sourceDesc != rOpt.sourceDesc {
 		sev := SeverityWarning
-		if strings.Contains(lSrc, "disabled") || strings.Contains(rSrc, "disabled") {
+		if strings.Contains(lOpt.sourceDesc, "disabled") || strings.Contains(rOpt.sourceDesc, "disabled") {
 			sev = SeverityBreaking
 		}
 		out = append(out, FieldDiff{
 			Path:      "_source",
 			Kind:      MappingMetaChanged,
 			Severity:  sev,
-			LeftMeta:  lSrc,
-			RightMeta: rSrc,
-			Detail:    fmt.Sprintf("_source %s -> %s", lSrc, rSrc),
+			LeftMeta:  lOpt.sourceDesc,
+			RightMeta: rOpt.sourceDesc,
+			Detail:    fmt.Sprintf("_source %s -> %s", lOpt.sourceDesc, rOpt.sourceDesc),
 		})
 	} else {
-		same = append(same, "_source="+lSrc)
+		same = append(same, "_source="+lOpt.sourceDesc)
 	}
-	if lRout != rRout {
+	if lOpt.routingDesc != rOpt.routingDesc {
 		out = append(out, FieldDiff{
 			Path:      "_routing",
 			Kind:      MappingTypeMismatch,
 			Severity:  SeverityBreaking,
-			LeftType:  lRout,
-			RightType: rRout,
-			Detail:    fmt.Sprintf("_routing %s -> %s", lRout, rRout),
+			LeftType:  lOpt.routingDesc,
+			RightType: rOpt.routingDesc,
+			Detail:    fmt.Sprintf("_routing %s -> %s", lOpt.routingDesc, rOpt.routingDesc),
 		})
 	}
+	if lOpt.dateDetection != rOpt.dateDetection {
+		out = append(out, FieldDiff{
+			Path:      "_date_detection",
+			Kind:      MappingMetaChanged,
+			Severity:  SeverityWarning,
+			LeftMeta:  lOpt.dateDetection,
+			RightMeta: rOpt.dateDetection,
+			Detail:    fmt.Sprintf("date_detection %s -> %s", lOpt.dateDetection, rOpt.dateDetection),
+		})
+	}
+	if lOpt.numericDetection != rOpt.numericDetection {
+		out = append(out, FieldDiff{
+			Path:      "_numeric_detection",
+			Kind:      MappingMetaChanged,
+			Severity:  SeverityWarning,
+			LeftMeta:  lOpt.numericDetection,
+			RightMeta: rOpt.numericDetection,
+			Detail:    fmt.Sprintf("numeric_detection %s -> %s", lOpt.numericDetection, rOpt.numericDetection),
+		})
+	}
+	if lOpt.dynamicDateFmts != rOpt.dynamicDateFmts {
+		out = append(out, FieldDiff{
+			Path:      "_dynamic_date_formats",
+			Kind:      MappingMetaChanged,
+			Severity:  SeverityWarning,
+			LeftMeta:  lOpt.dynamicDateFmts,
+			RightMeta: rOpt.dynamicDateFmts,
+			Detail:    fmt.Sprintf("dynamic_date_formats %s -> %s", lOpt.dynamicDateFmts, rOpt.dynamicDateFmts),
+		})
+	}
+	out = append(out, diffDynamicTemplates(lOpt.dynamicTemplates, rOpt.dynamicTemplates)...)
 	return out, strings.Join(same, ", ")
+}
+
+func diffDynamicTemplates(leftDT, rightDT map[string]dynamicTemplateSpec) []FieldDiff {
+	if len(leftDT) == 0 && len(rightDT) == 0 {
+		return nil
+	}
+	names := make(map[string]bool, len(leftDT)+len(rightDT))
+	for k := range leftDT {
+		names[k] = true
+	}
+	for k := range rightDT {
+		names[k] = true
+	}
+	sortedNames := sortedBoolMapKeys(names)
+	var out []FieldDiff
+	for _, name := range sortedNames {
+		lSpec, inL := leftDT[name]
+		rSpec, inR := rightDT[name]
+		path := "_dynamic_template." + name
+		switch {
+		case inL && !inR:
+			out = append(out, FieldDiff{
+				Path:     path,
+				Kind:     MappingRemoved,
+				Severity: SeverityWarning,
+				LeftType: lSpec.targetType,
+				LeftMeta: lSpec.canonical,
+				Detail:   fmt.Sprintf("dynamic_template %q removed", name),
+			})
+		case !inL && inR:
+			out = append(out, FieldDiff{
+				Path:      path,
+				Kind:      MappingAdded,
+				Severity:  SeverityInfo,
+				RightType: rSpec.targetType,
+				RightMeta: rSpec.canonical,
+				Detail:    fmt.Sprintf("dynamic_template %q added", name),
+			})
+		default:
+			if lSpec.canonical == rSpec.canonical {
+				continue
+			}
+			kind := MappingMetaChanged
+			sev := SeverityWarning
+			if lSpec.targetType != rSpec.targetType {
+				kind = MappingTypeMismatch
+				sev = SeverityBreaking
+			}
+			out = append(out, FieldDiff{
+				Path:      path,
+				Kind:      kind,
+				Severity:  sev,
+				LeftType:  lSpec.targetType,
+				RightType: rSpec.targetType,
+				LeftMeta:  lSpec.canonical,
+				RightMeta: rSpec.canonical,
+				Detail:    fmt.Sprintf("dynamic_template %q %s -> %s", name, lSpec.canonical, rSpec.canonical),
+			})
+		}
+	}
+	return out
 }
 
 // DescribeRootMappingOptions returns a compact "dynamic=<mode> · _source=<desc>" summary for inspect.
@@ -1152,8 +1277,16 @@ func collectUnchangedSettings(left, right map[string]string) []string {
 }
 
 func extractRootMappingOptions(raw map[string]any) (dynamicMode, sourceDesc, routingDesc string) {
+	opt := extractAllRootMappingOptions(raw)
+	return opt.dynamicMode, opt.sourceDesc, opt.routingDesc
+}
+
+func extractAllRootMappingOptions(raw map[string]any) rootMappingOptions {
 	idxNames := sortedStringKeys(raw)
-	var dyns, srcs, routs []string
+	var dyns, srcs, routs, dateDets, numDets, dateFmts []string
+	dtTypesByName := make(map[string][]string)
+	dtCanonByName := make(map[string][]string)
+
 	for _, idxName := range idxNames {
 		idxMap, ok := raw[idxName].(map[string]any)
 		if !ok {
@@ -1167,14 +1300,39 @@ func extractRootMappingOptions(raw map[string]any) (dynamicMode, sourceDesc, rou
 		dyns = append(dyns, normalizeRootDynamic(target["dynamic"]))
 		srcs = append(srcs, normalizeRootSource(target["_source"]))
 		routs = append(routs, normalizeRootRouting(target["_routing"]))
+		dateDets = append(dateDets, normalizeRootBool(target["date_detection"], true))
+		numDets = append(numDets, normalizeRootBool(target["numeric_detection"], false))
+		dateFmts = append(dateFmts, normalizeDynamicDateFormats(target["dynamic_date_formats"]))
+		collectIndexDynamicTemplates(target["dynamic_templates"], dtTypesByName, dtCanonByName)
 	}
-	return joinDistinctOrDefault(dyns, "true"),
-		joinDistinctOrDefault(srcs, "enabled"),
-		joinDistinctOrDefault(routs, "optional")
+
+	var dtOut map[string]dynamicTemplateSpec
+	if len(dtCanonByName) > 0 {
+		dtOut = make(map[string]dynamicTemplateSpec, len(dtCanonByName))
+		for name, canons := range dtCanonByName {
+			dtOut[name] = dynamicTemplateSpec{
+				targetType: joinDistinctOrDefault(dtTypesByName[name], "dynamic_template"),
+				canonical:  joinDistinctOrDefault(canons, "{}"),
+			}
+		}
+	}
+
+	return rootMappingOptions{
+		dynamicMode:      joinDistinctOrDefault(dyns, "true"),
+		sourceDesc:       joinDistinctOrDefault(srcs, "enabled"),
+		routingDesc:      joinDistinctOrDefault(routs, "optional"),
+		dateDetection:    joinDistinctOrDefault(dateDets, "true"),
+		numericDetection: joinDistinctOrDefault(numDets, "false"),
+		dynamicDateFmts:  joinDistinctOrDefault(dateFmts, "default"),
+		dynamicTemplates: dtOut,
+	}
 }
 
 func resolveRootMappingContainer(mappingsObj map[string]any) map[string]any {
-	for _, k := range []string{"properties", "runtime", "dynamic", "_source", "_routing"} {
+	for _, k := range []string{
+		"properties", "runtime", "dynamic", "_source", "_routing",
+		"date_detection", "numeric_detection", "dynamic_date_formats", "dynamic_templates",
+	} {
 		if _, exists := mappingsObj[k]; exists {
 			return mappingsObj
 		}
@@ -1188,6 +1346,125 @@ func resolveRootMappingContainer(mappingsObj map[string]any) map[string]any {
 		}
 	}
 	return mappingsObj
+}
+
+func normalizeRootBool(v any, defaultVal bool) string {
+	switch {
+	case isMappingExplicitTrue(v):
+		return "true"
+	case isMappingExplicitFalse(v):
+		return "false"
+	default:
+		return strconv.FormatBool(defaultVal)
+	}
+}
+
+func normalizeDynamicDateFormats(v any) string {
+	arr, ok := v.([]any)
+	if !ok || len(arr) == 0 {
+		return "default"
+	}
+	fmts := make([]string, 0, len(arr))
+	for _, item := range arr {
+		if s := cleanMappingStr(item); s != "" {
+			fmts = append(fmts, s)
+		}
+	}
+	if len(fmts) == 0 {
+		return "default"
+	}
+	if len(fmts) == 2 && fmts[0] == "strict_date_optional_time" && fmts[1] == "yyyy/MM/dd HH:mm:ss Z||yyyy/MM/dd Z" {
+		return "default"
+	}
+	return "[" + strings.Join(fmts, ", ") + "]"
+}
+
+func collectIndexDynamicTemplates(raw any, typesByName, canonByName map[string][]string) {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return
+	}
+	for _, elem := range items {
+		entryMap, ok := elem.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, rawName := range sortedStringKeys(entryMap) {
+			name := redact.SanitizeInline(strings.TrimSpace(rawName))
+			if name == "" {
+				continue
+			}
+			specVal := entryMap[rawName]
+			typesByName[name] = append(typesByName[name], extractDynamicTemplateTargetType(specVal))
+			canonByName[name] = append(canonByName[name], canonicalizeDynamicTemplateSpec(specVal))
+		}
+	}
+}
+
+func extractDynamicTemplateTargetType(specVal any) string {
+	specMap, ok := specVal.(map[string]any)
+	if !ok {
+		return "dynamic_template"
+	}
+	mappingMap, ok := specMap["mapping"].(map[string]any)
+	if !ok {
+		return "dynamic_template"
+	}
+	typ := cleanMappingStr(mappingMap["type"])
+	if typ == "" {
+		if _, isRuntime := specMap["runtime"]; isRuntime {
+			return "runtime"
+		}
+		return "dynamic_template"
+	}
+	return decorateMappingType(typ, mappingMap)
+}
+
+func canonicalizeDynamicTemplateSpec(v any) string {
+	norm := normalizeJSONTree(v)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(norm); err != nil {
+		return redact.SanitizeInline(fmt.Sprintf("%v", norm))
+	}
+	return redact.SanitizeInline(strings.TrimSpace(buf.String()))
+}
+
+func normalizeJSONTree(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, sub := range val {
+			out[redact.SanitizeInline(k)] = normalizeJSONTree(sub)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, sub := range val {
+			out[i] = normalizeJSONTree(sub)
+		}
+		return out
+	case string:
+		return redact.SanitizeInline(val)
+	case json.Number:
+		if i, err := val.Int64(); err == nil {
+			return i
+		}
+		if f, err := val.Float64(); err == nil {
+			return f
+		}
+		return redact.SanitizeInline(val.String())
+	case float64:
+		if val == float64(int64(val)) {
+			return int64(val)
+		}
+		return val
+	case int:
+		return int64(val)
+	default:
+		return val
+	}
 }
 
 func normalizeRootDynamic(v any) string {
@@ -1265,20 +1542,68 @@ func extractMappingSubfields(def map[string]any) []string {
 			continue
 		}
 		sfTypeRaw, _ := sfDef["type"].(string)
-		sfType := redact.SanitizeInline(strings.TrimSpace(sfTypeRaw))
-		if sfType == "" {
+		sfTypeBase := redact.SanitizeInline(strings.TrimSpace(sfTypeRaw))
+		if sfTypeBase == "" {
 			subfields = append(subfields, cleanSF)
 			continue
 		}
-		entry := cleanSF + ":" + sfType
-		if sfAn := cleanMappingStr(sfDef["analyzer"]); sfAn != "" {
-			entry += "(" + sfAn + ")"
-		} else if sfNorm := cleanMappingStr(sfDef["normalizer"]); sfNorm != "" {
-			entry += "(" + sfNorm + ")"
-		}
+		sfType := decorateMappingType(sfTypeBase, sfDef)
+		entry := cleanSF + ":" + sfType + formatSubfieldAttrs(sfDef)
 		subfields = append(subfields, entry)
 	}
 	return sortDedupStrings(subfields)
+}
+
+func formatSubfieldAttrs(sfDef map[string]any) string {
+	sfAn := cleanMappingStr(sfDef["analyzer"])
+	sfSan := cleanMappingStr(sfDef["search_analyzer"])
+	sfNorm := cleanMappingStr(sfDef["normalizer"])
+	sfSim := cleanMappingStr(sfDef["similarity"])
+
+	var extra []string
+	if sfSan != "" {
+		extra = append(extra, "search_analyzer="+sfSan)
+	}
+	if sfSim != "" {
+		extra = append(extra, "similarity="+sfSim)
+	}
+	if ig := redact.SanitizeInline(formatMappingInt(sfDef["ignore_above"])); ig != "" {
+		extra = append(extra, "ignore_above="+ig)
+	}
+	if isMappingExplicitFalse(sfDef["index"]) {
+		extra = append(extra, "index=false")
+	}
+	if isMappingExplicitFalse(sfDef["doc_values"]) {
+		extra = append(extra, "doc_values=false")
+	}
+	if fmtStr := cleanMappingStr(sfDef["format"]); fmtStr != "" {
+		extra = append(extra, "format="+fmtStr)
+	}
+	if sf := cleanMappingScalar(sfDef["scaling_factor"]); sf != "" {
+		extra = append(extra, "scaling_factor="+sf)
+	}
+
+	if len(extra) == 0 {
+		if sfAn != "" && sfNorm == "" {
+			return "(" + sfAn + ")"
+		}
+		if sfNorm != "" && sfAn == "" {
+			return "(" + sfNorm + ")"
+		}
+		if sfAn == "" && sfNorm == "" {
+			return ""
+		}
+	}
+
+	attrs := make([]string, 0, 2+len(extra))
+	if sfAn != "" {
+		attrs = append(attrs, "analyzer="+sfAn)
+	}
+	if sfNorm != "" {
+		attrs = append(attrs, "normalizer="+sfNorm)
+	}
+	attrs = append(attrs, extra...)
+	return "(" + strings.Join(attrs, ",") + ")"
 }
 
 func formatMappingInt(v any) string {
@@ -1632,7 +1957,7 @@ func effectiveAnalysisMeta(f FieldMapping) (analyzer, searchAnalyzer, normalizer
 			normalizer = strings.TrimPrefix(tok, "norm:")
 		case strings.HasPrefix(tok, "similarity:"):
 			similarity = strings.TrimPrefix(tok, "similarity:")
-		case !strings.ContainsAny(tok, ":=") && f.Type != "date":
+		case !strings.ContainsAny(tok, ":=") && !strings.Contains(f.Type, "date"):
 			similarity = tok
 		}
 	}
@@ -1647,18 +1972,41 @@ func subfieldAnalyzerOrTypeChanged(leftSF, rightSF []string) bool {
 	for _, entry := range leftSF {
 		name, rest, ok := strings.Cut(entry, ":")
 		if ok {
-			leftByName[name] = rest
+			leftByName[name] = subfieldBreakingSignature(rest)
 		}
 	}
 	for _, entry := range rightSF {
 		name, rest, ok := strings.Cut(entry, ":")
 		if ok {
-			if lRest, exists := leftByName[name]; exists && lRest != rest {
+			if lSig, exists := leftByName[name]; exists && lSig != subfieldBreakingSignature(rest) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func subfieldBreakingSignature(rest string) string {
+	openIdx := strings.IndexByte(rest, '(')
+	if openIdx < 0 || !strings.HasSuffix(rest, ")") {
+		return rest
+	}
+	baseType := rest[:openIdx]
+	inner := rest[openIdx+1 : len(rest)-1]
+	var kept []string
+	for _, tok := range strings.Split(inner, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" || strings.HasPrefix(tok, "ignore_above=") || strings.HasPrefix(tok, "format=") {
+			continue
+		}
+		tok = strings.TrimPrefix(tok, "analyzer=")
+		tok = strings.TrimPrefix(tok, "normalizer=")
+		kept = append(kept, tok)
+	}
+	if len(kept) == 0 {
+		return baseType
+	}
+	return baseType + "(" + strings.Join(kept, ",") + ")"
 }
 
 func buildMetaDiffDetail(lf, rf FieldMapping, subChanged bool) string {
@@ -1708,8 +2056,8 @@ func FormatSubfieldsList(subfields []string) string {
 	out := make([]string, 0, len(subfields))
 	for _, sf := range subfields {
 		name, typ, ok := strings.Cut(sf, ":")
-		if ok && name == typ {
-			out = append(out, name)
+		if ok && (name == typ || strings.HasPrefix(typ, name+"(") || strings.HasPrefix(typ, name+"[")) {
+			out = append(out, typ)
 		} else {
 			out = append(out, sf)
 		}
@@ -1727,6 +2075,8 @@ func ExtractSettings(sideName string, raw map[string]any) (map[string]string, []
 	idxNames := sortedStringKeys(raw)
 	perIndex := make([]map[string]string, 0, len(idxNames))
 	validIdxNames := make([]string, 0, len(idxNames))
+	creationDates := make([]int64, 0, len(idxNames))
+	hasCreation := make([]bool, 0, len(idxNames))
 
 	for _, idxName := range idxNames {
 		idxObj, ok := raw[idxName].(map[string]any)
@@ -1734,11 +2084,16 @@ func ExtractSettings(sideName string, raw map[string]any) (map[string]string, []
 			continue
 		}
 		flat := make(map[string]string)
+		var cDate int64
+		var hasCDate bool
 		if settingsObj, ok := idxObj["settings"].(map[string]any); ok {
+			cDate, hasCDate = extractIndexCreationDate(settingsObj)
 			flattenSettingsNode("", settingsObj, flat)
 		}
 		validIdxNames = append(validIdxNames, idxName)
 		perIndex = append(perIndex, flat)
+		creationDates = append(creationDates, cDate)
+		hasCreation = append(hasCreation, hasCDate)
 	}
 
 	if len(perIndex) == 0 {
@@ -1748,7 +2103,32 @@ func ExtractSettings(sideName string, raw map[string]any) (map[string]string, []
 		return perIndex[0], nil
 	}
 
-	return mergeMultiIndexSettings(sideName, validIdxNames, perIndex)
+	return mergeMultiIndexSettings(sideName, validIdxNames, perIndex, creationDates, hasCreation)
+}
+
+func extractIndexCreationDate(settingsObj map[string]any) (int64, bool) {
+	var rawVal any
+	if idxSub, ok := settingsObj["index"].(map[string]any); ok {
+		rawVal = idxSub["creation_date"]
+	}
+	if rawVal == nil {
+		rawVal = settingsObj["index.creation_date"]
+	}
+	if rawVal == nil {
+		rawVal = settingsObj["creation_date"]
+	}
+	if rawVal == nil {
+		return 0, false
+	}
+	s := strings.TrimSpace(cleanMappingScalar(rawVal))
+	if s == "" {
+		return 0, false
+	}
+	ts, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return ts, true
 }
 
 func flattenSettingsNode(prefix string, node map[string]any, out map[string]string) {
@@ -1779,6 +2159,12 @@ func storeCanonicalSetting(rawKey, val string, out map[string]string) {
 	if shortKey == "" || isVolatileSetting(shortKey) {
 		return
 	}
+	if shortKey == "blocks" && strings.TrimSpace(val) == "{}" {
+		return
+	}
+	if strings.HasPrefix(shortKey, "blocks.") && strings.EqualFold(strings.TrimSpace(val), "false") {
+		return
+	}
 	out["index."+shortKey] = val
 }
 
@@ -1792,7 +2178,9 @@ func isVolatileSetting(shortKey string) bool {
 		"version.upgraded",
 		"version.upgraded_string",
 		"provided_name",
-		"history.uuid":
+		"history.uuid",
+		"lifecycle.indexing_complete",
+		"lifecycle.origination_date":
 		return true
 	}
 	if strings.HasPrefix(shortKey, "store.snapshot.") {
@@ -1833,7 +2221,13 @@ func formatSettingLeaf(v any) string {
 	}
 }
 
-func mergeMultiIndexSettings(sideName string, idxNames []string, perIndex []map[string]string) (map[string]string, []string) {
+func mergeMultiIndexSettings(
+	sideName string,
+	idxNames []string,
+	perIndex []map[string]string,
+	creationDates []int64,
+	hasCreation []bool,
+) (map[string]string, []string) {
 	allKeySet := make(map[string]bool)
 	for _, m := range perIndex {
 		for k := range m {
@@ -1842,8 +2236,9 @@ func mergeMultiIndexSettings(sideName string, idxNames []string, perIndex []map[
 	}
 	allKeys := sortedBoolMapKeys(allKeySet)
 
-	newestIdx := idxNames[len(idxNames)-1]
-	newest := perIndex[len(perIndex)-1]
+	newestPos := pickNewestSettingsIndex(idxNames, creationDates, hasCreation)
+	newestIdx := idxNames[newestPos]
+	newest := perIndex[newestPos]
 	merged := make(map[string]string, len(newest))
 	var warnings []string
 
@@ -1870,6 +2265,33 @@ func mergeMultiIndexSettings(sideName string, idxNames []string, perIndex []map[
 		}
 	}
 	return merged, warnings
+}
+
+func pickNewestSettingsIndex(idxNames []string, creationDates []int64, hasCreation []bool) int {
+	best := len(idxNames) - 1
+	anyHasCreation := false
+	for _, ok := range hasCreation {
+		if ok {
+			anyHasCreation = true
+			break
+		}
+	}
+	if !anyHasCreation {
+		return best
+	}
+	best = -1
+	for i := range idxNames {
+		if !hasCreation[i] {
+			continue
+		}
+		if best < 0 || creationDates[i] > creationDates[best] || (creationDates[i] == creationDates[best] && idxNames[i] > idxNames[best]) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return len(idxNames) - 1
+	}
+	return best
 }
 
 func diffEffectiveSettings(left, right map[string]string) []SettingDiff {

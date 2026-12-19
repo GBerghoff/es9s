@@ -104,9 +104,15 @@ type IndexInfo struct {
 	PriStoreBytes int64  `json:"pri_store_bytes"`
 }
 
-// IsSystemIndex reports whether name is a hidden/system index (excluding data streams).
+// IsSystemIndex reports whether name is a hidden/system index (including system data streams).
 func IsSystemIndex(name string) bool {
-	return strings.HasPrefix(name, ".") && !strings.HasPrefix(name, ".ds-")
+	if !strings.HasPrefix(name, ".") {
+		return false
+	}
+	if !strings.HasPrefix(name, ".ds-") {
+		return true
+	}
+	return strings.HasPrefix(name, ".ds-.") || strings.HasPrefix(name, ".ds-ilm-history-")
 }
 
 // ShardInfo represents a parsed entry from `/_cat/shards`.

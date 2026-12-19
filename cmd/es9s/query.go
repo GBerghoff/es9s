@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -229,6 +230,10 @@ func runTabularQuery(cmd *cobra.Command, rt *cliRuntime, dialect, rawArg string,
 	}
 	tab, err := render.ParseTabularResult(dialect, respBytes, !rawOut, maxRows)
 	if err != nil {
+		var ce *exitcode.CodedError
+		if errors.As(err, &ce) {
+			return err
+		}
 		return exitcode.New(tabularErrorExitCode(respBytes), fmt.Sprintf("%s query failed", dialect), err)
 	}
 

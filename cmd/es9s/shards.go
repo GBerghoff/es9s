@@ -34,10 +34,16 @@ func newShardsCmd(rt *cliRuntime) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			ctx, cancel := context.WithTimeout(cmd.Context(), cfg.Timeout)
 			defer cancel()
 
-			shards, err := c.CatShards(ctx, targetIndex)
+			var shards []client.ShardInfo
+			if unassigned {
+				shards, err = c.CatShardsRouting(ctx, targetIndex)
+			} else {
+				shards, err = c.CatShards(ctx, targetIndex)
+			}
 			if err != nil {
 				return err
 			}

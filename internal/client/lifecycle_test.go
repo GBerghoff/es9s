@@ -2,10 +2,13 @@ package client
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,7 +21,7 @@ func TestLifecycleErrorsElasticsearchILM(t *testing.T) {
 	var gotPath, gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/_ilm/explain" {
-			// Real Elasticsearch 8.17 returns 405 Method Not Allowed when <target> is omitted!
+			// Real Elasticsearch 8.17 returns 405 Method Not Allowed when <target> is omitted.
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			_, _ = w.Write([]byte(`{"error":"Incorrect HTTP method for uri [/_ilm/explain?only_errors=true] and method [GET], allowed: [POST]"}`))
 			return
@@ -326,7 +329,7 @@ func TestSnapshotsReposAndSLM(t *testing.T) {
 		t.Fatalf("expected SLM RUNNING, got err=%v slm=%+v", err, slm)
 	}
 
-	// _all, *, glob patterns, and comma-lists populate Repository even when _cat/snapshots omits "repository"!
+	// _all, *, glob patterns, and comma-lists populate Repository even when _cat/snapshots omits "repository".
 	for _, target := range []string{"_all", "*", "s3-*", "s3-prod,remote-url"} {
 		snaps, serr := c.Snapshots(context.Background(), target)
 		if serr != nil {
@@ -518,5 +521,307 @@ func TestLifecycleILMLegacy404FallbackAndOpenSearch212Variants(t *testing.T) {
 	defer cES403.Close()
 	if _, ferr := cES403.LifecycleErrors(ctx); exitcode.CodeOf(ferr) != exitcode.Auth || !IsHTTPForbidden(ferr) {
 		t.Fatalf("expected ES 403 to be preserved when ISM endpoints do not exist, got %v", ferr)
+	}
+}
+
+func TestSnapshotEnrichmentScaleAndParallelRepos(t *testing.T) {
+	ctx := context.Background()
+	var sawAllOnLargeRepo atomic.Bool
+	var seenLargeDetailPath, seenLargeDetailQuery string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/_cat/snapshots/s3-large":
+			var sb strings.Builder
+			sb.WriteByte('[')
+			for i := 1; i <= 40; i++ {
+				if i > 1 {
+					sb.WriteByte(',')
+				}
+				status := "SUCCESS"
+				failed := 0
+				if i == 3 || i == 7 {
+					status = "FAILED"
+					failed = 12
+				}
+				fmt.Fprintf(&sb, `{"id":"snap-%02d","status":%q,"start_epoch":"%d","indices":"2","successful_shards":"2","failed_shards":"%d","total_shards":"%d"}`,
+					i, status, 1700000000+i*60, failed, 2+failed)
+			}
+			sb.WriteByte(']')
+			_, _ = w.Write([]byte(sb.String()))
+		case strings.HasPrefix(r.URL.Path, "/_snapshot/s3-large/"):
+			if r.URL.Path == "/_snapshot/s3-large/_all" {
+				sawAllOnLargeRepo.Store(true)
+			}
+			seenLargeDetailPath = r.URL.Path
+			seenLargeDetailQuery = r.URL.RawQuery
+
+			var failSB strings.Builder
+			failSB.WriteByte('[')
+			for i := 0; i < 12; i++ {
+				if i > 0 {
+					failSB.WriteByte(',')
+				}
+				fmt.Fprintf(&failSB, `{"index":"failed-idx-%02d","shard_id":%d,"reason":"corrupt","status":"INTERNAL_SERVER_ERROR"}`, i, i)
+			}
+			failSB.WriteByte(']')
+			_, _ = w.Write([]byte(`{"snapshots":[` +
+				`{"snapshot":"snap-40","indices":["orders-1"],"data_streams":["logs-prod","metrics-prod"],"include_global_state":true,"failures":[]},` +
+				`{"snapshot":"snap-07","indices":["orders-1"],"failures":` + failSB.String() + `}` +
+				`]}`))
+		case strings.HasPrefix(r.URL.Path, "/_cat/snapshots/repo-"):
+			repoName := strings.TrimPrefix(r.URL.Path, "/_cat/snapshots/")
+			_ = json.NewEncoder(w).Encode([]map[string]string{{
+				"id":                repoName + "-s1",
+				"status":            "SUCCESS",
+				"start_epoch":       "1700000100",
+				"indices":           "1",
+				"successful_shards": "1",
+				"failed_shards":     "0",
+				"total_shards":      "1",
+			}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	snaps, err := c.Snapshots(ctx, "s3-large")
+	if err != nil {
+		t.Fatalf("Snapshots(s3-large) failed: %v", err)
+	}
+	if len(snaps) != 40 || snaps[0].ID != "snap-40" {
+		t.Fatalf("expected 40 sorted snapshots with snap-40 first, got len=%d first=%+v", len(snaps), snaps[0])
+	}
+	if sawAllOnLargeRepo.Load() {
+		t.Fatalf("expected >25 snapshots not to query /_all, got %s", seenLargeDetailPath)
+	}
+	targetIDs := strings.Split(strings.TrimPrefix(seenLargeDetailPath, "/_snapshot/s3-large/"), ",")
+	if len(targetIDs) != 27 {
+		t.Fatalf("expected 25 newest + 2 older FAILED snapshots (27 IDs), got %d: %v", len(targetIDs), targetIDs)
+	}
+	if !strings.Contains(seenLargeDetailQuery, "filter_path=snapshots.snapshot,snapshots.indices,snapshots.data_streams,snapshots.include_global_state,snapshots.failures") {
+		t.Fatalf("expected snapshot detail filter_path query, got %q", seenLargeDetailQuery)
+	}
+	if len(snaps[0].DataStreams) != 2 || snaps[0].DataStreams[0] != "logs-prod" {
+		t.Fatalf("expected DataStreams enriched on snap-40, got %+v", snaps[0].DataStreams)
+	}
+
+	var failedSnap *SnapshotInfo
+	for i := range snaps {
+		if snaps[i].ID == "snap-07" {
+			failedSnap = &snaps[i]
+			break
+		}
+	}
+	if failedSnap == nil || len(failedSnap.Failures) != 10 || len(failedSnap.FailedIndices) != 12 {
+		t.Fatalf("expected snap-07 Failures truncated to 10 while FailedIndices retains all 12, got %+v", failedSnap)
+	}
+
+	// Parallel 4-worker SnapshotsForRepos across 6 repositories produces deterministic sorted output.
+	repos := make([]SnapshotRepo, 6)
+	for i := 0; i < 6; i++ {
+		repos[i] = SnapshotRepo{Name: fmt.Sprintf("repo-%d", i+1)}
+	}
+	merged, err := c.SnapshotsForRepos(ctx, repos)
+	if err != nil || len(merged) != 6 {
+		t.Fatalf("SnapshotsForRepos failed: len=%d err=%v", len(merged), err)
+	}
+	for i := 1; i < len(merged); i++ {
+		if merged[i-1].ID < merged[i].ID {
+			t.Fatalf("SnapshotsForRepos output not deterministically sorted: %+v", merged)
+		}
+	}
+}
+
+func TestIndexOperationalStatesLightweightScopedAndLegacyFallbacks(t *testing.T) {
+	ctx := context.Background()
+	var sawLegacyWildcardRoot atomic.Bool
+
+	// 1. Primary path: concurrent /*/_settings + /*/_alias, bulk /_ilm/policy, immutability, PolicyHasRollover fix, data_stream template exclusion.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/*":
+			sawLegacyWildcardRoot.Store(true)
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/_cat/indices":
+			_, _ = w.Write([]byte(`[
+				{"health":"green","status":"open","index":"logs-000001","pri":"1","rep":"1","docs.count":"100","store.size":"1024"},
+				{"health":"green","status":"open","index":"logs-000002","pri":"1","rep":"1","docs.count":"10","store.size":"512"},
+				{"health":"green","status":"open","index":"events-del","pri":"1","rep":"1","docs.count":"5","store.size":"256"},
+				{"health":"green","status":"open","index":"orphan-alias-only","pri":"1","rep":"1","docs.count":"5","store.size":"256"},
+				{"health":"green","status":"open","index":"cold-archive","pri":"1","rep":"0","docs.count":"50","store.size":"2048"},
+				{"health":"green","status":"open","index":"searchable-snap","pri":"1","rep":"0","docs.count":"50","store.size":"2048"}
+			]`))
+		case "/*/_settings":
+			_, _ = w.Write([]byte(`{
+				"logs-000001": {"settings":{"index":{
+					"blocks":{"read_only_allow_delete":"true"},
+					"lifecycle":{"name":"logs-rollover","rollover_alias":"logs-write","indexing_complete":"true","rollover_skip":"true"},
+					"routing":{"allocation":{"include":{"_tier_preference":"data_warm,data_hot"}}}
+				}}},
+				"logs-000002": {"settings":{"index":{
+					"lifecycle":{"name":"logs-rollover","rollover_alias":"logs-write"}
+				}}},
+				"events-del": {"settings":{"index":{
+					"lifecycle":{"name":"delete-only","rollover_alias":"events-write"}
+				}}},
+				"orphan-alias-only": {"settings":{"index":{
+					"lifecycle":{"rollover_alias":"orphan-write"}
+				}}},
+				"cold-archive": {"settings":{"index":{
+					"routing":{"allocation":{"include":{"_tier_preference":"data_cold,data_warm"}}}
+				}}},
+				"searchable-snap": {"settings":{"index":{
+					"store":{"snapshot":{"snapshot_name":"snap-1"}}
+				}}}
+			}`))
+		case "/*/_alias":
+			_, _ = w.Write([]byte(`{
+				"logs-000001": {"aliases":{"logs-write":{"is_write_index":false}}},
+				"logs-000002": {"aliases":{"logs-write":{"is_write_index":true}}}
+			}`))
+		case "/_ilm/policy":
+			_, _ = w.Write([]byte(`{
+				"logs-rollover": {"policy":{"phases":{"hot":{"actions":{"rollover":{"max_age":"7d"}}}}}},
+				"delete-only": {"policy":{"phases":{"delete":{"actions":{"delete":{}}}}}}
+			}`))
+		case "/_index_template":
+			_, _ = w.Write([]byte(`{"index_templates":[
+				{"name":"ds-tmpl","index_template":{"index_patterns":["ds-logs-*"],"data_stream":{}}},
+				{"name":"idx-tmpl","index_template":{"index_patterns":["logs-*"],"data_stream":null}}
+			]}`))
+		case "/_template":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	snap, err := c.IndexOperationalStates(ctx, FlavorElasticsearch)
+	if err != nil {
+		t.Fatalf("IndexOperationalStates failed: %v", err)
+	}
+	if sawLegacyWildcardRoot.Load() {
+		t.Fatal("expected IndexOperationalStates not to call GET /* when /*/_settings and /*/_alias succeed")
+	}
+	if !snap.ImmutableIndices["logs-000001"] || !snap.ImmutableIndices["cold-archive"] || !snap.ImmutableIndices["searchable-snap"] {
+		t.Fatalf("expected logs-000001, cold-archive, and searchable-snap marked immutable: %+v", snap.ImmutableIndices)
+	}
+	if snap.ImmutableIndices["logs-000002"] {
+		t.Fatalf("unexpected immutable marker on active hot index logs-000002: %+v", snap.ImmutableIndices)
+	}
+	if len(snap.TemplatePatterns) != 1 || snap.TemplatePatterns[0] != "logs-*" {
+		t.Fatalf("expected data_stream composable template excluded from TemplatePatterns, got %+v", snap.TemplatePatterns)
+	}
+
+	rcMap := make(map[string]IndexRolloverConfig, len(snap.RolloverConfigs))
+	for _, rc := range snap.RolloverConfigs {
+		rcMap[rc.Index] = rc
+	}
+	if !rcMap["logs-000001"].IndexingComplete || !rcMap["logs-000001"].RolloverSkip || !rcMap["logs-000001"].PolicyHasRollover {
+		t.Fatalf("unexpected logs-000001 rollover config: %+v", rcMap["logs-000001"])
+	}
+	if rcMap["events-del"].PolicyHasRollover {
+		t.Fatalf("expected PolicyHasRollover=false when policy confirmed without rollover action: %+v", rcMap["events-del"])
+	}
+	if rcMap["orphan-alias-only"].PolicyHasRollover {
+		t.Fatalf("expected PolicyHasRollover=false when Policy is empty: %+v", rcMap["orphan-alias-only"])
+	}
+
+	// 2. HTTP 403 on /*/_settings and /*/_alias retries scoped to authorized non-dot catIdx names, and ISM ?size=1000 HTTP 400 fallback works.
+	var mu sync.Mutex
+	var seenPaths []string
+	var sawSizedISMExplain atomic.Bool
+	fgacSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenPaths = append(seenPaths, r.RequestURI)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/_cat/indices"):
+			_, _ = w.Write([]byte(`[{"health":"green","status":"open","index":".kibana"},{"health":"green","status":"open","index":"orders-1"}]`))
+		case r.URL.Path == "/*/_settings" || r.URL.Path == "/*/_alias":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"forbidden"}}`))
+		case r.URL.Path == "/orders-1/_settings":
+			_, _ = w.Write([]byte(`{"orders-1":{"settings":{"index":{"blocks":{"write":"true"}}}}}`))
+		case r.URL.Path == "/orders-1/_alias":
+			_, _ = w.Write([]byte(`{"orders-1":{"aliases":{"orders-current":{"is_write_index":true}}}}`))
+		case r.URL.Path == "/_plugins/_ism/explain":
+			if r.URL.Query().Get("size") == "1000" {
+				sawSizedISMExplain.Store(true)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"unrecognized parameter [size]"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"orders-1":{"policy_id":"ism-no-roll"},"total_managed_indices":1}`))
+		case r.URL.Path == "/_plugins/_ism/policies/ism-no-roll":
+			_, _ = w.Write([]byte(`{"policy":{"states":[{"actions":[{"delete":{}}]}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer fgacSrv.Close()
+
+	cFGAC, err := New(config.Resolved{URL: fgacSrv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cFGAC.Close()
+
+	fgacSnap, err := cFGAC.IndexOperationalStates(ctx, FlavorOpenSearch)
+	if err != nil {
+		t.Fatalf("FGAC IndexOperationalStates failed: %v", err)
+	}
+	if !sawSizedISMExplain.Load() {
+		t.Fatal("expected _ism/explain to attempt ?size=1000 before falling back")
+	}
+	for _, uri := range seenPaths {
+		if strings.Contains(uri, ".kibana") {
+			t.Fatalf("expected dot system index excluded from scoped 403 retry, saw %q", uri)
+		}
+	}
+	if len(fgacSnap.WriteBlocks["orders-1"]) != 1 || len(fgacSnap.Aliases) != 1 || fgacSnap.Aliases[0].Alias != "orders-current" {
+		t.Fatalf("expected scoped 403 retry to recover orders-1 blocks and aliases: %+v", fgacSnap)
+	}
+	if len(fgacSnap.RolloverConfigs) != 1 || fgacSnap.RolloverConfigs[0].PolicyHasRollover {
+		t.Fatalf("expected ISM policy without rollover action to report PolicyHasRollover=false: %+v", fgacSnap.RolloverConfigs)
+	}
+
+	// 3. Synthetic mock server that only registered r.URL.Path == "/*" falls back cleanly when /*/_settings and /*/_alias both 404.
+	legacyMockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_cat/indices":
+			_, _ = w.Write([]byte(`[{"health":"green","status":"open","index":"app-1"}]`))
+		case "/*":
+			_, _ = w.Write([]byte(`{"app-1":{"aliases":{"app-write":{"is_write_index":true}},"settings":{"index":{"blocks":{"read_only":"true"}}}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer legacyMockSrv.Close()
+
+	cLeg, _ := New(config.Resolved{URL: legacyMockSrv.URL, Timeout: 5 * time.Second})
+	defer cLeg.Close()
+	legSnap, err := cLeg.IndexOperationalStates(ctx, FlavorElasticsearch)
+	if err != nil || len(legSnap.Aliases) != 1 || len(legSnap.WriteBlocks["app-1"]) != 1 {
+		t.Fatalf("expected legacy /* 404 fallback to succeed, got snap=%+v err=%v", legSnap, err)
 	}
 }

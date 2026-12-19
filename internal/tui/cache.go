@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GBerghoff/es9s/internal/client"
@@ -124,6 +125,14 @@ type inspectorWrapCacheKey struct {
 type tuiRuntimeCache struct {
 	mu sync.Mutex
 
+	pollClient        *client.Client
+	breakersCached    bool
+	breakers          []client.CircuitBreakerStat
+	lifecycleCached   bool
+	lifecycleErrs     []client.LifecycleError
+	operationalCached bool
+	operational       *client.IndexOperationalSnapshot
+
 	derivedStamp clusterDataStamp
 	derived      *clusterDerived
 
@@ -158,6 +167,105 @@ type tuiRuntimeCache struct {
 	inspWrapKey   inspectorWrapCacheKey
 	inspWrapValid bool
 	inspWrapped   []string
+
+	queryWrapKey   inspectorWrapCacheKey
+	queryWrapValid bool
+	queryWrapped   []string
+
+	preparedHitsRing [hitsCacheSlots]atomic.Pointer[preparedSearchHitsEntry]
+	preparedHitsNext atomic.Uint32
+
+	hitsTableRing [hitsCacheSlots]atomic.Pointer[hitsTableCacheEntry]
+	hitsTableNext atomic.Uint32
+}
+
+func (rc *tuiRuntimeCache) ensurePollClientLocked(c *client.Client) {
+	if rc.pollClient != c {
+		rc.pollClient = c
+		rc.breakersCached = false
+		rc.breakers = nil
+		rc.lifecycleCached = false
+		rc.lifecycleErrs = nil
+		rc.operationalCached = false
+		rc.operational = nil
+	}
+}
+
+func (rc *tuiRuntimeCache) loadLifecycle(c *client.Client) ([]client.LifecycleError, bool) {
+	if rc == nil || c == nil {
+		return nil, false
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.pollClient != c || !rc.lifecycleCached {
+		return nil, false
+	}
+	cp := make([]client.LifecycleError, len(rc.lifecycleErrs))
+	copy(cp, rc.lifecycleErrs)
+	return cp, true
+}
+
+func (rc *tuiRuntimeCache) storeLifecycle(c *client.Client, errs []client.LifecycleError) {
+	if rc == nil || c == nil {
+		return
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.ensurePollClientLocked(c)
+	cp := make([]client.LifecycleError, len(errs))
+	copy(cp, errs)
+	rc.lifecycleErrs = cp
+	rc.lifecycleCached = true
+}
+
+func (rc *tuiRuntimeCache) loadBreakers(c *client.Client) ([]client.CircuitBreakerStat, bool) {
+	if rc == nil || c == nil {
+		return nil, false
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.pollClient != c || !rc.breakersCached {
+		return nil, false
+	}
+	cp := make([]client.CircuitBreakerStat, len(rc.breakers))
+	copy(cp, rc.breakers)
+	return cp, true
+}
+
+func (rc *tuiRuntimeCache) storeBreakers(c *client.Client, stats []client.CircuitBreakerStat) {
+	if rc == nil || c == nil {
+		return
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.ensurePollClientLocked(c)
+	cp := make([]client.CircuitBreakerStat, len(stats))
+	copy(cp, stats)
+	rc.breakers = cp
+	rc.breakersCached = true
+}
+
+func (rc *tuiRuntimeCache) loadOperational(c *client.Client) (*client.IndexOperationalSnapshot, bool) {
+	if rc == nil || c == nil {
+		return nil, false
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.pollClient != c || !rc.operationalCached {
+		return nil, false
+	}
+	return rc.operational, true
+}
+
+func (rc *tuiRuntimeCache) storeOperational(c *client.Client, snap *client.IndexOperationalSnapshot) {
+	if rc == nil || c == nil {
+		return
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.ensurePollClientLocked(c)
+	rc.operational = snap
+	rc.operationalCached = true
 }
 
 var fallbackRuntimeCache tuiRuntimeCache
@@ -300,7 +408,7 @@ func buildClusterDerived(m *Model) *clusterDerived {
 	}
 	for _, n := range m.nodes {
 		np := m.nodePressure[n.Name]
-		if n.HeapPercent >= 85 || (isDataNodeRole(n.Role) && n.DiskUsedPercent >= 85) || np.TotalRejDelta > 0 {
+		if n.HeapPercent >= 85 || (doctor.IsDataCapableRole(n.Role) && n.DiskUsedPercent >= 85) || np.TotalRejDelta > 0 {
 			d.hotNodeCount++
 		}
 	}
@@ -658,40 +766,4 @@ func matchAliasKey(a client.AliasInfo, target string) bool {
 		return false
 	}
 	return strings.HasPrefix(target, a.Alias) && strings.HasSuffix(target, a.Index)
-}
-
-// isDataNodeRole reports whether a _cat/nodes role string designates a data-bearing node.
-// Dedicated master/cluster_manager, ingest, and coordinating ("-") nodes return false.
-func isDataNodeRole(role string) bool {
-	r := strings.ToLower(strings.TrimSpace(role))
-	if r == "-" {
-		return false
-	}
-	if r == "" {
-		return true
-	}
-	isCompactCodes := true
-	for i := 0; i < len(r); i++ {
-		switch r[i] {
-		case 'c', 'd', 'f', 'h', 'i', 'l', 'm', 'r', 's', 't', 'v', 'w':
-		default:
-			isCompactCodes = false
-		}
-	}
-	if !isCompactCodes {
-		for _, tok := range strings.FieldsFunc(r, func(c rune) bool {
-			return c == ',' || c == ' ' || c == '/' || c == '|'
-		}) {
-			switch tok {
-			case "data", "data_hot", "data_warm", "data_cold", "data_frozen", "data_content",
-				"hot", "warm", "cold", "frozen", "content", "search":
-				return true
-			}
-			if strings.HasPrefix(tok, "data_") {
-				return true
-			}
-		}
-		return false
-	}
-	return strings.ContainsAny(r, "dhwcfs")
 }

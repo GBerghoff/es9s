@@ -24,7 +24,10 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "snapshots [repository]",
-		Short: "List snapshot repositories and recent cluster snapshots",
+		Short: "List snapshot repositories, SLM policies, uncovered user indices, and recent snapshots",
+		Long: `List registered snapshot repositories, Snapshot Lifecycle Management (SLM) policy
+status, uncovered user indices, and recent or failed cluster snapshots.
+Uncovered user indices are computed when listing all repositories without --failed.`,
 		Example: `  es9s snapshots
   es9s snapshots prod-s3 --limit 10
   es9s snapshots --failed --short
@@ -55,7 +58,8 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 				allIdx   []client.IndexInfo
 				wg       sync.WaitGroup
 			)
-			wg.Add(3)
+			wantUncovered := targetRepo == "" && !failedOnly
+			wg.Add(2)
 			go func() {
 				defer wg.Done()
 				allRepos, reposErr = c.SnapshotRepos(ctx)
@@ -64,10 +68,13 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 				defer wg.Done()
 				slmInfo, _ = c.SLMDetails(ctx)
 			}()
-			go func() {
-				defer wg.Done()
-				allIdx, _ = c.CatIndices(ctx, "")
-			}()
+			if wantUncovered {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					allIdx, _ = c.CatIndices(ctx, "")
+				}()
+			}
 			wg.Wait()
 
 			if reposErr != nil {
@@ -108,7 +115,7 @@ func newSnapshotsCmd(rt *cliRuntime) *cobra.Command {
 
 			res := render.NewSnapshotsResult(repos, snaps)
 			res.SLM = slmInfo
-			if targetRepo == "" && !failedOnly {
+			if wantUncovered {
 				res.UncoveredIndices = computeUncoveredUserIndices(allIdx, allSnaps)
 			}
 			if rt.useJSON() {
@@ -175,7 +182,7 @@ func computeUncoveredUserIndices(indices []client.IndexInfo, snaps []client.Snap
 	var userIndices []string
 	for _, idx := range indices {
 		name := strings.TrimSpace(idx.Index)
-		if name == "" || strings.HasPrefix(name, ".") {
+		if name == "" || client.IsSystemIndex(name) {
 			continue
 		}
 		userIndices = append(userIndices, name)
@@ -190,21 +197,30 @@ func computeUncoveredUserIndices(indices []client.IndexInfo, snaps []client.Snap
 
 	hasAnyDetail := false
 	covered := make(map[string]bool)
+	coveredStreams := make(map[string]bool)
 	for _, s := range snaps {
-		if len(s.IndexNames) > 0 {
+		if len(s.IndexNames) > 0 || len(s.DataStreams) > 0 {
 			hasAnyDetail = true
 		}
 		upper := strings.ToUpper(strings.TrimSpace(s.Status))
 		if upper != "SUCCESS" && upper != "PARTIAL" {
 			continue
 		}
-		failedInSnap := make(map[string]bool, len(s.Failures))
+		failedInSnap := make(map[string]bool, len(s.Failures)+len(s.FailedIndices))
 		for _, f := range s.Failures {
 			failedInSnap[strings.TrimSpace(f.Index)] = true
+		}
+		for _, fi := range s.FailedIndices {
+			failedInSnap[strings.TrimSpace(fi)] = true
 		}
 		for _, idxName := range s.IndexNames {
 			if !failedInSnap[idxName] {
 				covered[idxName] = true
+			}
+		}
+		for _, ds := range s.DataStreams {
+			if cleanDS := strings.TrimSpace(ds); cleanDS != "" {
+				coveredStreams[cleanDS] = true
 			}
 		}
 	}
@@ -214,10 +230,23 @@ func computeUncoveredUserIndices(indices []client.IndexInfo, snaps []client.Snap
 
 	var uncovered []string
 	for _, name := range userIndices {
-		if !covered[name] {
-			uncovered = append(uncovered, name)
+		if covered[name] || isBackedByCoveredDataStream(name, coveredStreams) {
+			continue
 		}
+		uncovered = append(uncovered, name)
 	}
 	sort.Strings(uncovered)
 	return uncovered
+}
+
+func isBackedByCoveredDataStream(indexName string, coveredStreams map[string]bool) bool {
+	if len(coveredStreams) == 0 || !strings.HasPrefix(indexName, ".ds-") {
+		return false
+	}
+	for ds := range coveredStreams {
+		if strings.HasPrefix(indexName, ".ds-"+ds+"-") {
+			return true
+		}
+	}
+	return false
 }

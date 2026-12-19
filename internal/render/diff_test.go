@@ -226,3 +226,35 @@ func TestFlattenMappingsParityWithDiffPackage(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffSettingsOnlyOmitsZeroFieldCount(t *testing.T) {
+	st := ui.NewStyles(false)
+
+	identicalSettingsOnly := &diff.Report{
+		Left:              diff.TargetSummary{Label: "a", Index: "a", FieldCount: 0},
+		Right:             diff.TargetSummary{Label: "b", Index: "b", FieldCount: 0},
+		Identical:         true,
+		ExitCode:          exitcode.OK,
+		UnchangedSettings: []string{"index.number_of_shards"},
+	}
+	if txt := DiffText(identicalSettingsOnly, st); strings.Contains(txt, "Fields:") {
+		t.Fatalf("expected settings-only DiffText to omit Fields: 0 -> 0:\n%s", txt)
+	}
+	if sh := DiffShort(identicalSettingsOnly, st); strings.Contains(sh, "fields=") {
+		t.Fatalf("expected settings-only DiffShort to omit fields=0:\n%s", sh)
+	}
+
+	driftedSettingsOnly := &diff.Report{
+		Left:      diff.TargetSummary{Label: "a", Index: "a", FieldCount: 0},
+		Right:     diff.TargetSummary{Label: "b", Index: "b", FieldCount: 0},
+		Identical: false,
+		ExitCode:  exitcode.Warning,
+		Summary:   diff.DiffSummary{Warning: 1, SettingChanges: 1},
+		SettingDiffs: []diff.SettingDiff{
+			{Key: "index.refresh_interval", Kind: diff.SettingChanged, Severity: diff.SeverityWarning, LeftValue: "1s", RightValue: "30s"},
+		},
+	}
+	if txt := DiffText(driftedSettingsOnly, st); strings.Contains(txt, "Fields:") || !strings.Contains(txt, "Summary:") {
+		t.Fatalf("expected drifted settings-only DiffText to omit Fields: 0 -> 0:\n%s", txt)
+	}
+}

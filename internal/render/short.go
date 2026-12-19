@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/GBerghoff/es9s/internal/client"
@@ -114,7 +115,11 @@ func InspectShort(res *InspectResult, st ui.Styles) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "index:   %s\n", sanitizeLine(res.Index))
+	idxHeader := sanitizeLine(res.Index)
+	if res.MatchedIndices > 1 {
+		idxHeader = fmt.Sprintf("%s (%d indices)", idxHeader, res.MatchedIndices)
+	}
+	fmt.Fprintf(&b, "index:   %s\n", idxHeader)
 	if res.Summary != nil {
 		fmt.Fprintf(&b, "state:   %s/%s shards=%dp/%dr docs=%d size=%s\n",
 			sanitizeLine(res.Summary.Health),
@@ -128,7 +133,9 @@ func InspectShort(res *InspectResult, st ui.Styles) string {
 	if len(res.Aliases) > 0 {
 		fmt.Fprintf(&b, "aliases: %s\n", formatInspectAliasesSummary(res.Aliases))
 	}
-	fmt.Fprintf(&b, "fields:  %s\n", summarizeFieldMappings(res.Mappings, 4))
+	if res.Mappings != nil || res.MappingRoot != "" {
+		fmt.Fprintf(&b, "fields:  %s\n", summarizeFieldMappings(res.Mappings, 4))
+	}
 	if len(res.Settings) > 0 {
 		label := "index(es)"
 		if len(res.Settings) == 1 {
@@ -140,18 +147,17 @@ func InspectShort(res *InspectResult, st ui.Styles) string {
 		fmt.Fprintf(&b, "samples: %d of %d hit(s)\n", len(res.SampleDocs), res.TotalHits)
 	}
 	if len(res.SampleDocs) > 0 {
-		compacted := CompactSearchHits(res.SampleDocs)
-		limit := min(len(compacted), 5)
+		limit := min(len(res.SampleDocs), 5)
 		for i := 0; i < limit; i++ {
-			h := compacted[i]
+			h := res.SampleDocs[i]
 			id := Truncate(sanitizeLine(h.ID), 28)
 			if id == "" {
 				id = "-"
 			}
 			fmt.Fprintf(&b, "  [%d] %s %s\n", i+1, id, compactHitPreview(h, 120))
 		}
-		if len(compacted) > limit {
-			fmt.Fprintf(&b, "more:    +%d more sample(s)\n", len(compacted)-limit)
+		if len(res.SampleDocs) > limit {
+			fmt.Fprintf(&b, "more:    +%d more sample(s)\n", len(res.SampleDocs)-limit)
 		}
 	}
 	for _, w := range res.Warnings {
@@ -212,17 +218,18 @@ func SearchShort(res *client.SearchResponse, st ui.Styles) string {
 		fmt.Fprintf(&b, "warn:    partial results (%d of %d shard(s) failed)\n", res.ShardFailed, res.ShardTotal)
 	}
 	if len(res.Aggregations) > 0 {
-		fmt.Fprintf(&b, "aggs:    %d aggregation(s)\n", len(res.Aggregations))
+		writeSearchShortAggs(&b, res.Aggregations)
 	}
 	if len(res.Hits) == 0 {
-		fmt.Fprintf(&b, "docs:    %s\n", st.Dim.Render("none"))
+		if len(res.Aggregations) == 0 {
+			fmt.Fprintf(&b, "docs:    %s\n", st.Dim.Render("none"))
+		}
 		return b.String()
 	}
 
-	compacted := CompactSearchHits(res.Hits)
-	limit := min(len(compacted), shortItemLimit)
+	limit := min(len(res.Hits), shortItemLimit)
 	for i := 0; i < limit; i++ {
-		h := compacted[i]
+		h := res.Hits[i]
 		fmt.Fprintf(&b, "  [%d] %s/%s %s\n",
 			i+1,
 			Truncate(sanitizeLine(h.Index), 36),
@@ -230,10 +237,321 @@ func SearchShort(res *client.SearchResponse, st ui.Styles) string {
 			compactHitPreview(h, 120),
 		)
 	}
-	if len(compacted) > limit {
-		fmt.Fprintf(&b, "more:    +%d more hit(s)\n", len(compacted)-limit)
+	if len(res.Hits) > limit {
+		fmt.Fprintf(&b, "more:    +%d more hit(s)\n", len(res.Hits)-limit)
 	}
 	return b.String()
+}
+
+const (
+	shortAggLimit    = 5
+	shortBucketLimit = 5
+)
+
+func writeSearchShortAggs(b *strings.Builder, aggs map[string]any) {
+	names := make([]string, 0, len(aggs))
+	for k := range aggs {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+
+	limit := min(len(names), shortAggLimit)
+	if len(names) > limit {
+		fmt.Fprintf(b, "aggs:    %d aggregation(s) (+%d more)\n", len(names), len(names)-limit)
+	} else {
+		fmt.Fprintf(b, "aggs:    %d aggregation(s)\n", len(names))
+	}
+	for i := 0; i < limit; i++ {
+		name := names[i]
+		summary := Truncate(sanitizeLine(summarizeAggregationValue(aggs[name])), 130)
+		fmt.Fprintf(b, "  %s: %s\n", Truncate(sanitizeLine(name), 36), summary)
+	}
+}
+
+func summarizeAggregationValue(v any) string {
+	if v == nil {
+		return "null"
+	}
+	m, isMap := v.(map[string]any)
+	if !isMap {
+		if s, ok := tryFormatAggScalar(v); ok {
+			return s
+		}
+		if encoded, err := encodeJSONCompact(v); err == nil {
+			return string(encoded)
+		}
+		return fmt.Sprintf("%v", v)
+	}
+	if len(m) == 0 {
+		return "{}"
+	}
+	if buckets, ok := m["buckets"].([]any); ok {
+		return summarizeAggBucketSlice(buckets)
+	}
+	if bMap, ok := m["buckets"].(map[string]any); ok {
+		return summarizeAggBucketMap(bMap)
+	}
+	if vMap, ok := m["values"].(map[string]any); ok {
+		return summarizeAggValuesMap(vMap)
+	}
+	if val, hasVal := m["value"]; hasVal && isSingleValueMetricMap(m) {
+		if vs, ok := m["value_as_string"].(string); ok && strings.TrimSpace(vs) != "" {
+			return vs
+		}
+		return formatAggScalar(val)
+	}
+	return summarizeAggCompositeMap(m)
+}
+
+func isSingleValueMetricMap(m map[string]any) bool {
+	for k := range m {
+		switch k {
+		case "value", "value_as_string", "keys", "normalized_value":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func summarizeAggBucketSlice(buckets []any) string {
+	if len(buckets) == 0 {
+		return "0 buckets"
+	}
+	limit := min(len(buckets), shortBucketLimit)
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		bm, ok := buckets[i].(map[string]any)
+		if !ok {
+			parts = append(parts, formatAggScalar(buckets[i]))
+			continue
+		}
+		key := extractAggBucketKey(bm, i)
+		entry := fmt.Sprintf("%s=%s", key, formatAggScalar(bm["doc_count"]))
+		if subs := extractBucketSubMetrics(bm); len(subs) > 0 {
+			entry += "(" + strings.Join(subs, ",") + ")"
+		}
+		parts = append(parts, entry)
+	}
+	out := strings.Join(parts, ", ")
+	if len(buckets) > limit {
+		out += fmt.Sprintf(" (+%d more)", len(buckets)-limit)
+	}
+	return out
+}
+
+func extractAggBucketKey(bm map[string]any, idx int) string {
+	if ks, ok := bm["key_as_string"].(string); ok && strings.TrimSpace(ks) != "" {
+		return ks
+	}
+	if k, exists := bm["key"]; exists && k != nil {
+		if km, isMap := k.(map[string]any); isMap {
+			return formatCompositeBucketKey(km)
+		}
+		return formatAggScalar(k)
+	}
+	fromStr := extractRangeBound(bm, "from_as_string", "from")
+	toStr := extractRangeBound(bm, "to_as_string", "to")
+	if fromStr != "*" || toStr != "*" {
+		return fromStr + ".." + toStr
+	}
+	return fmt.Sprintf("#%d", idx+1)
+}
+
+func formatCompositeBucketKey(km map[string]any) string {
+	keys := make([]string, 0, len(km))
+	for k := range km {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	vals := make([]string, 0, len(keys))
+	for _, k := range keys {
+		vals = append(vals, formatAggScalar(km[k]))
+	}
+	return strings.Join(vals, "/")
+}
+
+func extractRangeBound(bm map[string]any, strKey, rawKey string) string {
+	if s, ok := bm[strKey].(string); ok && strings.TrimSpace(s) != "" {
+		return s
+	}
+	if v, ok := bm[rawKey]; ok && v != nil {
+		return formatAggScalar(v)
+	}
+	return "*"
+}
+
+func extractBucketSubMetrics(bm map[string]any) []string {
+	var keys []string
+	for k := range bm {
+		switch k {
+		case "key", "key_as_string", "doc_count", "from", "to", "from_as_string", "to_as_string", "bg_count", "score", "doc_count_error_upper_bound":
+		default:
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	sort.Strings(keys)
+	limit := min(len(keys), 2)
+	out := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		k := keys[i]
+		if subMap, ok := bm[k].(map[string]any); ok {
+			if val, hasVal := subMap["value"]; hasVal && isSingleValueMetricMap(subMap) {
+				out = append(out, fmt.Sprintf("%s=%s", k, formatAggScalar(val)))
+			}
+		}
+	}
+	return out
+}
+
+func summarizeAggBucketMap(bMap map[string]any) string {
+	if len(bMap) == 0 {
+		return "0 buckets"
+	}
+	keys := make([]string, 0, len(bMap))
+	for k := range bMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	limit := min(len(keys), shortBucketLimit)
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		k := keys[i]
+		if bm, ok := bMap[k].(map[string]any); ok {
+			if dc, hasDC := bm["doc_count"]; hasDC {
+				parts = append(parts, fmt.Sprintf("%s=%s", k, formatAggScalar(dc)))
+				continue
+			}
+			parts = append(parts, fmt.Sprintf("%s=%s", k, summarizeAggregationValue(bm)))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s", k, formatAggScalar(bMap[k])))
+	}
+	out := strings.Join(parts, ", ")
+	if len(keys) > limit {
+		out += fmt.Sprintf(" (+%d more)", len(keys)-limit)
+	}
+	return out
+}
+
+func summarizeAggValuesMap(vMap map[string]any) string {
+	if len(vMap) == 0 {
+		return "{}"
+	}
+	keys := make([]string, 0, len(vMap))
+	for k := range vMap {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		fi, ei := strconv.ParseFloat(keys[i], 64)
+		fj, ej := strconv.ParseFloat(keys[j], 64)
+		if ei == nil && ej == nil && fi != fj {
+			return fi < fj
+		}
+		return keys[i] < keys[j]
+	})
+	limit := min(len(keys), shortBucketLimit)
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		k := keys[i]
+		parts = append(parts, fmt.Sprintf("%s=%s", k, formatAggScalar(vMap[k])))
+	}
+	out := strings.Join(parts, ", ")
+	if len(keys) > limit {
+		out += fmt.Sprintf(" (+%d more)", len(keys)-limit)
+	}
+	return out
+}
+
+func summarizeAggCompositeMap(m map[string]any) string {
+	priority := map[string]int{
+		"doc_count": 0,
+		"count":     1,
+		"min":       2,
+		"avg":       3,
+		"max":       4,
+		"sum":       5,
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		pi, oki := priority[keys[i]]
+		pj, okj := priority[keys[j]]
+		switch {
+		case oki && okj:
+			return pi < pj
+		case oki:
+			return true
+		case okj:
+			return false
+		default:
+			return keys[i] < keys[j]
+		}
+	})
+	limit := min(len(keys), shortBucketLimit)
+	parts := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		k := keys[i]
+		val := m[k]
+		if s, ok := tryFormatAggScalar(val); ok {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, s))
+			continue
+		}
+		if subMap, ok := val.(map[string]any); ok {
+			parts = append(parts, fmt.Sprintf("%s=(%s)", k, summarizeAggregationValue(subMap)))
+			continue
+		}
+		if encoded, err := encodeJSONCompact(val); err == nil {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, string(encoded)))
+		}
+	}
+	out := strings.Join(parts, " ")
+	if len(keys) > limit {
+		out += fmt.Sprintf(" (+%d more)", len(keys)-limit)
+	}
+	return out
+}
+
+func formatAggScalar(v any) string {
+	if s, ok := tryFormatAggScalar(v); ok {
+		return s
+	}
+	if encoded, err := encodeJSONCompact(v); err == nil {
+		return string(encoded)
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+func tryFormatAggScalar(v any) (string, bool) {
+	if v == nil {
+		return "null", true
+	}
+	switch val := v.(type) {
+	case string:
+		return val, true
+	case json.Number:
+		return val.String(), true
+	case bool:
+		return strconv.FormatBool(val), true
+	case int:
+		return strconv.Itoa(val), true
+	case int64:
+		return strconv.FormatInt(val, 10), true
+	case float64:
+		if val >= -9007199254740992 && val <= 9007199254740992 && val == float64(int64(val)) {
+			return strconv.FormatInt(int64(val), 10), true
+		}
+		s := strconv.FormatFloat(val, 'f', 3, 64)
+		s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+		return s, true
+	default:
+		return "", false
+	}
 }
 
 const shortTabularRowLimit = 10

@@ -1025,3 +1025,475 @@ func TestDiagnoseClosedIndexWriteBlocksAndRolloverMisconfig(t *testing.T) {
 		t.Fatalf("expected full ROLLOVER_MISCONFIGURED details, got %+v", f)
 	}
 }
+
+func TestRolloverFalsePositivesMultiWriteAliasAndESWildcard(t *testing.T) {
+	fTrue := true
+	fFalse := false
+
+	t.Run("healthy rolled-over cluster with multi-index read aliases and historical generations emits 0 findings", func(t *testing.T) {
+		op := &client.IndexOperationalSnapshot{
+			Indices: []client.IndexInfo{
+				{Index: "events-000001", Health: "green", Status: "close"},
+				{Index: "events-000002", Health: "green", Status: "open"},
+				{Index: "events-000003", Health: "green", Status: "open"},
+				{Index: "logs-[prod]-2026.04.18-000001", Health: "green", Status: "open"},
+				{Index: "logs-[prod]-2026.04.19-000002", Health: "green", Status: "open"},
+			},
+			Aliases: []client.IndexAliasBinding{
+				{Alias: "events-all", Index: "events-000002", IsWriteIndex: &fFalse},
+				{Alias: "events-all", Index: "events-000003", IsWriteIndex: &fFalse},
+				{Alias: "events-write", Index: "events-000002", IsWriteIndex: &fFalse},
+				{Alias: "events-write", Index: "events-000003", IsWriteIndex: &fTrue},
+				{Alias: "logs-read", Index: "logs-[prod]-2026.04.18-000001", IsWriteIndex: &fFalse},
+				{Alias: "logs-read", Index: "logs-[prod]-2026.04.19-000002", IsWriteIndex: &fFalse},
+				{Alias: "logs-write", Index: "logs-[prod]-2026.04.19-000002", IsWriteIndex: &fTrue},
+			},
+			WriteBlocks: map[string][]string{
+				"events-000002":                 {"write"},
+				"logs-[prod]-2026.04.18-000001": {"read_only"},
+			},
+			RolloverConfigs: []client.IndexRolloverConfig{
+				{Index: "events-000001", Source: "ilm", Policy: "events-ilm", PolicyHasRollover: true},
+				{Index: "events-000002", Source: "ilm", Policy: "events-ilm", RolloverAlias: "events-write", PolicyHasRollover: true},
+				{Index: "events-000003", Source: "ilm", Policy: "events-ilm", RolloverAlias: "events-write", PolicyHasRollover: true},
+				{Index: "logs-[prod]-2026.04.18-000001", Source: "ilm", Policy: "logs-ilm", RolloverAlias: "logs-write", PolicyHasRollover: true},
+				{Index: "logs-[prod]-2026.04.19-000002", Source: "ilm", Policy: "logs-ilm", RolloverAlias: "logs-write", PolicyHasRollover: true},
+			},
+			TemplatePatterns: []string{"events-*", "logs-[prod]-*"},
+			TemplatesChecked: true,
+		}
+		findings := checkIndexOperationalStates(op, "green")
+		// Only CLOSED_INDEX (SeverityInfo) for unaliased events-000001 should appear; 0 rollover and 0 write-block findings.
+		if len(findings) != 1 || findings[0].Code != "CLOSED_INDEX" || findings[0].Severity != SeverityInfo {
+			t.Fatalf("expected only SeverityInfo CLOSED_INDEX on healthy rolled-over cluster, got %+v", findings)
+		}
+	})
+
+	t.Run("write alias stuck on older generation 000000 still flags newest 000001 and skips historical series spam", func(t *testing.T) {
+		op := &client.IndexOperationalSnapshot{
+			Indices: []client.IndexInfo{
+				{Index: "billing-events-000000", Health: "green", Status: "open"},
+				{Index: "billing-events-000001", Health: "green", Status: "open"},
+				{Index: "metrics-000001", Health: "green", Status: "open"},
+				{Index: "metrics-000002", Health: "green", Status: "open"},
+				{Index: "metrics-000003", Health: "green", Status: "open"},
+			},
+			Aliases: []client.IndexAliasBinding{
+				{Alias: "billing-events-write", Index: "billing-events-000000", IsWriteIndex: &fTrue},
+				{Alias: "metrics-write", Index: "metrics-000003", IsWriteIndex: &fTrue},
+			},
+			RolloverConfigs: []client.IndexRolloverConfig{
+				{Index: "billing-events-000001", Source: "ilm", Policy: "billing-ilm", RolloverAlias: "billing-events-write", PolicyHasRollover: true},
+				{Index: "metrics-000001", Source: "ilm", Policy: "metrics-ilm", RolloverAlias: "metrics-write", PolicyHasRollover: true},
+				{Index: "metrics-000002", Source: "ilm", Policy: "metrics-ilm", RolloverAlias: "metrics-write", PolicyHasRollover: true},
+				{Index: "metrics-000003", Source: "ilm", Policy: "metrics-ilm", RolloverAlias: "metrics-write", PolicyHasRollover: true},
+			},
+			TemplatePatterns: []string{"billing-events-*"},
+			TemplatesChecked: true,
+		}
+		findings := checkIndexOperationalStates(op, "green")
+		if len(findings) != 2 {
+			t.Fatalf("expected 2 rollover findings (billing-events-000001 + metrics-000003 only), got %+v", findings)
+		}
+		if findings[0].Indices[0] != "billing-events-000001" || !strings.Contains(findings[0].Explanation, "points to [billing-events-000000]") {
+			t.Fatalf("expected billing-events-000001 flagged when write alias points to older 000000, got %+v", findings[0])
+		}
+		if findings[1].Indices[0] != "metrics-000003" || !strings.Contains(findings[1].Explanation, "no index template matches metrics-*") {
+			t.Fatalf("expected missing template reported only on highest open generation metrics-000003, got %+v", findings[1])
+		}
+	})
+
+	t.Run("ISM RED note attaches to non-empty RolloverAlias misconfig but never flags healthy ISM index", func(t *testing.T) {
+		op := &client.IndexOperationalSnapshot{
+			Indices: []client.IndexInfo{
+				{Index: "healthy-ism-000001", Status: "open"},
+				{Index: "broken-ism-000001", Status: "open"},
+			},
+			Aliases: []client.IndexAliasBinding{
+				{Alias: "healthy-write", Index: "healthy-ism-000001", IsWriteIndex: &fTrue},
+			},
+			RolloverConfigs: []client.IndexRolloverConfig{
+				{Index: "healthy-ism-000001", Source: "ism", Policy: "pol-ok", RolloverAlias: "healthy-write", PolicyHasRollover: true},
+				{Index: "broken-ism-000001", Source: "ism", Policy: "pol-bad", RolloverAlias: "missing-write", PolicyHasRollover: true},
+			},
+			TemplatePatterns: []string{"*"},
+			TemplatesChecked: true,
+		}
+		findings := checkIndexOperationalStates(op, "red")
+		if len(findings) != 1 || findings[0].Indices[0] != "broken-ism-000001" {
+			t.Fatalf("expected only broken-ism-000001 flagged on RED cluster, got %+v", findings)
+		}
+		if !strings.Contains(findings[0].Explanation, "cluster RED state pauses OpenSearch ISM job execution") {
+			t.Fatalf("expected ISM RED note even when RolloverAlias is non-empty, got %q", findings[0].Explanation)
+		}
+	})
+
+	t.Run("MULTI_WRITE_ALIAS detected without duplicate rollover finding and wildcard matches ES semantics", func(t *testing.T) {
+		op := &client.IndexOperationalSnapshot{
+			Indices: []client.IndexInfo{
+				{Index: "app-000001", Status: "open"},
+				{Index: "app-000002", Status: "open"},
+			},
+			Aliases: []client.IndexAliasBinding{
+				{Alias: "app-write", Index: "app-000001", IsWriteIndex: &fTrue},
+				{Alias: "app-write", Index: "app-000002", IsWriteIndex: &fTrue},
+			},
+			RolloverConfigs: []client.IndexRolloverConfig{
+				{Index: "app-000001", Source: "ilm", Policy: "app-ilm", RolloverAlias: "app-write", PolicyHasRollover: true},
+				{Index: "app-000002", Source: "ilm", Policy: "app-ilm", RolloverAlias: "app-write", PolicyHasRollover: true},
+			},
+			TemplatePatterns: []string{"app-*"},
+			TemplatesChecked: true,
+		}
+		findings := checkIndexOperationalStates(op, "green")
+		if len(findings) != 1 || findings[0].Code != "MULTI_WRITE_ALIAS" || findings[0].Severity != SeverityWarning {
+			t.Fatalf("expected single MULTI_WRITE_ALIAS warning without duplicate ROLLOVER_MISCONFIGURED, got %+v", findings)
+		}
+		if !strings.Contains(findings[0].Fix, "POST /_aliases") || !strings.Contains(findings[0].Explanation, "app-000001, app-000002") {
+			t.Fatalf("unexpected MULTI_WRITE_ALIAS finding: %+v", findings[0])
+		}
+
+		// Direct checkExplicitRolloverAliasBindings when not already covered flags multiple write indices.
+		reasons := checkExplicitRolloverAliasBindings("app-000002", "app-write", op.Aliases, false)
+		if len(reasons) != 1 || !strings.Contains(reasons[0], "multiple indices") {
+			t.Fatalf("expected direct checkExplicitRolloverAliasBindings to report multi-write, got %v", reasons)
+		}
+
+		if !matchESWildcard("logs-[env]-*", "LOGS-[ENV]-000001") {
+			t.Fatal("expected literal bracket match in matchESWildcard")
+		}
+		if matchESWildcard("logs-?-*", "logs-a-000001") || !matchESWildcard("logs-?-*", "logs-?-000001") {
+			t.Fatal("expected '?' to be matched literally in matchESWildcard")
+		}
+	})
+}
+
+func TestWriteBlocksClosedAliasedFixAndTargetCapping(t *testing.T) {
+	fTrue := true
+	indices := make([]client.IndexInfo, 0, 17)
+	writeBlocks := make(map[string][]string, 15)
+	for i := 1; i <= 15; i++ {
+		closedArch := "cold-archive-" + itoaTest(2000+i)
+		indices = append(indices, client.IndexInfo{Index: closedArch, Status: "close"})
+		openBlk := "flood-idx-" + itoaTest(i)
+		indices = append(indices, client.IndexInfo{Index: openBlk, Status: "open"})
+		writeBlocks[openBlk] = []string{"read_only_allow_delete"}
+	}
+	indices = append(indices,
+		client.IndexInfo{Index: "active-closed-1", Status: "close"},
+		client.IndexInfo{Index: "active-closed-2", Status: "close"},
+		client.IndexInfo{Index: "orders-000001", Status: "open"},
+		client.IndexInfo{Index: "orders-000002", Status: "open"},
+	)
+	// Superseded generation orders-000001 still marked as effective write index must not be skipped.
+	writeBlocks["orders-000001"] = []string{"write"}
+
+	op := &client.IndexOperationalSnapshot{
+		Indices: indices,
+		Aliases: []client.IndexAliasBinding{
+			{Alias: "search-live", Index: "active-closed-1"},
+			{Alias: "search-live", Index: "active-closed-2"},
+			{Alias: "orders-write", Index: "orders-000001", IsWriteIndex: &fTrue},
+		},
+		WriteBlocks: writeBlocks,
+	}
+
+	findings := checkIndexOperationalStates(op, "green")
+	byCode := make(map[string]Finding, len(findings))
+	for _, f := range findings {
+		byCode[f.Code] = f
+	}
+
+	closedF, ok := byCode["CLOSED_INDEX"]
+	if !ok || closedF.Severity != SeverityWarning {
+		t.Fatalf("expected CLOSED_INDEX warning, got %+v", closedF)
+	}
+	if !strings.Contains(closedF.Fix, "/active-closed-1,active-closed-2/_open") || strings.Contains(closedF.Fix, "cold-archive-") {
+		t.Fatalf("expected CLOSED_INDEX Fix to target only aliased closed indices, got %q", closedF.Fix)
+	}
+
+	blkF, ok := byCode["INDEX_WRITE_BLOCK"]
+	if !ok || len(blkF.Indices) != 16 {
+		t.Fatalf("expected 16 blocked indices (15 flood + orders-000001 active write), got %+v", blkF)
+	}
+	if !strings.Contains(blkF.Fix, `'/*,-.*/_settings?expand_wildcards=open&ignore_unavailable=true'`) {
+		t.Fatalf("expected >10 blocked indices to use wildcard settings endpoint, got %q", blkF.Fix)
+	}
+
+	// >10 unaliased closed indices cap URL targets to first 10 indices.
+	unaliasedOp := &client.IndexOperationalSnapshot{Indices: indices[:30]}
+	unaliasedFindings := checkIndexOperationalStates(unaliasedOp, "green")
+	if len(unaliasedFindings) != 1 || unaliasedFindings[0].Severity != SeverityInfo ||
+		!strings.Contains(unaliasedFindings[0].Fix, "first 10 of 15") ||
+		strings.Contains(unaliasedFindings[0].Fix, "cold-archive-2015") {
+		t.Fatalf("expected >10 unaliased closed indices to cap /_open URL at 10, got %+v", unaliasedFindings)
+	}
+}
+
+func TestDedicatedCacheTierDiskExemptionAndCircuitBreakerPressure(t *testing.T) {
+	for _, role := range []string{"f", "fr", "frozen", "data_frozen", "s", "search", "data_frozen,remote_cluster_client"} {
+		if !isDedicatedCacheTierRole(role) {
+			t.Fatalf("expected isDedicatedCacheTierRole(%q) == true", role)
+		}
+	}
+	for _, role := range []string{"", "-", "m", "d", "df", "cf", "cdfhilmrstw", "data_hot", "data_cold", "data_content", "data_cold,data_frozen"} {
+		if isDedicatedCacheTierRole(role) {
+			t.Fatalf("expected isDedicatedCacheTierRole(%q) == false", role)
+		}
+	}
+
+	// Dedicated data_frozen at 97% disk plus old low-pressure breaker trips exits OK (0).
+	rep, err := DiagnoseSnapshot(context.Background(), nil, Snapshot{
+		Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+		Health: &client.ClusterHealth{ClusterName: "es-frozen", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
+		Nodes: []client.NodeInfo{
+			{Name: "hot-01", Role: "data_hot", HeapPercent: 50, DiskUsedPercent: 45.0, DiskAvailBytes: 400 << 30},
+			{Name: "frozen-01", Role: "data_frozen", HeapPercent: 62, DiskUsedPercent: 97.5, DiskAvailBytes: 50 << 30},
+		},
+		Breakers: []client.CircuitBreakerStat{
+			{NodeName: "hot-01", Name: "parent", LimitBytes: 1000, EstimatedBytes: 550, Tripped: 1},
+			{NodeName: "hot-01", Name: "fielddata", LimitBytes: 1000, EstimatedBytes: 200, Tripped: 3},
+			{NodeName: "hot-01", Name: "request", LimitBytes: 1000, EstimatedBytes: 0, Tripped: 2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiagnoseSnapshot failed: %v", err)
+	}
+	if rep.Summary.MaxDiskUsedPercent != 45.0 || rep.Summary.MaxHeapPercent != 62 {
+		t.Fatalf("expected frozen disk exempted from MaxDiskUsedPercent while tracking MaxHeapPercent, got %+v", rep.Summary)
+	}
+	if rep.ExitCode != exitcode.OK || len(rep.Findings) != 3 {
+		t.Fatalf("expected ExitCode=0 with 3 SeverityInfo historical breaker findings, got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if f.Severity != SeverityInfo || !strings.Contains(f.Explanation, "since JVM start (current estimated") {
+			t.Fatalf("expected SeverityInfo and cumulative-counter explanation, got %+v", f)
+		}
+	}
+
+	// Imminent >=90% breaker pressure with Tripped==0 -> SeverityWarning (ExitCode 1).
+	imminentRep, err := DiagnoseSnapshot(context.Background(), nil, Snapshot{
+		Health: &client.ClusterHealth{ClusterName: "es-imminent", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+		Breakers: []client.CircuitBreakerStat{
+			{NodeName: "hot-01", Name: "fielddata", LimitBytes: 1000, EstimatedBytes: 915, Tripped: 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiagnoseSnapshot failed: %v", err)
+	}
+	if imminentRep.ExitCode != exitcode.Warning || len(imminentRep.Findings) != 1 || imminentRep.Findings[0].Severity != SeverityWarning {
+		t.Fatalf("expected Warning for 91.5%% fielddata with 0 trips, got %+v", imminentRep)
+	}
+	if !strings.Contains(imminentRep.Findings[0].Explanation, `at 91.5% of "fielddata" circuit breaker limit (0 trips so far, imminent trip risk)`) {
+		t.Fatalf("unexpected imminent breaker explanation: %q", imminentRep.Findings[0].Explanation)
+	}
+}
+
+func TestFlavorCoordinatedDiagnoseESAndOpErrWarning(t *testing.T) {
+	var ismCalls atomic.Int32
+	var dependentArrived atomic.Int32
+	bothDependentArrived := make(chan struct{})
+	var closeDep sync.Once
+	markDependent := func() {
+		if dependentArrived.Add(1) >= 2 {
+			closeDep.Do(func() { close(bothDependentArrived) })
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "_ism/") {
+			ismCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if strings.Contains(r.URL.Path, "_ilm/explain") {
+			markDependent()
+			_, _ = w.Write([]byte(`{"indices":{}}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"es1","cluster_name":"coord-es","version":{"number":"8.17.0"}}`))
+		case "/_cluster/health":
+			select {
+			case <-bothDependentArrived:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte(`{"cluster_name":"coord-es","status":"green","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":1,"active_shards":1,"unassigned_shards":0}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"es1","ip":"127.0.0.1","node.role":"d","master":"*","cpu":"5","load_1m":"0.1","heap.percent":"30","ram.percent":"40","disk.used_percent":"20.0","disk.avail":"500000000000","disk.total":"1000000000000"}]`))
+		case "/_cat/indices":
+			markDependent()
+			_, _ = w.Write([]byte(`[]`))
+		case "/_nodes/stats/breaker":
+			_, _ = w.Write([]byte(`{"nodes":{}}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	rep, err := Diagnose(context.Background(), c)
+	if err != nil {
+		t.Fatalf("Diagnose timed out or failed: %v", err)
+	}
+	if ismCalls.Load() != 0 {
+		t.Fatalf("expected 0 ISM calls on Elasticsearch cluster, got %d", ismCalls.Load())
+	}
+	if rep.ExitCode != exitcode.OK {
+		t.Fatalf("expected OK report on healthy coordinated ES cluster, got %+v", rep)
+	}
+
+	// Verify non-ignorable opErr surfaces in rep.Warnings while 403/404/501 opErr is ignored.
+	warnRep := &Report{Status: "green"}
+	appendOptionalTelemetryWarnings(warnRep, nil, nil, exitcode.New(exitcode.Auth, "forbidden", nil))
+	if len(warnRep.Warnings) != 0 {
+		t.Fatalf("expected 403 opErr to be ignored, got %v", warnRep.Warnings)
+	}
+	appendOptionalTelemetryWarnings(warnRep, nil, nil, errors.New("GET /_cat/indices failed (HTTP 500)"))
+	if len(warnRep.Warnings) != 1 || !strings.Contains(warnRep.Warnings[0], "could not query index operational state:") {
+		t.Fatalf("expected non-ignorable opErr in rep.Warnings, got %v", warnRep.Warnings)
+	}
+}
+
+func TestFlavorCoordinatedDiagnoseOpenSearch(t *testing.T) {
+	var ilmCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "_ilm/") {
+			ilmCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if strings.Contains(r.URL.Path, "_ism/explain") {
+			_, _ = w.Write([]byte(`{"total_managed_indices":0}`))
+			return
+		}
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"name":"os1","cluster_name":"coord-os","version":{"distribution":"opensearch","number":"2.18.0"}}`))
+		case "/_cluster/health":
+			_, _ = w.Write([]byte(`{"cluster_name":"coord-os","status":"green","number_of_nodes":1,"number_of_data_nodes":1,"active_primary_shards":1,"active_shards":1,"unassigned_shards":0}`))
+		case "/_cat/nodes":
+			_, _ = w.Write([]byte(`[{"name":"os1","ip":"127.0.0.1","node.role":"dimr","master":"*","cpu":"5","load_1m":"0.1","heap.percent":"30","ram.percent":"40","disk.used_percent":"20.0","disk.avail":"500000000000","disk.total":"1000000000000"}]`))
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, err := client.New(config.Resolved{URL: srv.URL, Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	rep, err := Diagnose(context.Background(), c)
+	if err != nil {
+		t.Fatalf("OpenSearch Diagnose failed: %v", err)
+	}
+	if ilmCalls.Load() != 0 {
+		t.Fatalf("expected 0 /_ilm/explain calls on OpenSearch cluster, got %d", ilmCalls.Load())
+	}
+	if rep.ExitCode != exitcode.OK {
+		t.Fatalf("expected OK on healthy OpenSearch cluster, got %+v", rep)
+	}
+}
+
+func TestTieredReplicaExplainRemediationAndMergeFindings(t *testing.T) {
+	// 6 data nodes total: 2 data_hot hold shard copies (same_shard NO), 4 warm/cold reject via data_tier NO.
+	tieredExp := &client.AllocationExplain{
+		Index:        "logs-hot-000001",
+		Shard:        0,
+		Primary:      false,
+		CurrentState: "unassigned",
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{NodeName: "hot-1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "same_shard", Decision: "NO", Explanation: "a copy of this shard is already allocated to this node"}}},
+			{NodeName: "hot-2", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "same_shard", Decision: "NO", Explanation: "a copy of this shard is already allocated to this node"}}},
+			{NodeName: "warm-1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "data_tier", Decision: "NO", Explanation: "node does not match index setting [index.routing.allocation.include] filters [_tier_preference:\"data_hot\"]"}}},
+			{NodeName: "warm-2", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "data_tier", Decision: "NO", Explanation: "node does not match index setting [index.routing.allocation.include] filters [_tier_preference:\"data_hot\"]"}}},
+			{NodeName: "cold-1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "data_tier", Decision: "NO", Explanation: "node does not match tier"}}},
+			{NodeName: "cold-2", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "data_tier", Decision: "NO", Explanation: "node does not match tier"}}},
+		},
+	}
+	fTier := TranslateExplain(tieredExp, 6, 1, []string{"logs-hot-000001"})
+	if fTier.Code != "EXCESS_REPLICAS" || !strings.Contains(fTier.Fix, `{"index":{"number_of_replicas":1}}`) {
+		t.Fatalf("expected EXCESS_REPLICAS recommending number_of_replicas:1 (not 5), got %+v", fTier)
+	}
+
+	// Index-level vs cluster-level ALLOCATION_DISABLED.
+	fIdxEnable := TranslateExplain(&client.AllocationExplain{
+		Index:        "orders",
+		Shard:        0,
+		Primary:      false,
+		CurrentState: "unassigned",
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{NodeName: "n1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "enable", Decision: "NO", Explanation: "no allocations are allowed due to index.routing.allocation.enable=none"}}},
+		},
+	}, 2, 1, []string{"orders"})
+	if fIdxEnable.Code != "ALLOCATION_DISABLED" || !strings.Contains(fIdxEnable.Fix, "/orders/_settings") || !strings.Contains(fIdxEnable.Fix, `"enable":null`) {
+		t.Fatalf("expected index-level allocation enable fix, got %+v", fIdxEnable)
+	}
+
+	fClusterEnable := TranslateExplain(&client.AllocationExplain{
+		Index:        "orders",
+		Shard:        0,
+		Primary:      true,
+		CurrentState: "unassigned",
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{NodeName: "n1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "enable", Decision: "NO", Explanation: "no allocations are allowed due to cluster.routing.allocation.enable=none"}}},
+		},
+	}, 2, 1, []string{"orders"})
+	if !strings.Contains(fClusterEnable.Fix, `"persistent":{"cluster.routing.allocation.enable":null}`) || !strings.Contains(fClusterEnable.Fix, `"transient":{"cluster.routing.allocation.enable":null}`) {
+		t.Fatalf("expected cluster enable fix to clear both persistent and transient, got %q", fClusterEnable.Fix)
+	}
+
+	// routingMismatchFix must NOT emit :null on exclude or _tier_preference.
+	fixExclude := routingMismatchFix("orders", "filter", `node matches index setting [index.routing.allocation.exclude] filters [_name:"dying-node-2"]`)
+	if strings.Contains(fixExclude, ":null") {
+		t.Fatalf("exclude routing filter must not recommend :null clear, got %q", fixExclude)
+	}
+	fixTierPref := routingMismatchFix("orders", "data_tier", `node does not match index setting [index.routing.allocation.include] filters [_tier_preference:"data_warm"]`)
+	if strings.Contains(fixTierPref, ":null") {
+		t.Fatalf("_tier_preference filter must not recommend :null clear, got %q", fixTierPref)
+	}
+
+	// mergeFindings updates EXCESS_REPLICAS Fix across merged indices (capped at 10) and keeps distinct routing filter attrs separate.
+	excessBatch := make([]Finding, 0, 12)
+	for i := 1; i <= 12; i++ {
+		idx := "logs-" + strings.Repeat("0", max(0, 2-len(itoaTest(i)))) + itoaTest(i)
+		expCopy := *tieredExp
+		expCopy.Index = idx
+		excessBatch = append(excessBatch, TranslateExplain(&expCopy, 6, 1, []string{idx}))
+	}
+	mergedExcess := mergeFindings(excessBatch)
+	if len(mergedExcess) != 1 || len(mergedExcess[0].Indices) != 12 || !strings.Contains(mergedExcess[0].Fix, "logs-01,logs-02") || strings.Contains(mergedExcess[0].Fix, "logs-11") {
+		t.Fatalf("expected merged EXCESS_REPLICAS with URL capped at 10 indices, got %+v", mergedExcess)
+	}
+
+	fRack := TranslateExplain(&client.AllocationExplain{
+		Index: "idx-rack", Shard: 0, Primary: false, CurrentState: "unassigned",
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{NodeName: "n1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "filter", Decision: "NO", Explanation: `node does not match index setting [index.routing.allocation.require] filters [rack:"r1"]`}}},
+		},
+	}, 2, 1, []string{"idx-rack"})
+	fZone := TranslateExplain(&client.AllocationExplain{
+		Index: "idx-zone", Shard: 0, Primary: false, CurrentState: "unassigned",
+		NodeAllocationDecisions: []client.NodeAllocationDecision{
+			{NodeName: "n1", NodeDecision: "no", Deciders: []client.ExplainDecider{{Decider: "filter", Decision: "NO", Explanation: `node does not match index setting [index.routing.allocation.require] filters [zone:"z1"]`}}},
+		},
+	}, 2, 1, []string{"idx-zone"})
+	mergedRouting := mergeFindings([]Finding{fRack, fZone})
+	if len(mergedRouting) != 2 {
+		t.Fatalf("expected distinct routing filter attributes (rack vs zone) not to merge into misleading Fix, got %+v", mergedRouting)
+	}
+}

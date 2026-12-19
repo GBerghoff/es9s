@@ -124,6 +124,9 @@ func (rt *cliRuntime) validateOutputFlags() error {
 	if rt.jsonFlag && (rt.shortFlag || rt.textFlag) {
 		return exitcode.New(exitcode.BadRequest, "--json cannot be combined with --short or --text", nil)
 	}
+	if rt.compactFlag && (rt.shortFlag || rt.textFlag) {
+		return exitcode.New(exitcode.BadRequest, "--compact cannot be combined with --short or --text", nil)
+	}
 	if rt.shortFlag && rt.textFlag {
 		return exitcode.New(exitcode.BadRequest, "--short cannot be combined with --text", nil)
 	}
@@ -134,7 +137,7 @@ func (rt *cliRuntime) validateOutputFlags() error {
 }
 
 func (rt *cliRuntime) useJSON() bool {
-	if rt.jsonFlag {
+	if rt.jsonFlag || rt.compactFlag {
 		return true
 	}
 	if rt.textFlag || rt.shortFlag {
@@ -269,23 +272,9 @@ func (rt *cliRuntime) resolveAuthWithStdin(cmd *cobra.Command) (stdinResolvedAut
 	return out, nil
 }
 
-func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Resolved, error) {
-	cfgPath, err := rt.effectiveConfigPath()
-	if err != nil {
-		return nil, config.Resolved{}, exitcode.New(exitcode.BadRequest, "resolve config path", err)
-	}
-	file, err := config.Load(cfgPath)
-	if err != nil {
-		return nil, config.Resolved{}, err
-	}
-
-	authVals, err := rt.resolveAuthWithStdin(cmd)
-	if err != nil {
-		return nil, config.Resolved{}, err
-	}
-
+func (rt *cliRuntime) globalOverrides(cmd *cobra.Command, authVals stdinResolvedAuth) config.Overrides {
 	flags := cmd.Flags()
-	resolved, err := config.Resolve(file, rt.env, config.Overrides{
+	return config.Overrides{
 		Profile:       rt.profile,
 		URL:           rt.url,
 		CloudID:       rt.cloudID,
@@ -311,7 +300,25 @@ func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Re
 		Timeout:       rt.timeout,
 		AllowWrite:    rt.allowWrite,
 		AllowWriteSet: flags.Changed("allow-write"),
-	})
+	}
+}
+
+func (rt *cliRuntime) buildClient(cmd *cobra.Command) (*client.Client, config.Resolved, error) {
+	cfgPath, err := rt.effectiveConfigPath()
+	if err != nil {
+		return nil, config.Resolved{}, exitcode.New(exitcode.BadRequest, "resolve config path", err)
+	}
+	file, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, config.Resolved{}, err
+	}
+
+	authVals, err := rt.resolveAuthWithStdin(cmd)
+	if err != nil {
+		return nil, config.Resolved{}, err
+	}
+
+	resolved, err := config.Resolve(file, rt.env, rt.globalOverrides(cmd, authVals))
 	if err != nil {
 		return nil, config.Resolved{}, err
 	}

@@ -4,12 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -61,7 +59,7 @@ type SnapshotShardFailure struct {
 	Status  string `json:"status,omitempty"`
 }
 
-// SnapshotInfo represents a parsed snapshot entry from `/_cat/snapshots/<repo>` enriched with `/_snapshot/<repo>/_all`.
+// SnapshotInfo represents a parsed snapshot entry from `/_cat/snapshots/<repo>` enriched with snapshot detail metadata.
 type SnapshotInfo struct {
 	Repository         string                 `json:"repository"`
 	ID                 string                 `json:"id"`
@@ -72,10 +70,12 @@ type SnapshotInfo struct {
 	Duration           string                 `json:"duration,omitempty"`
 	Indices            int                    `json:"indices"`
 	IndexNames         []string               `json:"index_names,omitempty"`
+	DataStreams        []string               `json:"data_streams,omitempty"`
 	IncludeGlobalState *bool                  `json:"include_global_state,omitempty"`
 	SuccessfulShards   int                    `json:"successful_shards"`
 	FailedShards       int                    `json:"failed_shards"`
 	TotalShards        int                    `json:"total_shards"`
+	FailedIndices      []string               `json:"failed_indices,omitempty"`
 	Failures           []SnapshotShardFailure `json:"failures,omitempty"`
 }
 
@@ -109,14 +109,17 @@ type IndexRolloverConfig struct {
 	RolloverAlias      string
 	PolicyHasRollover  bool
 	RolloverConditions string
+	IndexingComplete   bool
+	RolloverSkip       bool
 }
 
 // IndexOperationalSnapshot bundles user index open/close states, write blocks, aliases,
-// rollover lifecycle configs, and template patterns for cluster-wide operational checks.
+// immutability markers, rollover lifecycle configs, and template patterns for cluster-wide operational checks.
 type IndexOperationalSnapshot struct {
 	Indices          []IndexInfo
 	Aliases          []IndexAliasBinding
 	WriteBlocks      map[string][]string
+	ImmutableIndices map[string]bool
 	RolloverConfigs  []IndexRolloverConfig
 	TemplatePatterns []string
 	TemplatesChecked bool
@@ -279,6 +282,21 @@ func (c *Client) fetchISMErrors(ctx context.Context) ([]LifecycleError, error) {
 	return errs, err
 }
 
+func (c *Client) doISMExplain(ctx context.Context, method, basePath string, body []byte) (int, []byte, error) {
+	sizedPath := basePath + "?size=1000"
+	status, _, respBytes, _, err := c.doHTTP(ctx, method, sizedPath, body)
+	if err == nil && status == http.StatusBadRequest {
+		var plainStatus int
+		var plainBytes []byte
+		var plainErr error
+		plainStatus, _, plainBytes, _, plainErr = c.doHTTP(ctx, method, basePath, body)
+		if plainErr != nil || plainStatus != http.StatusBadRequest {
+			return plainStatus, plainBytes, plainErr
+		}
+	}
+	return status, respBytes, err
+}
+
 func (c *Client) fetchISMErrorsWithMatch(ctx context.Context) ([]LifecycleError, bool, error) {
 	attempts := []ismExplainAttempt{
 		{method: "POST", path: "/_plugins/_ism/explain", body: []byte(`{"filter":{"failed":true}}`)},
@@ -286,7 +304,7 @@ func (c *Client) fetchISMErrorsWithMatch(ctx context.Context) ([]LifecycleError,
 		{method: "GET", path: "/_opendistro/_ism/explain"},
 	}
 	for _, att := range attempts {
-		status, _, respBytes, _, err := c.doHTTP(ctx, att.method, att.path, att.body)
+		status, respBytes, err := c.doISMExplain(ctx, att.method, att.path, att.body)
 		if err != nil {
 			return nil, false, err
 		}
@@ -727,20 +745,70 @@ func matchClientRepoPatterns(repoName string, patterns []string) bool {
 
 // SnapshotsForRepos fetches and merges snapshots across the provided repositories, sorted newest-first.
 func (c *Client) SnapshotsForRepos(ctx context.Context, repos []SnapshotRepo) ([]SnapshotInfo, error) {
-	if len(repos) == 0 {
+	repoNames := make([]string, 0, len(repos))
+	for _, r := range repos {
+		if name := strings.TrimSpace(r.Name); name != "" {
+			repoNames = append(repoNames, name)
+		}
+	}
+	if len(repoNames) == 0 {
 		return []SnapshotInfo{}, nil
 	}
-	var merged []SnapshotInfo
-	seen := make(map[string]bool)
-	for _, r := range repos {
-		name := strings.TrimSpace(r.Name)
-		if name == "" {
-			continue
-		}
-		snaps, err := c.fetchCatSnapshots(ctx, name)
+
+	results := make([][]SnapshotInfo, len(repoNames))
+	if len(repoNames) == 1 {
+		snaps, err := c.fetchCatSnapshots(ctx, repoNames[0])
 		if err != nil {
 			return nil, err
 		}
+		results[0] = snaps
+	} else {
+		errs := make([]error, len(repoNames))
+		subCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for i, name := range repoNames {
+			wg.Add(1)
+			go func(idx int, repoName string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-subCtx.Done():
+					return
+				}
+				defer func() { <-sem }()
+
+				snaps, err := c.fetchCatSnapshots(subCtx, repoName)
+				if err != nil {
+					errs[idx] = err
+					cancel()
+					return
+				}
+				results[idx] = snaps
+			}(i, name)
+		}
+		wg.Wait()
+
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	total := 0
+	for _, snaps := range results {
+		total += len(snaps)
+	}
+	if total == 0 {
+		return []SnapshotInfo{}, nil
+	}
+
+	merged := make([]SnapshotInfo, 0, total)
+	seen := make(map[string]bool, total)
+	for _, snaps := range results {
 		for _, s := range snaps {
 			key := s.Repository + "\x00" + s.ID
 			if seen[key] {
@@ -749,9 +817,6 @@ func (c *Client) SnapshotsForRepos(ctx context.Context, repos []SnapshotRepo) ([
 			seen[key] = true
 			merged = append(merged, s)
 		}
-	}
-	if merged == nil {
-		return []SnapshotInfo{}, nil
 	}
 	SortSnapshotsNewestFirst(merged)
 	return merged, nil
@@ -862,15 +927,60 @@ func (c *Client) fetchCatSnapshots(ctx context.Context, repoTarget string) ([]Sn
 			TotalShards:      parseInt(r.TotalShards),
 		})
 	}
+	SortSnapshotsNewestFirst(out)
 	if len(out) > 0 && defaultRepo != "" {
 		c.enrichSnapshotsFromDetail(ctx, escaped, out)
 	}
 	return out, nil
 }
 
+const (
+	maxSnapshotDetailAllThreshold = 25
+	maxSnapshotDetailFailedExtra  = 10
+	snapshotDetailQueryParams     = "?ignore_unavailable=true&filter_path=snapshots.snapshot,snapshots.indices,snapshots.data_streams,snapshots.include_global_state,snapshots.failures"
+)
+
+func selectSnapshotDetailTarget(snaps []SnapshotInfo) string {
+	if len(snaps) <= maxSnapshotDetailAllThreshold {
+		return "_all"
+	}
+	escapedIDs := make([]string, 0, maxSnapshotDetailAllThreshold+maxSnapshotDetailFailedExtra)
+	seen := make(map[string]bool, maxSnapshotDetailAllThreshold+maxSnapshotDetailFailedExtra)
+	addID := func(id string) bool {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" || strings.Contains(trimmed, redact.RedactedValue) || seen[trimmed] {
+			return false
+		}
+		seen[trimmed] = true
+		escapedIDs = append(escapedIDs, url.PathEscape(trimmed))
+		return true
+	}
+
+	for i := 0; i < maxSnapshotDetailAllThreshold && i < len(snaps); i++ {
+		addID(snaps[i].ID)
+	}
+	extraFailed := 0
+	for i := maxSnapshotDetailAllThreshold; i < len(snaps) && extraFailed < maxSnapshotDetailFailedExtra; i++ {
+		st := snaps[i].Status
+		if st == "FAILED" || st == "PARTIAL" || snaps[i].FailedShards > 0 {
+			if addID(snaps[i].ID) {
+				extraFailed++
+			}
+		}
+	}
+	return strings.Join(escapedIDs, ",")
+}
+
 func (c *Client) enrichSnapshotsFromDetail(ctx context.Context, escapedRepo string, snaps []SnapshotInfo) {
-	reqPath := "/_snapshot/" + escapedRepo + "/_all"
+	target := selectSnapshotDetailTarget(snaps)
+	if target == "" {
+		return
+	}
+	reqPath := "/_snapshot/" + escapedRepo + "/" + target + snapshotDetailQueryParams
 	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err == nil && status == http.StatusBadRequest && target == "_all" {
+		status, _, respBytes, _, err = c.doHTTP(ctx, "GET", "/_snapshot/"+escapedRepo+"/_all", nil)
+	}
 	if err != nil || status != http.StatusOK || isEmptyJSONPayload(respBytes) {
 		return
 	}
@@ -878,6 +988,7 @@ func (c *Client) enrichSnapshotsFromDetail(ctx context.Context, escapedRepo stri
 		Snapshots []struct {
 			Snapshot           string   `json:"snapshot"`
 			Indices            []string `json:"indices"`
+			DataStreams        []string `json:"data_streams"`
 			IncludeGlobalState *bool    `json:"include_global_state"`
 			Failures           []struct {
 				Index   string     `json:"index"`
@@ -901,24 +1012,36 @@ func (c *Client) enrichSnapshotsFromDetail(ctx context.Context, escapedRepo stri
 			continue
 		}
 		if len(ds.Indices) > 0 {
-			names := make([]string, 0, len(ds.Indices))
-			for _, rawIdx := range ds.Indices {
-				clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
-				if clean != "" {
-					names = append(names, clean)
-				}
-			}
-			sort.Strings(names)
+			names := c.cleanSortedNames(ds.Indices)
 			snaps[idx].IndexNames = names
 			if snaps[idx].Indices == 0 {
 				snaps[idx].Indices = len(names)
 			}
+		}
+		if len(ds.DataStreams) > 0 {
+			snaps[idx].DataStreams = c.cleanSortedNames(ds.DataStreams)
 		}
 		if ds.IncludeGlobalState != nil {
 			v := *ds.IncludeGlobalState
 			snaps[idx].IncludeGlobalState = &v
 		}
 		if len(ds.Failures) > 0 {
+			failedSet := make(map[string]struct{}, len(ds.Failures))
+			for _, f := range ds.Failures {
+				cleanIdx := redact.SanitizeInline(c.scrub(strings.TrimSpace(f.Index)))
+				if cleanIdx != "" {
+					failedSet[cleanIdx] = struct{}{}
+				}
+			}
+			if len(failedSet) > 0 {
+				failedIndices := make([]string, 0, len(failedSet))
+				for fi := range failedSet {
+					failedIndices = append(failedIndices, fi)
+				}
+				sort.Strings(failedIndices)
+				snaps[idx].FailedIndices = failedIndices
+			}
+
 			limit := min(len(ds.Failures), 10)
 			failures := make([]SnapshotShardFailure, 0, limit)
 			for i := 0; i < limit; i++ {
@@ -933,6 +1056,24 @@ func (c *Client) enrichSnapshotsFromDetail(ctx context.Context, escapedRepo stri
 			snaps[idx].Failures = failures
 		}
 	}
+}
+
+func (c *Client) cleanSortedNames(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(item)))
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // SLMStatus queries `GET /_slm/status` for Elasticsearch Snapshot Lifecycle Management operational mode.
@@ -1057,28 +1198,42 @@ func (c *Client) fetchSLMPolicies(ctx context.Context) ([]SLMPolicyInfo, bool) {
 	return out, true
 }
 
-// IndexOperationalStates fetches lightweight open/closed user index state, write blocks,
-// alias bindings, and rollover policy/template configurations for `es9s doctor`.
-func (c *Client) IndexOperationalStates(ctx context.Context, flavor Flavor) (*IndexOperationalSnapshot, error) {
-	const metaPath = "/*?expand_wildcards=open,closed&filter_path=*.aliases,*.settings.index.blocks,*.settings.index.lifecycle,*.settings.index.plugins.index_state_management,*.settings.index.opendistro.index_state_management"
+const (
+	operationalWildcardParams = "expand_wildcards=open,closed&ignore_unavailable=true&allow_no_indices=true"
+	operationalSettingsFilter = "filter_path=*.settings.index.blocks,*.settings.index.lifecycle,*.settings.index.plugins.index_state_management,*.settings.index.opendistro.index_state_management,*.settings.index.routing.allocation.include._tier_preference,*.settings.index.store.snapshot"
+	allOperationalSettings    = "/*/_settings?" + operationalWildcardParams + "&" + operationalSettingsFilter
+	allOperationalAliases     = "/*/_alias?" + operationalWildcardParams
+	legacyOperationalMetaPath = "/*?expand_wildcards=open,closed&filter_path=*.aliases,*.settings.index.blocks,*.settings.index.lifecycle,*.settings.index.plugins.index_state_management,*.settings.index.opendistro.index_state_management"
+	maxScopedFallbackIndices  = 150
+)
 
+// IndexOperationalStates fetches lightweight open/closed user index state, write blocks,
+// alias bindings, immutability markers, and rollover policy/template configurations.
+func (c *Client) IndexOperationalStates(ctx context.Context, flavor Flavor) (*IndexOperationalSnapshot, error) {
 	var (
-		catIdx      []IndexInfo
-		catErr      error
-		metaStatus  int
-		metaBytes   []byte
-		metaErr     error
-		ismPolicies map[string]string
-		wg          sync.WaitGroup
+		catIdx         []IndexInfo
+		catErr         error
+		settingsStatus int
+		settingsBytes  []byte
+		settingsErr    error
+		aliasStatus    int
+		aliasBytes     []byte
+		aliasErr       error
+		ismPolicies    map[string]string
+		wg             sync.WaitGroup
 	)
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		catIdx, catErr = c.CatIndices(ctx, "")
 	}()
 	go func() {
 		defer wg.Done()
-		metaStatus, _, metaBytes, _, metaErr = c.doHTTP(ctx, "GET", metaPath, nil)
+		settingsStatus, _, settingsBytes, _, settingsErr = c.doHTTP(ctx, "GET", allOperationalSettings, nil)
+	}()
+	go func() {
+		defer wg.Done()
+		aliasStatus, _, aliasBytes, _, aliasErr = c.doHTTP(ctx, "GET", allOperationalAliases, nil)
 	}()
 	if flavor == FlavorOpenSearch || flavor == FlavorUnknown {
 		wg.Add(1)
@@ -1089,32 +1244,46 @@ func (c *Client) IndexOperationalStates(ctx context.Context, flavor Flavor) (*In
 	}
 	wg.Wait()
 
-	if catErr != nil && exitcode.CodeOf(catErr) == exitcode.Connection {
-		return nil, catErr
-	}
-	if metaErr != nil && exitcode.CodeOf(metaErr) == exitcode.Connection {
-		return nil, metaErr
+	for _, err := range []error{catErr, settingsErr, aliasErr} {
+		if err != nil && exitcode.CodeOf(err) == exitcode.Connection {
+			return nil, err
+		}
 	}
 
 	snap := &IndexOperationalSnapshot{
-		Indices:     catIdx,
-		WriteBlocks: make(map[string][]string),
+		Indices:          catIdx,
+		WriteBlocks:      make(map[string][]string),
+		ImmutableIndices: make(map[string]bool),
 	}
 	rolloverByIdx := make(map[string]IndexRolloverConfig)
+	ismSkipByIdx := make(map[string]bool)
 
-	if metaErr == nil && metaStatus == http.StatusOK && !isEmptyJSONPayload(metaBytes) {
-		c.parseIndexOperationalMeta(metaBytes, snap, rolloverByIdx)
+	if err := c.loadOperationalMetaIntoSnapshot(
+		ctx, catIdx,
+		settingsStatus, settingsBytes, settingsErr,
+		aliasStatus, aliasBytes, aliasErr,
+		snap, rolloverByIdx, ismSkipByIdx,
+	); err != nil {
+		return nil, err
 	}
+
 	for idxName, polID := range ismPolicies {
 		if strings.HasPrefix(idxName, ".") {
 			continue
 		}
 		rc, exists := rolloverByIdx[idxName]
 		if !exists {
-			rc = IndexRolloverConfig{Index: idxName, Source: "ism", Policy: polID}
+			rc = IndexRolloverConfig{
+				Index:        idxName,
+				Source:       "ism",
+				Policy:       polID,
+				RolloverSkip: ismSkipByIdx[idxName],
+			}
 		} else if rc.Policy == "" {
 			rc.Source = "ism"
 			rc.Policy = polID
+			rc.PolicyHasRollover = polID != "" && rc.RolloverAlias != ""
+			rc.RolloverSkip = rc.RolloverSkip || ismSkipByIdx[idxName]
 		}
 		rolloverByIdx[idxName] = rc
 	}
@@ -1127,38 +1296,110 @@ func (c *Client) IndexOperationalStates(ctx context.Context, flavor Flavor) (*In
 	return snap, nil
 }
 
-func (c *Client) parseIndexOperationalMeta(
-	metaBytes []byte,
+func (c *Client) loadOperationalMetaIntoSnapshot(
+	ctx context.Context,
+	catIdx []IndexInfo,
+	settingsStatus int, settingsBytes []byte, settingsErr error,
+	aliasStatus int, aliasBytes []byte, aliasErr error,
 	snap *IndexOperationalSnapshot,
 	rolloverByIdx map[string]IndexRolloverConfig,
-) {
+	ismSkipByIdx map[string]bool,
+) error {
+	if settingsErr == nil && aliasErr == nil && settingsStatus == http.StatusNotFound && aliasStatus == http.StatusNotFound {
+		metaStatus, _, metaBytes, _, metaErr := c.doHTTP(ctx, "GET", legacyOperationalMetaPath, nil)
+		if metaErr != nil && exitcode.CodeOf(metaErr) == exitcode.Connection {
+			return metaErr
+		}
+		if metaErr == nil && metaStatus == http.StatusOK && !isEmptyJSONPayload(metaBytes) {
+			c.parseIndexOperationalAliases(metaBytes, snap)
+			c.parseIndexOperationalSettings(metaBytes, snap, rolloverByIdx, ismSkipByIdx)
+		}
+		return nil
+	}
+
+	needSettingsRetry := settingsErr == nil && settingsStatus == http.StatusForbidden
+	needAliasRetry := aliasErr == nil && aliasStatus == http.StatusForbidden
+	if needSettingsRetry || needAliasRetry {
+		if scoped := collectAuthorizedNonDotIndices(catIdx); len(scoped) > 0 {
+			escapedScoped := escapeIndexPattern(strings.Join(scoped, ","))
+			if needSettingsRetry {
+				scopedSettingsPath := "/" + escapedScoped + "/_settings?" + operationalWildcardParams + "&" + operationalSettingsFilter
+				settingsStatus, _, settingsBytes, _, settingsErr = c.doHTTP(ctx, "GET", scopedSettingsPath, nil)
+				if settingsErr != nil && exitcode.CodeOf(settingsErr) == exitcode.Connection {
+					return settingsErr
+				}
+			}
+			if needAliasRetry {
+				scopedAliasPath := "/" + escapedScoped + "/_alias?" + operationalWildcardParams
+				aliasStatus, _, aliasBytes, _, aliasErr = c.doHTTP(ctx, "GET", scopedAliasPath, nil)
+				if aliasErr != nil && exitcode.CodeOf(aliasErr) == exitcode.Connection {
+					return aliasErr
+				}
+			}
+		}
+	}
+
+	if aliasErr == nil && aliasStatus == http.StatusOK && !isEmptyJSONPayload(aliasBytes) {
+		c.parseIndexOperationalAliases(aliasBytes, snap)
+	}
+	if settingsErr == nil && settingsStatus == http.StatusOK && !isEmptyJSONPayload(settingsBytes) {
+		c.parseIndexOperationalSettings(settingsBytes, snap, rolloverByIdx, ismSkipByIdx)
+	}
+	return nil
+}
+
+func collectAuthorizedNonDotIndices(catIdx []IndexInfo) []string {
+	if len(catIdx) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(catIdx))
+	out := make([]string, 0, min(len(catIdx), maxScopedFallbackIndices+1))
+	for _, info := range catIdx {
+		name := strings.TrimSpace(info.Index)
+		if name == "" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+		if len(out) > maxScopedFallbackIndices {
+			return nil
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isImmutableTierPreference(pref string) bool {
+	trimmed := strings.TrimSpace(pref)
+	if trimmed == "" {
+		return false
+	}
+	hasImmutableTier := false
+	for _, part := range strings.Split(trimmed, ",") {
+		tier := strings.ToLower(strings.TrimSpace(part))
+		if tier == "" {
+			continue
+		}
+		switch tier {
+		case "data_warm", "data_cold", "data_frozen":
+			hasImmutableTier = true
+		default:
+			return false
+		}
+	}
+	return hasImmutableTier
+}
+
+func (c *Client) parseIndexOperationalAliases(aliasBytes []byte, snap *IndexOperationalSnapshot) {
 	var raw map[string]struct {
 		Aliases map[string]struct {
 			IsWriteIndex *bool `json:"is_write_index"`
 		} `json:"aliases"`
-		Settings struct {
-			Index struct {
-				Blocks    map[string]FlexString `json:"blocks"`
-				Lifecycle struct {
-					Name          string `json:"name"`
-					RolloverAlias string `json:"rollover_alias"`
-				} `json:"lifecycle"`
-				Plugins struct {
-					ISM struct {
-						PolicyID      string `json:"policy_id"`
-						RolloverAlias string `json:"rollover_alias"`
-					} `json:"index_state_management"`
-				} `json:"plugins"`
-				OpenDistro struct {
-					ISM struct {
-						PolicyID      string `json:"policy_id"`
-						RolloverAlias string `json:"rollover_alias"`
-					} `json:"index_state_management"`
-				} `json:"opendistro"`
-			} `json:"index"`
-		} `json:"settings"`
 	}
-	if err := json.Unmarshal(metaBytes, &raw); err != nil {
+	if err := json.Unmarshal(aliasBytes, &raw); err != nil {
 		return
 	}
 
@@ -1171,10 +1412,9 @@ func (c *Client) parseIndexOperationalMeta(
 	for _, rawIdx := range idxNames {
 		entry := raw[rawIdx]
 		cleanIdx := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
-		if cleanIdx == "" {
+		if cleanIdx == "" || len(entry.Aliases) == 0 {
 			continue
 		}
-
 		aliasNames := make([]string, 0, len(entry.Aliases))
 		for a := range entry.Aliases {
 			aliasNames = append(aliasNames, a)
@@ -1196,27 +1436,101 @@ func (c *Client) parseIndexOperationalMeta(
 				IsWriteIndex: isWrite,
 			})
 		}
+	}
+}
+
+func (c *Client) parseIndexOperationalSettings(
+	settingsBytes []byte,
+	snap *IndexOperationalSnapshot,
+	rolloverByIdx map[string]IndexRolloverConfig,
+	ismSkipByIdx map[string]bool,
+) {
+	var raw map[string]struct {
+		Settings struct {
+			Index struct {
+				Blocks    map[string]FlexString `json:"blocks"`
+				Lifecycle struct {
+					Name             string     `json:"name"`
+					RolloverAlias    string     `json:"rollover_alias"`
+					IndexingComplete FlexString `json:"indexing_complete"`
+					RolloverSkip     FlexString `json:"rollover_skip"`
+				} `json:"lifecycle"`
+				Plugins struct {
+					ISM struct {
+						PolicyID      string     `json:"policy_id"`
+						RolloverAlias string     `json:"rollover_alias"`
+						RolloverSkip  FlexString `json:"rollover_skip"`
+					} `json:"index_state_management"`
+				} `json:"plugins"`
+				OpenDistro struct {
+					ISM struct {
+						PolicyID      string     `json:"policy_id"`
+						RolloverAlias string     `json:"rollover_alias"`
+						RolloverSkip  FlexString `json:"rollover_skip"`
+					} `json:"index_state_management"`
+				} `json:"opendistro"`
+				Routing struct {
+					Allocation struct {
+						Include struct {
+							TierPreference string `json:"_tier_preference"`
+						} `json:"include"`
+					} `json:"allocation"`
+				} `json:"routing"`
+				Store struct {
+					Snapshot map[string]json.RawMessage `json:"snapshot"`
+				} `json:"store"`
+			} `json:"index"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(settingsBytes, &raw); err != nil {
+		return
+	}
+
+	idxNames := make([]string, 0, len(raw))
+	for k := range raw {
+		idxNames = append(idxNames, k)
+	}
+	sort.Strings(idxNames)
+
+	for _, rawIdx := range idxNames {
+		entry := raw[rawIdx].Settings.Index
+		cleanIdx := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
+		if cleanIdx == "" {
+			continue
+		}
+
+		indexingComplete := strings.EqualFold(strings.TrimSpace(string(entry.Lifecycle.IndexingComplete)), "true")
+		if indexingComplete || len(entry.Store.Snapshot) > 0 || isImmutableTierPreference(entry.Routing.Allocation.Include.TierPreference) {
+			snap.ImmutableIndices[cleanIdx] = true
+		}
 
 		if strings.HasPrefix(cleanIdx, ".") {
 			continue
 		}
 
 		for _, blk := range []string{"read_only_allow_delete", "read_only", "write"} {
-			if strings.EqualFold(strings.TrimSpace(string(entry.Settings.Index.Blocks[blk])), "true") {
+			if strings.EqualFold(strings.TrimSpace(string(entry.Blocks[blk])), "true") {
 				snap.WriteBlocks[cleanIdx] = append(snap.WriteBlocks[cleanIdx], blk)
 			}
 		}
 
-		ilmPol := redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Settings.Index.Lifecycle.Name)))
-		ilmAlias := redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Settings.Index.Lifecycle.RolloverAlias)))
+		ilmPol := redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Lifecycle.Name)))
+		ilmAlias := redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Lifecycle.RolloverAlias)))
+		ilmSkip := strings.EqualFold(strings.TrimSpace(string(entry.Lifecycle.RolloverSkip)), "true")
+
 		ismPol := redact.SanitizeInline(c.scrub(firstNonEmptyTrimmed(
-			entry.Settings.Index.Plugins.ISM.PolicyID,
-			entry.Settings.Index.OpenDistro.ISM.PolicyID,
+			entry.Plugins.ISM.PolicyID,
+			entry.OpenDistro.ISM.PolicyID,
 		)))
 		ismAlias := redact.SanitizeInline(c.scrub(firstNonEmptyTrimmed(
-			entry.Settings.Index.Plugins.ISM.RolloverAlias,
-			entry.Settings.Index.OpenDistro.ISM.RolloverAlias,
+			entry.Plugins.ISM.RolloverAlias,
+			entry.OpenDistro.ISM.RolloverAlias,
 		)))
+		ismSkip := strings.EqualFold(strings.TrimSpace(string(entry.Plugins.ISM.RolloverSkip)), "true") ||
+			strings.EqualFold(strings.TrimSpace(string(entry.OpenDistro.ISM.RolloverSkip)), "true")
+		if ismSkip {
+			ismSkipByIdx[cleanIdx] = true
+		}
 
 		switch {
 		case ilmPol != "" || ilmAlias != "":
@@ -1225,7 +1539,9 @@ func (c *Client) parseIndexOperationalMeta(
 				Source:            "ilm",
 				Policy:            ilmPol,
 				RolloverAlias:     ilmAlias,
-				PolicyHasRollover: ilmAlias != "",
+				PolicyHasRollover: ilmPol != "" && ilmAlias != "",
+				IndexingComplete:  indexingComplete,
+				RolloverSkip:      ilmSkip,
 			}
 		case ismPol != "" || ismAlias != "":
 			rolloverByIdx[cleanIdx] = IndexRolloverConfig{
@@ -1233,7 +1549,9 @@ func (c *Client) parseIndexOperationalMeta(
 				Source:            "ism",
 				Policy:            ismPol,
 				RolloverAlias:     ismAlias,
-				PolicyHasRollover: ismAlias != "",
+				PolicyHasRollover: ismPol != "" && ismAlias != "",
+				IndexingComplete:  indexingComplete,
+				RolloverSkip:      ismSkip,
 			}
 		}
 	}
@@ -1241,7 +1559,7 @@ func (c *Client) parseIndexOperationalMeta(
 
 func (c *Client) fetchISMManagedPolicyMap(ctx context.Context) map[string]string {
 	for _, reqPath := range []string{"/_plugins/_ism/explain", "/_opendistro/_ism/explain"} {
-		status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+		status, respBytes, err := c.doISMExplain(ctx, "GET", reqPath, nil)
 		if err != nil || status != http.StatusOK || isEmptyJSONPayload(respBytes) {
 			continue
 		}
@@ -1273,6 +1591,20 @@ func (c *Client) fetchISMManagedPolicyMap(ctx context.Context) map[string]string
 	return nil
 }
 
+type policyRolloverResult struct {
+	hasRollover bool
+	conditions  string
+	confirmed   bool
+}
+
+type ilmPolicyDefinition struct {
+	Policy struct {
+		Phases map[string]struct {
+			Actions map[string]json.RawMessage `json:"actions"`
+		} `json:"phases"`
+	} `json:"policy"`
+}
+
 func (c *Client) populateRolloverPolicyDetails(
 	ctx context.Context,
 	rolloverByIdx map[string]IndexRolloverConfig,
@@ -1292,12 +1624,11 @@ func (c *Client) populateRolloverPolicyDetails(
 	}
 
 	var (
-		mu       sync.Mutex
-		polRoll  = make(map[string]bool)
-		polCond  = make(map[string]string)
-		patterns []string
-		checked  bool
-		wg       sync.WaitGroup
+		ilmResults map[string]policyRolloverResult
+		ismResults map[string]policyRolloverResult
+		patterns   []string
+		checked    bool
+		wg         sync.WaitGroup
 	)
 
 	wg.Add(1)
@@ -1306,29 +1637,19 @@ func (c *Client) populateRolloverPolicyDetails(
 		patterns, checked = c.fetchAllTemplatePatterns(ctx)
 	}()
 
-	for pol := range ilmToCheck {
+	if len(ilmToCheck) > 0 {
 		wg.Add(1)
-		go func(p string) {
+		go func() {
 			defer wg.Done()
-			if ok, cond := c.ilmPolicyRolloverInfo(ctx, p); ok {
-				mu.Lock()
-				polRoll["ilm:"+p] = true
-				polCond["ilm:"+p] = cond
-				mu.Unlock()
-			}
-		}(pol)
+			ilmResults = c.fetchILMPolicyRolloverMap(ctx, ilmToCheck)
+		}()
 	}
-	for pol := range ismToCheck {
+	if len(ismToCheck) > 0 {
 		wg.Add(1)
-		go func(p string) {
+		go func() {
 			defer wg.Done()
-			if ok, cond := c.ismPolicyRolloverInfo(ctx, p); ok {
-				mu.Lock()
-				polRoll["ism:"+p] = true
-				polCond["ism:"+p] = cond
-				mu.Unlock()
-			}
-		}(pol)
+			ismResults = c.fetchISMPolicyRolloverMap(ctx, ismToCheck)
+		}()
 	}
 	wg.Wait()
 
@@ -1342,42 +1663,135 @@ func (c *Client) populateRolloverPolicyDetails(
 	sort.Strings(idxNames)
 	for _, k := range idxNames {
 		rc := rolloverByIdx[k]
-		key := rc.Source + ":" + rc.Policy
-		if polRoll[key] {
-			rc.PolicyHasRollover = true
-			rc.RolloverConditions = polCond[key]
+		if rc.Policy == "" {
+			rc.PolicyHasRollover = false
+			rc.RolloverConditions = ""
+			snap.RolloverConfigs = append(snap.RolloverConfigs, rc)
+			continue
+		}
+		var res policyRolloverResult
+		if rc.Source == "ism" {
+			res = ismResults[rc.Policy]
+		} else {
+			res = ilmResults[rc.Policy]
+		}
+		if res.confirmed {
+			rc.PolicyHasRollover = res.hasRollover
+			if res.hasRollover {
+				rc.RolloverConditions = res.conditions
+			} else {
+				rc.RolloverConditions = ""
+			}
 		}
 		snap.RolloverConfigs = append(snap.RolloverConfigs, rc)
 	}
 }
 
-func (c *Client) ilmPolicyRolloverInfo(ctx context.Context, policy string) (bool, string) {
-	reqPath := "/_ilm/policy/" + url.PathEscape(policy)
-	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
-	if err != nil || status != http.StatusOK {
-		return false, ""
-	}
-	var raw map[string]struct {
-		Policy struct {
-			Phases map[string]struct {
-				Actions map[string]json.RawMessage `json:"actions"`
-			} `json:"phases"`
-		} `json:"policy"`
-	}
-	if json.Unmarshal(respBytes, &raw) != nil {
-		return false, ""
-	}
-	for _, p := range raw {
-		for _, ph := range p.Policy.Phases {
-			if actRaw, ok := ph.Actions["rollover"]; ok {
-				return true, redact.SanitizeInline(c.scrub(summarizeFlatActionJSON(actRaw)))
+func (c *Client) fetchILMPolicyRolloverMap(ctx context.Context, policies map[string]bool) map[string]policyRolloverResult {
+	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", "/_ilm/policy", nil)
+	if err == nil && status == http.StatusOK && !isEmptyJSONPayload(respBytes) {
+		var bulk map[string]ilmPolicyDefinition
+		if json.Unmarshal(respBytes, &bulk) == nil && len(bulk) > 0 {
+			out := make(map[string]policyRolloverResult, len(policies))
+			for pol := range policies {
+				if def, ok := bulk[pol]; ok {
+					hasRoll, cond := c.extractILMPolicyRollover(def)
+					out[pol] = policyRolloverResult{hasRollover: hasRoll, conditions: cond, confirmed: true}
+				} else {
+					out[pol] = policyRolloverResult{hasRollover: false, confirmed: true}
+				}
 			}
+			return out
+		}
+	}
+
+	out := make(map[string]policyRolloverResult, len(policies))
+	if status != http.StatusOK && status != http.StatusForbidden && status != http.StatusNotFound && status != 0 {
+		return out
+	}
+
+	var mu sync.Mutex
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for pol := range policies {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			hasRoll, cond, confirmed := c.ilmPolicyRolloverInfo(ctx, p)
+			if confirmed {
+				mu.Lock()
+				out[p] = policyRolloverResult{hasRollover: hasRoll, conditions: cond, confirmed: true}
+				mu.Unlock()
+			}
+		}(pol)
+	}
+	wg.Wait()
+	return out
+}
+
+func (c *Client) fetchISMPolicyRolloverMap(ctx context.Context, policies map[string]bool) map[string]policyRolloverResult {
+	out := make(map[string]policyRolloverResult, len(policies))
+	var mu sync.Mutex
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for pol := range policies {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			hasRoll, cond, confirmed := c.ismPolicyRolloverInfo(ctx, p)
+			if confirmed {
+				mu.Lock()
+				out[p] = policyRolloverResult{hasRollover: hasRoll, conditions: cond, confirmed: true}
+				mu.Unlock()
+			}
+		}(pol)
+	}
+	wg.Wait()
+	return out
+}
+
+func (c *Client) extractILMPolicyRollover(def ilmPolicyDefinition) (bool, string) {
+	for _, ph := range def.Policy.Phases {
+		if actRaw, ok := ph.Actions["rollover"]; ok {
+			return true, redact.SanitizeInline(c.scrub(summarizeFlatActionJSON(actRaw)))
 		}
 	}
 	return false, ""
 }
 
-func (c *Client) ismPolicyRolloverInfo(ctx context.Context, policy string) (bool, string) {
+func (c *Client) ilmPolicyRolloverInfo(ctx context.Context, policy string) (bool, string, bool) {
+	reqPath := "/_ilm/policy/" + url.PathEscape(policy)
+	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err != nil || status != http.StatusOK {
+		return false, "", false
+	}
+	var raw map[string]ilmPolicyDefinition
+	if json.Unmarshal(respBytes, &raw) != nil {
+		return false, "", false
+	}
+	for _, def := range raw {
+		if hasRoll, cond := c.extractILMPolicyRollover(def); hasRoll {
+			return true, cond, true
+		}
+	}
+	return false, "", true
+}
+
+func (c *Client) ismPolicyRolloverInfo(ctx context.Context, policy string) (bool, string, bool) {
 	escaped := url.PathEscape(policy)
 	for _, pref := range []string{"/_plugins/_ism/policies/", "/_opendistro/_ism/policies/"} {
 		status, _, respBytes, _, err := c.doHTTP(ctx, "GET", pref+escaped, nil)
@@ -1397,13 +1811,13 @@ func (c *Client) ismPolicyRolloverInfo(ctx context.Context, policy string) (bool
 		for _, st := range raw.Policy.States {
 			for _, act := range st.Actions {
 				if actRaw, ok := act["rollover"]; ok {
-					return true, redact.SanitizeInline(c.scrub(summarizeFlatActionJSON(actRaw)))
+					return true, redact.SanitizeInline(c.scrub(summarizeFlatActionJSON(actRaw))), true
 				}
 			}
 		}
-		return false, ""
+		return false, "", true
 	}
-	return false, ""
+	return false, "", false
 }
 
 func summarizeFlatActionJSON(raw json.RawMessage) string {
@@ -1441,7 +1855,7 @@ func (c *Client) fetchAllTemplatePatterns(ctx context.Context) ([]string, bool) 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		compStatus, _, compBytes, _, compErr = c.doHTTP(ctx, "GET", "/_index_template?filter_path=index_templates.name,index_templates.index_template.index_patterns", nil)
+		compStatus, _, compBytes, _, compErr = c.doHTTP(ctx, "GET", "/_index_template?filter_path=index_templates.name,index_templates.index_template.index_patterns,index_templates.index_template.data_stream", nil)
 	}()
 	go func() {
 		defer wg.Done()
@@ -1457,12 +1871,17 @@ func (c *Client) fetchAllTemplatePatterns(ctx context.Context) ([]string, bool) 
 			IndexTemplates []struct {
 				Name          string `json:"name"`
 				IndexTemplate struct {
-					IndexPatterns []string `json:"index_patterns"`
+					IndexPatterns []string        `json:"index_patterns"`
+					DataStream    json.RawMessage `json:"data_stream"`
 				} `json:"index_template"`
 			} `json:"index_templates"`
 		}
 		if json.Unmarshal(compBytes, &comp) == nil {
 			for _, t := range comp.IndexTemplates {
+				ds := bytes.TrimSpace(t.IndexTemplate.DataStream)
+				if len(ds) > 0 && !bytes.Equal(ds, []byte("null")) {
+					continue
+				}
 				for _, p := range t.IndexTemplate.IndexPatterns {
 					if clean := strings.TrimSpace(p); clean != "" {
 						patterns = append(patterns, clean)
@@ -1490,8 +1909,6 @@ func (c *Client) fetchAllTemplatePatterns(ctx context.Context) ([]string, bool) 
 			}
 		}
 	}
-	_ = fmt.Sprint // keep fmt used if needed
-	_ = strconv.Itoa
 	return patterns, checked
 }
 

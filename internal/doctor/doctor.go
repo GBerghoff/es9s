@@ -96,6 +96,8 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	var (
 		info          *client.ClusterInfo
 		infoErr       error
+		resolvedFlv   client.Flavor
+		skipDependent bool
 		health        *client.ClusterHealth
 		healthErr     error
 		nodes         []client.NodeInfo
@@ -108,10 +110,26 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 		opErr         error
 		wg            sync.WaitGroup
 	)
+	infoDone := make(chan struct{})
 	wg.Add(6)
 	go func() {
 		defer wg.Done()
+		defer close(infoDone)
 		info, infoErr = c.Info(ctx)
+		if infoErr != nil {
+			if client.IsHTTPForbidden(infoErr) || isServerlessUnsupportedErr(infoErr) {
+				info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
+				infoErr = nil
+			} else {
+				skipDependent = true
+				return
+			}
+		}
+		if info != nil && info.Flavor != "" {
+			resolvedFlv = info.Flavor
+		} else {
+			resolvedFlv = client.FlavorUnknown
+		}
 	}()
 	go func() {
 		defer wg.Done()
@@ -123,33 +141,34 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	}()
 	go func() {
 		defer wg.Done()
-		lifecycleErrs, lcErr = c.LifecycleErrors(ctx)
-	}()
-	go func() {
-		defer wg.Done()
 		breakers, breakersErr = c.NodeBreakers(ctx)
 	}()
 	go func() {
 		defer wg.Done()
-		operational, opErr = c.IndexOperationalStates(ctx, client.FlavorUnknown)
+		<-infoDone
+		if skipDependent {
+			return
+		}
+		lifecycleErrs, lcErr = c.LifecycleErrorsForFlavor(ctx, resolvedFlv)
+	}()
+	go func() {
+		defer wg.Done()
+		<-infoDone
+		if skipDependent {
+			return
+		}
+		operational, opErr = c.IndexOperationalStates(ctx, resolvedFlv)
 	}()
 	wg.Wait()
 
 	if infoErr != nil {
-		if client.IsHTTPForbidden(infoErr) || isServerlessUnsupportedErr(infoErr) {
-			info = &client.ClusterInfo{Flavor: client.FlavorUnknown}
-		} else {
-			return nil, infoErr
-		}
+		return nil, infoErr
 	}
 	if healthErr != nil {
 		return nil, healthErr
 	}
 	if nodesErr != nil && exitcode.CodeOf(nodesErr) == exitcode.Connection {
 		return nil, nodesErr
-	}
-	if info != nil && info.Flavor == client.FlavorOpenSearch && lcErr != nil && exitcode.CodeOf(lcErr) != exitcode.Connection {
-		lifecycleErrs, lcErr = c.LifecycleErrorsForFlavor(ctx, client.FlavorOpenSearch)
 	}
 	if lcErr != nil && exitcode.CodeOf(lcErr) == exitcode.Connection {
 		return nil, lcErr
@@ -166,7 +185,7 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 		shardsErr error
 	)
 	if shouldFetchDoctorShards(health) {
-		shards, shardsErr = c.CatShards(ctx, "")
+		shards, shardsErr = c.CatShardsRouting(ctx, "")
 		if shardsErr != nil && exitcode.CodeOf(shardsErr) == exitcode.Connection {
 			return nil, shardsErr
 		}
@@ -186,14 +205,21 @@ func Diagnose(ctx context.Context, c *client.Client) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
+	appendOptionalTelemetryWarnings(rep, lcErr, breakersErr, opErr)
+	rep.ExitCode = computeExitCode(rep)
+	return rep, nil
+}
+
+func appendOptionalTelemetryWarnings(rep *Report, lcErr, breakersErr, opErr error) {
 	if !isIgnorableOptionalDiagErr(lcErr) {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query index lifecycle state: %v", lcErr))
 	}
 	if !isIgnorableOptionalDiagErr(breakersErr) {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query node circuit breakers: %v", breakersErr))
 	}
-	rep.ExitCode = computeExitCode(rep)
-	return rep, nil
+	if !isIgnorableOptionalDiagErr(opErr) {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query index operational state: %v", opErr))
+	}
 }
 
 // DiagnoseSnapshot builds a diagnostic Report from pre-fetched cluster state.
@@ -386,6 +412,37 @@ func isDataCapableRole(role string) bool {
 	return IsDataCapableRole(role)
 }
 
+func isDedicatedCacheTierRole(role string) bool {
+	r := strings.ToLower(strings.TrimSpace(role))
+	if r == "" || r == "-" || !IsDataCapableRole(r) {
+		return false
+	}
+	tokens := strings.FieldsFunc(r, func(c rune) bool {
+		return c == ',' || c == ' ' || c == '\t' || c == '/'
+	})
+	sawCacheRole := false
+	for _, tok := range tokens {
+		switch tok {
+		case "frozen", "data_frozen", "search", "data_search":
+			sawCacheRole = true
+			continue
+		}
+		if dataCapable, isWord := classifyWordNodeRole(tok); isWord {
+			if dataCapable {
+				return false
+			}
+			continue
+		}
+		if strings.ContainsAny(tok, "dhwc") {
+			return false
+		}
+		if strings.ContainsAny(tok, "fs") {
+			sawCacheRole = true
+		}
+	}
+	return sawCacheRole
+}
+
 func classifyWordNodeRole(tok string) (dataCapable bool, isWord bool) {
 	if strings.HasPrefix(tok, "data_") {
 		return true, true
@@ -421,11 +478,12 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 		if n.HeapPercent > summary.MaxHeapPercent {
 			summary.MaxHeapPercent = n.HeapPercent
 		}
-		if isDataCapableRole(n.Role) && n.DiskUsedPercent > summary.MaxDiskUsedPercent {
+		trackDisk := isDataCapableRole(n.Role) && !isDedicatedCacheTierRole(n.Role)
+		if trackDisk && n.DiskUsedPercent > summary.MaxDiskUsedPercent {
 			summary.MaxDiskUsedPercent = n.DiskUsedPercent
 		}
 
-		if isDataCapableRole(n.Role) {
+		if trackDisk {
 			switch {
 			case n.DiskUsedPercent >= 95:
 				floodNodes = append(floodNodes, n.Name)
@@ -460,7 +518,7 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 			Severity:    SeverityCritical,
 			Title:       "Node disk usage exceeded 95% flood-stage watermark",
 			Explanation: fmt.Sprintf("Nodes (%s) are >= 95%% disk used (max %.1f%%). Indices may be locked read-only (read_only_allow_delete).", strings.Join(floodNodes, ", "), maxFloodDisk),
-			Fix:         "Free disk space on the affected nodes, then clear the read-only block: es9s req PUT /_all/_settings --allow-write -d '{\"index.blocks.read_only_allow_delete\":null}'",
+			Fix:         "Free disk space on the affected nodes, then clear the read-only block: es9s req PUT '/*,-.*/_settings?expand_wildcards=open&ignore_unavailable=true' --allow-write -d '{\"index.blocks.read_only_allow_delete\":null}'",
 			Nodes:       floodNodes,
 		})
 	}
@@ -566,14 +624,15 @@ func mergeFindings(findings []Finding) []Finding {
 		return findings
 	}
 	type key struct {
-		code string
-		sev  Severity
+		code   string
+		sev    Severity
+		fixSig string
 	}
 	order := make([]key, 0, len(findings))
 	grouped := make(map[key]Finding, len(findings))
 
 	for _, f := range findings {
-		k := key{code: f.Code, sev: f.Severity}
+		k := key{code: f.Code, sev: f.Severity, fixSig: mergeFixSignature(f)}
 		existing, ok := grouped[k]
 		if !ok {
 			order = append(order, k)
@@ -583,8 +642,8 @@ func mergeFindings(findings []Finding) []Finding {
 		existing.ShardCount += f.ShardCount
 		existing.Indices = uniqueSorted(append(existing.Indices, f.Indices...))
 		existing.Nodes = uniqueSorted(append(existing.Nodes, f.Nodes...))
-		if len(existing.Indices) > 1 && existing.Code == "SINGLE_NODE_REPLICA" {
-			existing.Fix = "Set replicas to 0 on affected indices: " + formatSettingsPutCmd(strings.Join(existing.Indices, ","), `{"index":{"number_of_replicas":0}}`)
+		if len(existing.Indices) > 1 {
+			existing.Fix = rebuildMergedFindingFix(existing, f.Fix)
 		}
 		grouped[k] = existing
 	}
@@ -594,6 +653,67 @@ func mergeFindings(findings []Finding) []Finding {
 		out = append(out, grouped[k])
 	}
 	return out
+}
+
+func mergeFixSignature(f Finding) string {
+	if _, body, ok := splitIndexSettingsPutFix(f.Fix); ok {
+		return "put:" + body
+	}
+	if f.Code == "ROUTING_OR_TIER_MISMATCH" {
+		if op, attr, ok := parseRoutingAllocationFilter(f.Explanation); ok {
+			return "filter:" + op + ":" + strings.ToLower(attr)
+		}
+		return "decider:" + strings.ToLower(f.RawDecider)
+	}
+	if f.Code == "ALLOCATION_DISABLED" {
+		return "cluster_enable"
+	}
+	if f.Code == "ALLOCATION_BLOCKED" {
+		return "blocked:" + strings.ToLower(f.RawDecider)
+	}
+	return ""
+}
+
+func rebuildMergedFindingFix(existing Finding, nextFix string) string {
+	if existing.Code == "SINGLE_NODE_REPLICA" {
+		return "Set replicas to 0 on affected indices: " + formatCappedSettingsPutCmd(existing.Indices, `{"index":{"number_of_replicas":0}}`)
+	}
+	if prefix, body, ok := splitIndexSettingsPutFix(existing.Fix); ok {
+		return prefix + formatCappedSettingsPutCmd(existing.Indices, body)
+	}
+	if nextFix != "" && existing.Fix == "" {
+		return nextFix
+	}
+	return existing.Fix
+}
+
+func splitIndexSettingsPutFix(fix string) (prefix string, body string, ok bool) {
+	if strings.Contains(fix, "/_cluster/settings") || !strings.HasSuffix(fix, "'") {
+		return "", "", false
+	}
+	const cmdMarker = ": es9s req PUT "
+	cmdIdx := strings.Index(fix, cmdMarker)
+	if cmdIdx < 0 {
+		return "", "", false
+	}
+	const bodyMarker = " --allow-write -d '"
+	relBodyIdx := strings.Index(fix[cmdIdx:], bodyMarker)
+	if relBodyIdx < 0 {
+		return "", "", false
+	}
+	bodyStart := cmdIdx + relBodyIdx + len(bodyMarker)
+	if bodyStart >= len(fix)-1 {
+		return "", "", false
+	}
+	return fix[:cmdIdx+2], fix[bodyStart : len(fix)-1], true
+}
+
+func formatCappedSettingsPutCmd(indices []string, body string) string {
+	if len(indices) <= maxFixTargetIndices {
+		return formatSettingsPutCmd(strings.Join(indices, ","), body)
+	}
+	cmd := formatSettingsPutCmd(strings.Join(indices[:maxFixTargetIndices], ","), body)
+	return fmt.Sprintf("%s (first %d of %d indices)", cmd, maxFixTargetIndices, len(indices))
 }
 
 func uniqueSorted(items []string) []string {

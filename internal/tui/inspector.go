@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
@@ -121,6 +122,8 @@ func (m *Model) closeInspector() {
 	m.inspectorZoom = false
 	m.inspectorFocused = false
 	m.inspectorLoading = false
+	m.inspectorWrapSet = false
+	m.inspectorWrap = false
 	m.inspectorSearch = ""
 	m.inspectorMatches = nil
 	m.inspectorMatchIdx = 0
@@ -216,7 +219,7 @@ func (m *Model) resolveInspectorTarget(forceNetwork bool) (string, func(cacheKey
 		if nodeName == "" {
 			return "", nil
 		}
-		// Render live in-memory thread pools + live rej/s immediately on snapshot ticks unless forceNetwork!
+		// Render live in-memory thread pools and rej/s immediately on snapshot ticks unless forceNetwork is set.
 		if m.inspectorTab == InspNodePools && !forceNetwork && len(m.threadPools) > 0 {
 			var nodePools []client.ThreadPoolInfo
 			for _, tp := range m.threadPools {
@@ -298,7 +301,7 @@ func (m Model) buildTaskInspectorEntry(t client.TaskInfo) inspectorCacheEntry {
 		" "+st.Section.Render("DESCRIPTION"),
 		" "+s(t.Description),
 		"",
-		" "+st.Section.Render("CANCEL COMMAND (PRESS C TO STAGE IN REST OR y c / y e TO YANK)"),
+		" "+st.Section.Render("CANCEL TASK"),
 		" "+st.Accent.Render(cancelCmd),
 	)
 	return inspectorCacheEntry{
@@ -513,7 +516,7 @@ func (m Model) fetchNodeInspectorCmd(cacheKey, nodeName string, tab InspectorTab
 }
 
 // formatThreadPoolsWithRates formats a compact 51-col table (omitting redundant NODE column)
-// so LIVE REJ/S and BOOT REJ stay 100% visible even inside 57-col side-by-side split panes!
+// so LIVE REJ/S and BOOT REJ stay visible inside 57-col side-by-side split panes.
 func formatThreadPoolsWithRates(pools []client.ThreadPoolInfo, rates map[string]PoolRate, st ui.Styles) []string {
 	s := redact.SanitizeInline
 	if len(pools) == 0 {
@@ -842,36 +845,12 @@ func computeTextMatches(lines []string, needle string) []int {
 	}
 	var matches []int
 	for i, l := range lines {
-		plain := strings.ToLower(stripANSISimple(l))
+		plain := strings.ToLower(ansi.Strip(l))
 		if strings.Contains(plain, q) {
 			matches = append(matches, i)
 		}
 	}
 	return matches
-}
-
-func stripANSISimple(s string) string {
-	if !strings.Contains(s, "\x1b[") {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	inEsc := false
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
-			inEsc = true
-			i++
-			continue
-		}
-		if inEsc {
-			if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
-				inEsc = false
-			}
-			continue
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
 }
 
 func (m Model) activeInspectorMatchLine() int {
@@ -913,7 +892,10 @@ func (m Model) cachedSoftWrapInspectorLines(width, activeMatchLine int) []string
 }
 
 func (m Model) shouldSoftWrapInspector() bool {
-	if m.inspectorZoom {
+	if m.inspectorWrapSet {
+		return m.inspectorWrap
+	}
+	if m.wrapLines || m.inspectorZoom {
 		return true
 	}
 	switch m.inspectorTab {
@@ -1011,7 +993,7 @@ func softWrapStyledLines(lines []string, width, highlightIdx int, st ui.Styles) 
 		}
 		for _, seg := range segments {
 			if i == highlightIdx {
-				plain := render.Truncate(stripANSISimple(seg), width)
+				plain := render.Truncate(ansi.Strip(seg), width)
 				out = append(out, renderSurfaceLine(plain, width, st.SelectedRow, st.Color))
 			} else {
 				out = append(out, render.Truncate(seg, width))
@@ -1103,7 +1085,7 @@ func wrapOrClampLines(lines []string, width, highlightIdx int, st ui.Styles) []s
 	for i, line := range lines {
 		clipped := render.Truncate(line, width)
 		if i == highlightIdx {
-			plain := render.Truncate(stripANSISimple(line), width)
+			plain := render.Truncate(ansi.Strip(line), width)
 			clipped = renderSurfaceLine(plain, width, st.SelectedRow, st.Color)
 		}
 		out = append(out, clipped)

@@ -556,10 +556,78 @@ func mergeHeaderCaseInsensitive(dst map[string]string, name, val string) {
 // ValidateEnvVarName checks that an environment variable reference in a profile is syntactically valid.
 func ValidateEnvVarName(name string) error {
 	trimmed := strings.TrimSpace(name)
+	if strings.HasPrefix(trimmed, "$") {
+		return exitcode.New(exitcode.BadRequest, "environment variable name must not start with '$'; pass VAR_NAME instead of $VAR_NAME", nil)
+	}
 	if trimmed == "" || hasControlBytes(trimmed) || strings.ContainsAny(trimmed, "= \t") {
 		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid environment variable name %q", redact.SanitizeInline(name)), nil)
 	}
 	return nil
+}
+
+var maskedAmbientClusterEnvVars = map[string]struct{}{
+	"AWS_PROFILE":                {},
+	"ELASTIC_CLOUD_ID":           {},
+	"ELASTICSEARCH_API_KEY":      {},
+	"ELASTICSEARCH_BEARER_TOKEN": {},
+	"ELASTICSEARCH_CACERT":       {},
+	"ELASTICSEARCH_CERT":         {},
+	"ELASTICSEARCH_CLOUD_ID":     {},
+	"ELASTICSEARCH_INSECURE":     {},
+	"ELASTICSEARCH_KEY":          {},
+	"ELASTICSEARCH_PASSWORD":     {},
+	"ELASTICSEARCH_URL":          {},
+	"ELASTICSEARCH_USER":         {},
+	"ES9S_API_KEY":               {},
+	"ES9S_BEARER_TOKEN":          {},
+	"ES9S_CACERT":                {},
+	"ES9S_CERT":                  {},
+	"ES9S_CLOUD_ID":              {},
+	"ES9S_INSECURE":              {},
+	"ES9S_KEY":                   {},
+	"ES9S_PASSWORD":              {},
+	"ES9S_PROFILE":               {},
+	"ES9S_URL":                   {},
+	"ES9S_USER":                  {},
+	"ES_API_KEY":                 {},
+	"ES_BEARER_TOKEN":            {},
+	"ES_CACERT":                  {},
+	"ES_CERT":                    {},
+	"ES_CLOUD_ID":                {},
+	"ES_INSECURE":                {},
+	"ES_KEY":                     {},
+	"ES_PASSWORD":                {},
+	"ES_URL":                     {},
+	"ES_USER":                    {},
+	"OPENSEARCH_API_KEY":         {},
+	"OPENSEARCH_BEARER_TOKEN":    {},
+	"OPENSEARCH_CACERT":          {},
+	"OPENSEARCH_CERT":            {},
+	"OPENSEARCH_CLOUD_ID":        {},
+	"OPENSEARCH_INSECURE":        {},
+	"OPENSEARCH_KEY":             {},
+	"OPENSEARCH_PASSWORD":        {},
+	"OPENSEARCH_URL":             {},
+	"OPENSEARCH_USER":            {},
+}
+
+// MaskAmbientClusterEnv wraps baseEnv so ambient single-cluster ES9S_*, ES_*,
+// ELASTICSEARCH_*, OPENSEARCH_*, and AWS_PROFILE variables are hidden while
+// preserving profile-specific *_env secret lookups and system paths.
+func MaskAmbientClusterEnv(baseEnv func(string) string) func(string) string {
+	if baseEnv == nil {
+		return func(string) string { return "" }
+	}
+	return func(key string) string {
+		upper := strings.ToUpper(strings.TrimSpace(key))
+		if _, masked := maskedAmbientClusterEnvVars[upper]; masked {
+			return ""
+		}
+		if strings.HasPrefix(upper, "ES9S_AWS_") {
+			return ""
+		}
+		return baseEnv(key)
+	}
 }
 
 // ReadStdinSecret reads a single-line secret from in, stripping an optional UTF-8 BOM and trailing CR/LF.
@@ -739,7 +807,6 @@ func applyProfileConfig(res *Resolved, file *File, profileName string, env func(
 		return missingProfileEnv{}, err
 	}
 
-	res.AWSSigV4 = prof.AWSSigV4
 	res.AWSRegion = strings.TrimSpace(prof.AWSRegion)
 	res.AWSService = strings.TrimSpace(prof.AWSService)
 	if ap := strings.TrimSpace(prof.AWSProfile); ap != "" {
@@ -803,57 +870,72 @@ func applyProfileEndpoint(res *Resolved, prof Profile) error {
 }
 
 func applyProfileAuth(res *Resolved, profileName string, prof Profile, env func(string) string) (missingProfileEnv, error) {
+	for _, envRef := range []string{prof.PasswordEnv, prof.APIKeyEnv, prof.BearerEnv} {
+		if envRef != "" {
+			if err := ValidateEnvVarName(envRef); err != nil {
+				return missingProfileEnv{}, err
+			}
+		}
+	}
+
 	var missing missingProfileEnv
-	if prof.User != "" {
-		res.User = prof.User
-	}
-	if prof.Password != "" {
-		res.Password = prof.Password
-	} else if prof.PasswordEnv != "" {
-		if err := ValidateEnvVarName(prof.PasswordEnv); err != nil {
-			return missingProfileEnv{}, err
-		}
-		envKey := strings.TrimSpace(prof.PasswordEnv)
-		if v := env(envKey); v != "" {
-			res.Password = v
+	switch {
+	case prof.AWSSigV4:
+		clearAuth(res)
+		res.AWSSigV4 = true
+	case prof.APIKey != "" || prof.APIKeyEnv != "":
+		clearAuth(res)
+		if prof.APIKey != "" {
+			res.APIKey = prof.APIKey
 		} else {
-			missing = missingProfileEnv{
-				kind: missingPassword,
-				msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+			envKey := strings.TrimSpace(prof.APIKeyEnv)
+			if v := strings.TrimSpace(env(envKey)); v != "" {
+				res.APIKey = v
+			} else {
+				missing = missingProfileEnv{
+					kind: missingAPIKey,
+					msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+				}
 			}
 		}
-	}
-
-	if prof.APIKey != "" {
-		res.APIKey = prof.APIKey
-	} else if prof.APIKeyEnv != "" {
-		if err := ValidateEnvVarName(prof.APIKeyEnv); err != nil {
-			return missingProfileEnv{}, err
-		}
-		envKey := strings.TrimSpace(prof.APIKeyEnv)
-		if v := strings.TrimSpace(env(envKey)); v != "" {
-			res.APIKey = v
+	case prof.Bearer != "" || prof.BearerEnv != "":
+		clearAuth(res)
+		if prof.Bearer != "" {
+			res.Bearer = prof.Bearer
 		} else {
-			missing = missingProfileEnv{
-				kind: missingAPIKey,
-				msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+			envKey := strings.TrimSpace(prof.BearerEnv)
+			if v := strings.TrimSpace(env(envKey)); v != "" {
+				res.Bearer = v
+			} else {
+				missing = missingProfileEnv{
+					kind: missingBearer,
+					msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+				}
 			}
 		}
-	}
-
-	if prof.Bearer != "" {
-		res.Bearer = prof.Bearer
-	} else if prof.BearerEnv != "" {
-		if err := ValidateEnvVarName(prof.BearerEnv); err != nil {
-			return missingProfileEnv{}, err
+	case prof.User != "" || prof.Password != "" || prof.PasswordEnv != "":
+		prevUser, prevPass := res.User, res.Password
+		clearAuth(res)
+		res.User = prevUser
+		res.Password = prevPass
+		if prof.User != "" {
+			res.User = prof.User
+			if prof.Password == "" && prof.PasswordEnv == "" && prof.User != prevUser {
+				res.Password = ""
+			}
 		}
-		envKey := strings.TrimSpace(prof.BearerEnv)
-		if v := strings.TrimSpace(env(envKey)); v != "" {
-			res.Bearer = v
-		} else {
-			missing = missingProfileEnv{
-				kind: missingBearer,
-				msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+		if prof.Password != "" {
+			res.Password = prof.Password
+		} else if prof.PasswordEnv != "" {
+			envKey := strings.TrimSpace(prof.PasswordEnv)
+			if v := env(envKey); v != "" {
+				res.Password = v
+			} else {
+				res.Password = ""
+				missing = missingProfileEnv{
+					kind: missingPassword,
+					msg:  fmt.Sprintf("profile %q requires environment variable %s to be set", profileName, envKey),
+				}
 			}
 		}
 	}
@@ -1266,35 +1348,48 @@ func extractURLUserinfo(rawURL string) (clean string, user string, pass string, 
 	return u.String(), user, pass, hasUser, nil
 }
 
-var forbiddenBasePathSuffixes = []string{
-	"/_doc",
-	"/_create",
-	"/_update",
-	"/_bulk",
-	"/_delete_by_query",
-	"/_update_by_query",
-	"/_reindex",
-	"/_flush",
-	"/_refresh",
-	"/_synced_flush",
-	"/_flush/synced",
-	"/_forcemerge",
-	"/_cache/clear",
-	"/_search/scroll",
-}
+// NormalizeAndValidateBaseURLPath normalizes a cluster base URL path and rejects
+// control bytes, traversal segments, percent-encoded slashes, query/fragment/matrix
+// delimiters, and '_'-prefixed Elasticsearch or OpenSearch endpoint segments.
+func NormalizeAndValidateBaseURLPath(rawPath string) (string, error) {
+	if rawPath == "" {
+		return "", nil
+	}
+	if hasControlBytes(rawPath) {
+		return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q contains control characters", redact.SanitizeInline(rawPath)), nil)
+	}
+	if strings.ContainsAny(rawPath, "#;\\?") {
+		return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q must not contain '#', ';', '\\', or '?'", redact.SanitizeInline(rawPath)), nil)
+	}
 
-func normalizeBaseURLPath(rawPath string) string {
-	parts := strings.Split(strings.ToLower(rawPath), "/")
+	parts := strings.Split(rawPath, "/")
 	segs := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p != "" {
-			segs = append(segs, p)
+	for _, rawSeg := range parts {
+		if rawSeg == "" {
+			continue
 		}
+		if rawSeg == "." || rawSeg == ".." {
+			return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q contains invalid path traversal segment", redact.SanitizeInline(rawPath)), nil)
+		}
+		unesc, err := url.PathUnescape(rawSeg)
+		if err != nil {
+			return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q contains invalid percent-encoding", redact.SanitizeInline(rawPath)), nil)
+		}
+		if unesc == "" || unesc == "." || unesc == ".." {
+			return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q contains invalid path traversal segment", redact.SanitizeInline(rawPath)), nil)
+		}
+		if hasControlBytes(unesc) || strings.ContainsAny(unesc, "#;\\?/") {
+			return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q contains forbidden encoded characters", redact.SanitizeInline(rawPath)), nil)
+		}
+		if strings.HasPrefix(unesc, "_") {
+			return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q cannot contain '_'-prefixed endpoint segment %q", redact.SanitizeInline(rawPath), redact.SanitizeInline(unesc)), nil)
+		}
+		segs = append(segs, unesc)
 	}
 	if len(segs) == 0 {
-		return ""
+		return "", nil
 	}
-	return "/" + strings.Join(segs, "/")
+	return "/" + strings.Join(segs, "/"), nil
 }
 
 func validateResolvedURL(res *Resolved) error {
@@ -1318,21 +1413,16 @@ func validateResolvedURL(res *Resolved) error {
 	if u.User != nil {
 		u.User = nil
 	}
-	cleanPath := normalizeBaseURLPath(u.Path)
-	for _, suf := range forbiddenBasePathSuffixes {
-		if strings.HasSuffix(cleanPath, suf) {
-			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q cannot end with endpoint suffix %q", redact.SanitizeInline(u.Path), suf), nil)
-		}
+	rawURLPath := u.Path
+	if u.RawPath != "" {
+		rawURLPath = u.RawPath
 	}
-	if strings.Contains(cleanPath+"/", "/_search/scroll/") {
-		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q cannot target scroll endpoint", redact.SanitizeInline(u.Path)), nil)
+	cleanPath, err := NormalizeAndValidateBaseURLPath(rawURLPath)
+	if err != nil {
+		return err
 	}
-	for _, seg := range strings.Split(u.Path, "/") {
-		unesc, uerr := url.PathUnescape(seg)
-		if uerr != nil || unesc == "." || unesc == ".." {
-			return exitcode.New(exitcode.BadRequest, fmt.Sprintf("cluster base URL path %q contains invalid path traversal segment", redact.SanitizeInline(u.Path)), nil)
-		}
-	}
+	u.Path = cleanPath
+	u.RawPath = ""
 	res.URL = strings.TrimRight(u.String(), "/")
 	return nil
 }

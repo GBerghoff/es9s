@@ -9,6 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/doctor"
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 	"github.com/GBerghoff/es9s/internal/ui"
@@ -352,7 +353,7 @@ func (m Model) renderFooter() string {
 		right := st.Dim.Render("Tab complete · Up/Dn pick · Enter run · Esc close ")
 		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
 	case OverlayConfirmWrite:
-		left := " " + st.Warn.Render("CONFIRM WRITE") + "  " + s(m.pendingMethod) + " " + s(m.pendingPath)
+		left := " " + st.Warn.Render("CONFIRM WRITE") + "  " + s(m.pendingMethod) + " " + s(redact.URL(m.pendingPath))
 		right := st.Warn.Render("y execute") + "  " + st.Dim.Render("n / Esc cancel ")
 		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
 	case OverlayHelp:
@@ -393,6 +394,7 @@ func (m Model) restingHints() [][2]string {
 		return [][2]string{
 			{"j/k", "scroll"},
 			{"/", "find"},
+			{"w", "wrap"},
 			{"z", "zoom"},
 			{"Tab", "table"},
 			{"y", "yank"},
@@ -414,9 +416,12 @@ func (m Model) restingHints() [][2]string {
 		return [][2]string{{"Space", "detail"}, {"n", "node"}, {"!", "monitors"}, {"C", "cancel"}, {"y", "yank"}}
 	case ViewQuery:
 		if m.queryEditing {
-			return [][2]string{{"Ctrl+R", "run"}, {"Ctrl+E", "$EDITOR"}, {"Ctrl+F", "fmt"}, {"Tab", "pane"}, {"Esc", "nav"}}
+			return [][2]string{{"Ctrl+R", "run"}, {"^G", "editor"}, {"Ctrl+F", "fmt"}, {"Tab", "pane"}, {"Esc", "nav"}}
 		}
-		return [][2]string{{"i", "edit"}, {"m", "mode"}, {"Ctrl+R", "run"}, {"t", "table/json"}, {"y", "yank"}, {"/", "find"}}
+		if m.isQueryTextResultActive() {
+			return [][2]string{{"i", "edit"}, {"^E/^G", "editor"}, {"Ctrl+R", "run"}, {"t", "table/json"}, {"w", "wrap"}, {"y", "yank"}}
+		}
+		return [][2]string{{"i", "edit"}, {"^E/^G", "editor"}, {"m", "mode"}, {"Ctrl+R", "run"}, {"t", "table/json"}, {"y", "yank"}}
 	default:
 		return [][2]string{{"1-7", "views"}, {":", "cmd"}, {"?", "help"}}
 	}
@@ -504,7 +509,7 @@ func (m Model) renderBodyLines(bodyHeight int) []string {
 		if len(rows) == 0 {
 			rows = []string{m.styles.Dim.Render(" (nothing selected to yank) ")}
 		}
-		base = m.overlayBottomRightCard(base, "y — Yank (OSC 52)", rows)
+		base = m.overlayBottomRightCard(base, "y — Yank", rows)
 
 	case OverlaySort:
 		opts := m.buildSortOptions()
@@ -584,7 +589,7 @@ func (m Model) renderNodesTable(width, height int) []string {
 				rejCell = Cell{Text: fmt.Sprintf("q:%d", np.TotalQueue), Tone: ToneWarn}
 			}
 			diskTone := ToneDim
-			if isDataNodeRole(n.Role) {
+			if doctor.IsDataCapableRole(n.Role) {
 				diskTone = percentTone(n.DiskUsedPercent, 85, 90)
 			}
 			return TableRow{
@@ -608,7 +613,6 @@ func (m Model) renderNodesTable(width, height int) []string {
 		m.emptyTableHint(ViewNodes),
 		m.styles,
 	)
-	m.tableStates[ViewNodes] = ts
 	return res
 }
 
@@ -617,7 +621,7 @@ func nodeStatusMarker(n client.NodeInfo, np NodePressure) (string, CellTone) {
 	if n.Master {
 		marker, mTone = "★", ToneAccent
 	}
-	isData := isDataNodeRole(n.Role)
+	isData := doctor.IsDataCapableRole(n.Role)
 	if np.TotalRejDelta > 0 || n.HeapPercent >= 92 || (isData && n.DiskUsedPercent >= 90) {
 		return "✖", ToneFail
 	}
@@ -694,7 +698,6 @@ func (m Model) renderIndicesTable(width, height int) []string {
 		m.emptyTableHint(ViewIndices),
 		m.styles,
 	)
-	m.tableStates[ViewIndices] = ts
 	return res
 }
 
@@ -761,7 +764,6 @@ func (m Model) renderAliasesTable(width, height int) []string {
 		m.emptyTableHint(ViewAliases),
 		m.styles,
 	)
-	m.tableStates[ViewAliases] = ts
 	return res
 }
 
@@ -821,7 +823,6 @@ func (m Model) renderShardsTable(width, height int) []string {
 		m.emptyTableHint(ViewShards),
 		m.styles,
 	)
-	m.tableStates[ViewShards] = ts
 	return res
 }
 
@@ -875,7 +876,6 @@ func (m Model) renderTasksTable(width, height int) []string {
 		m.emptyTableHint(ViewTasks),
 		m.styles,
 	)
-	m.tableStates[ViewTasks] = ts
 	return res
 }
 
@@ -1033,7 +1033,7 @@ func (m Model) renderConfirmDrawerLines(maxH int) []string {
 	_ = maxH
 	lines := []string{
 		renderBandBetween("▲ CONFIRM MUTATING CLUSTER REQUEST ([RW] UNLOCKED)", "Press y to execute · n or Esc to cancel", w, st),
-		renderSurfaceLine(fmt.Sprintf("  Method: %s    Path: %s", s(m.pendingMethod), s(m.pendingPath)), w, st.Masthead1RW, st.Color),
+		renderSurfaceLine(fmt.Sprintf("  Method: %s    Path: %s", s(m.pendingMethod), s(redact.URL(m.pendingPath))), w, st.Masthead1RW, st.Color),
 	}
 	if strings.TrimSpace(m.pendingBody) != "" {
 		lines = append(lines, renderSurfaceLine("  Body:   "+render.Truncate(s(m.pendingBody), max(16, w-12)), w, st.Masthead1RW, st.Color))
@@ -1045,7 +1045,7 @@ func (m Model) renderProfilesDrawerLines(maxH int) []string {
 	st := m.styles
 	s := redact.SanitizeInline
 	w := max(1, m.width)
-	hdr := renderBandBetween("CLUSTER PROFILES / CONTEXTS (SWITCHING RESETS SESSION TO [RO])", s(m.configPath), w, st)
+	hdr := renderBandBetween("PROFILES (switches to [RO])", s(m.configPath), w, st)
 	if len(m.profileList) == 0 {
 		return []string{
 			hdr,

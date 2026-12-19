@@ -30,7 +30,14 @@ func TestURL(t *testing.T) {
 		{name: "malformed at in pass and query", in: "https://elastic:p@ss@bad host:9200/?token=secret&ok=1", want: "https://[REDACTED]@bad host:9200/?token=[REDACTED]&ok=1"},
 		{name: "already redacted idempotent", in: "https://[REDACTED]@host:9200/?token=[REDACTED]", want: "https://[REDACTED]@host:9200/?token=[REDACTED]"},
 		{name: "sensitive query params", in: "https://host:9200/?access_token=a&apikey=b&bearer=c&password=d&x-amz-signature=e&safe=yes", want: "https://host:9200/?access_token=[REDACTED]&apikey=[REDACTED]&bearer=[REDACTED]&password=[REDACTED]&x-amz-signature=[REDACTED]&safe=yes"},
+		{name: "gcs signed query params and auth_code without corrupting code=500", in: "https://storage.googleapis.com/bkt/obj?x-goog-credential=svc%40proj&x-goog-signature=deadbeef&x-goog-security-token=gtok&auth_code=ac1&access_code=ac2&code=500", want: "https://storage.googleapis.com/bkt/obj?x-goog-credential=[REDACTED]&x-goog-signature=[REDACTED]&x-goog-security-token=[REDACTED]&auth_code=[REDACTED]&access_code=[REDACTED]&code=500"},
 		{name: "url encoded query param key", in: "https://host:9200/?x%2dapi%2dkey=secret&q=ok", want: "https://host:9200/?x%2dapi%2dkey=[REDACTED]&q=ok"},
+		{name: "slack webhook url", in: "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX", want: "https://hooks.slack.com/services/[REDACTED]"},
+		{name: "schemeless slack webhook url", in: "hooks.slack.com/services/T000/B000/SECRET", want: "hooks.slack.com/services/[REDACTED]"},
+		{name: "discord webhook url", in: "https://discord.com/api/webhooks/123456789/abcdefSecretToken", want: "https://discord.com/api/webhooks/[REDACTED]"},
+		{name: "discordapp v10 webhook url", in: "https://discordapp.com/api/v10/webhooks/123456789/abcdefSecretToken?wait=true", want: "https://discordapp.com/api/v10/webhooks/[REDACTED]?wait=true"},
+		{name: "teams office webhook url", in: "https://contoso.webhook.office.com/webhookb2/guid1@guid2/IncomingWebhook/secret123/guid3", want: "https://contoso.webhook.office.com/[REDACTED]"},
+		{name: "pagerduty events webhook url", in: "https://events.pagerduty.com/integration/0123456789abcdef/enqueue", want: "https://events.pagerduty.com/[REDACTED]"},
 	}
 
 	for _, tc := range tests {
@@ -126,6 +133,21 @@ func TestSecretAndScrubSecrets(t *testing.T) {
 		{"Authorization: Bearer tok_12345", "Authorization: Bearer [REDACTED]"},
 		{"proxy-authorization=Basic dXNlcjpwYXNz", "proxy-authorization=Basic [REDACTED]"},
 		{"Authorization: ApiKey id:secret123", "Authorization: ApiKey [REDACTED]"},
+		{"Authorization: Token tok_abc", "Authorization: Token [REDACTED]"},
+		{"Authorization: Negotiate YIIGZAYGKwYBBQUCoIIGWDCCBlSg", "Authorization: Negotiate [REDACTED]"},
+		{"Authorization: Digest username=\"elastic\", realm=\"es\", nonce=\"n1\", uri=\"/\", response=\"deadbeef\"", "Authorization: Digest [REDACTED]"},
+		{"Authorization: OAuth oauth_consumer_key=\"ck\", oauth_signature=\"sig123\"", "Authorization: OAuth [REDACTED]"},
+		{"Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261219/us-east-1/es/aws4_request, SignedHeaders=host;x-amz-date, Signature=0123456789abcdef", "Authorization: AWS4-HMAC-SHA256 [REDACTED]"},
+		{"Credential=AKIAIOSFODNN7EXAMPLE/20261219/us-east-1/es/aws4_request Signature=0123456789abcdef", "Credential=[REDACTED] Signature=[REDACTED]"},
+		{"X-API-Key: my-secret-api-key", "X-API-Key: [REDACTED]"},
+		{"x-api-key=my-secret-api-key", "x-api-key=[REDACTED]"},
+		{"X-Amz-Security-Token: FwoGZXIvYXdzEBYaDHsession", "X-Amz-Security-Token: [REDACTED]"},
+		{"Proxy-Authorization: custom-proxy-secret", "Proxy-Authorization: [REDACTED]"},
+		{"Cookie: es_session=sec123; csrf=tok456", "Cookie: [REDACTED]"},
+		{"Set-Cookie: sid=sec123; Path=/; HttpOnly; Secure", "Set-Cookie: [REDACTED]"},
+		{"cookie=sid123&code=500&auth_code=ac999", "cookie=[REDACTED]&code=500&auth_code=[REDACTED]"},
+		{"key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----\ndone", "key:\n[REDACTED]\ndone"},
+		{"-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----", "[REDACTED]"},
 	}
 	for _, tc := range authCases {
 		if got := ScrubSecrets(tc.in); got != tc.want {
@@ -248,5 +270,79 @@ func TestEscapeJSONControls(t *testing.T) {
 	}
 	if parsed["idx"] != "evil\u009b31m\u202e\x7f" {
 		t.Fatalf("round-trip JSON value changed: %q", parsed["idx"])
+	}
+}
+
+func TestIsSensitiveHeaderAndScrubSensitiveJSON(t *testing.T) {
+	for _, h := range []string{"Authorization", "Cookie", "Set-Cookie", "X-API-Key", "X-Custom-Key", "CF-Access-Token", "X-Proxy-Secret", "X-Auth-User"} {
+		if !IsSensitiveHeader(h) {
+			t.Fatalf("expected IsSensitiveHeader(%q) = true", h)
+		}
+	}
+	for _, h := range []string{"", "Accept", "Content-Type", "X-Debug", "X-Tenant", "X-Request-ID"} {
+		if IsSensitiveHeader(h) {
+			t.Fatalf("expected IsSensitiveHeader(%q) = false", h)
+		}
+	}
+
+	payload := []byte(`{
+		"persistent": {
+			"xpack.notification.slack.account.monitoring.url": "https://hooks.slack.com/services/T111/B222/SlackSecret333",
+			"xpack.security.authc.realms.ldap.ldap1.secure_bind_password": "LdapBindPassword123",
+			"s3.client.default.secret_key": "AwsSecretKey999",
+			"s3.client.default.access_key": "AKIAEXAMPLE123",
+			"cluster.max_shards_per_node": 1734468010123456789
+		},
+		"s3-repo": {
+			"type": "s3",
+			"settings": {
+				"bucket": "prod-backups",
+				"client_secret": "GcsClientSecret",
+				"private_key": "-----BEGIN PRIVATE KEY-----\nSECRETKEY\n-----END PRIVATE KEY-----",
+				"sas_token": "sv=2024&sig=AzureSas",
+				"session_token": "StsSessionTok",
+				"refresh_token": "OauthRefreshTok",
+				"password": "RepoPassword",
+				"api_key": "RepoApiKey",
+				"client_key": "RepoClientKey"
+			}
+		}
+	}`)
+
+	scrubbed := ScrubSensitiveJSON(payload)
+	s := string(scrubbed)
+	for _, leaked := range []string{
+		"SlackSecret333",
+		"LdapBindPassword123",
+		"AwsSecretKey999",
+		"AKIAEXAMPLE123",
+		"GcsClientSecret",
+		"SECRETKEY",
+		"AzureSas",
+		"StsSessionTok",
+		"OauthRefreshTok",
+		"RepoPassword",
+		"RepoApiKey",
+		"RepoClientKey",
+	} {
+		if strings.Contains(s, leaked) {
+			t.Fatalf("ScrubSensitiveJSON leaked %q in %s", leaked, s)
+		}
+	}
+	if !strings.Contains(s, "https://hooks.slack.com/services/[REDACTED]") {
+		t.Fatalf("expected redacted Slack webhook URL in %s", s)
+	}
+	if !strings.Contains(s, "1734468010123456789") || !strings.Contains(s, `"prod-backups"`) {
+		t.Fatalf("expected 64-bit integer precision and bucket preserved in %s", s)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(scrubbed, &decoded); err != nil {
+		t.Fatalf("ScrubSensitiveJSON output is not valid JSON: %v", err)
+	}
+
+	// Non-JSON text (such as hot_threads) is returned untouched.
+	plain := []byte("::: {node-1}\n   80% cpu")
+	if got := ScrubSensitiveJSON(plain); !bytes.Equal(got, plain) {
+		t.Fatalf("expected plain text untouched, got %q", got)
 	}
 }

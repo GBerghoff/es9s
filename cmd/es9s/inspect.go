@@ -91,24 +91,25 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 	needSettings := opts.showSettings || !explicitSection
 
 	var (
-		summary     *client.IndexInfo
-		allClosed   bool
-		aliases     []client.AliasInfo
-		mp          map[string]any
-		mappingsErr error
-		st          map[string]any
-		settingsErr error
-		wg          sync.WaitGroup
+		summary        *client.IndexInfo
+		matchedIndices int
+		allClosed      bool
+		aliases        []client.AliasInfo
+		mp             map[string]any
+		mappingsErr    error
+		st             map[string]any
+		settingsErr    error
+		wg             sync.WaitGroup
 	)
 	if needSummary {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			summary, allClosed = lookupIndexSummary(ctx, c, index)
+			summary, matchedIndices, allClosed = lookupIndexSummary(ctx, c, index)
 		}()
 		go func() {
 			defer wg.Done()
-			aliases, _ = c.CatAliases(ctx, index)
+			aliases = lookupInspectAliases(ctx, c, index)
 		}()
 	}
 	if needMappings {
@@ -127,53 +128,107 @@ func buildInspectResult(ctx context.Context, c *client.Client, index string, opt
 	}
 	wg.Wait()
 
-	res := &render.InspectResult{Index: index, Summary: summary, Aliases: aliases}
+	res := &render.InspectResult{
+		Index:          index,
+		MatchedIndices: matchedIndices,
+		Summary:        summary,
+		Aliases:        aliases,
+	}
 	if needMappings {
-		if mappingsErr != nil {
-			return nil, mappingsErr
-		}
-		res.MappingRoot = diff.DescribeRootMappingOptions(mp)
-		res.Mappings = render.FlattenMappings(mp)
-		for _, m := range res.Mappings {
-			if strings.Contains(m.Type, "|") {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("mapping conflict on field %q across indices: %s", m.Path, m.Type))
-			}
+		if err := populateInspectMappings(res, mp, mappingsErr); err != nil {
+			return nil, err
 		}
 	}
 	if needSettings {
 		if settingsErr != nil {
 			return nil, settingsErr
 		}
+		if res.MatchedIndices == 0 && len(st) > 0 {
+			res.MatchedIndices = len(st)
+		}
 		res.Settings = st
 	}
 	if wantSample > 0 {
-		if !opts.sampleSet && allClosed {
-			res.SampleWarning = "skipped sample_docs: index is closed"
-			return res, nil
-		}
-		sr, err := c.Search(ctx, index, "", nil, wantSample, "", nil)
-		if err != nil {
-			code := exitcode.CodeOf(err)
-			if !opts.sampleSet && !explicitSection && (code == exitcode.BadRequest || code == exitcode.Critical) {
-				res.SampleWarning = "sample_docs unavailable: " + redact.SanitizeInline(err.Error())
-				return res, nil
-			}
+		if err := populateInspectSampleDocs(ctx, c, index, opts, explicitSection, allClosed, wantSample, res); err != nil {
 			return nil, err
 		}
-		if opts.rawOut {
-			res.SampleDocs = sr.Hits
-		} else {
-			res.SampleDocs = render.CompactSearchHits(sr.Hits)
-		}
-		res.TotalHits = sr.TotalHits
 	}
 	return res, nil
 }
 
-func lookupIndexSummary(ctx context.Context, c *client.Client, index string) (*client.IndexInfo, bool) {
+func lookupInspectAliases(ctx context.Context, c *client.Client, index string) []client.AliasInfo {
+	if scoped, aerr := c.IndexAliases(ctx, index); aerr == nil {
+		return scoped
+	}
+	all, aerr := c.CatAliases(ctx, "")
+	if aerr != nil {
+		return nil
+	}
+	var aliases []client.AliasInfo
+	for _, al := range all {
+		if strings.EqualFold(al.Index, index) || strings.EqualFold(al.Alias, index) {
+			aliases = append(aliases, al)
+		}
+	}
+	return aliases
+}
+
+func populateInspectMappings(res *render.InspectResult, mp map[string]any, mappingsErr error) error {
+	if mappingsErr != nil {
+		return mappingsErr
+	}
+	if res.MatchedIndices == 0 && len(mp) > 0 {
+		res.MatchedIndices = len(mp)
+	}
+	res.MappingRoot = diff.DescribeRootMappingOptions(mp)
+	res.Mappings = render.FlattenMappings(mp)
+	if res.Mappings == nil {
+		res.Mappings = []render.FieldMapping{}
+	}
+	for _, m := range res.Mappings {
+		if strings.Contains(m.Type, "|") {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("mapping conflict on field %q across indices: %s", m.Path, m.Type))
+		}
+	}
+	return nil
+}
+
+func populateInspectSampleDocs(
+	ctx context.Context,
+	c *client.Client,
+	index string,
+	opts inspectOptions,
+	explicitSection bool,
+	allClosed bool,
+	wantSample int,
+	res *render.InspectResult,
+) error {
+	if !opts.sampleSet && allClosed {
+		res.SampleWarning = "skipped sample_docs: index is closed"
+		return nil
+	}
+	sr, err := c.Search(ctx, index, "", nil, wantSample, "", nil)
+	if err != nil {
+		code := exitcode.CodeOf(err)
+		if !opts.sampleSet && !explicitSection && (code == exitcode.BadRequest || code == exitcode.Critical) {
+			res.SampleWarning = "sample_docs unavailable: " + redact.SanitizeInline(err.Error())
+			return nil
+		}
+		return err
+	}
+	if opts.rawOut {
+		res.SampleDocs = sr.Hits
+	} else {
+		res.SampleDocs = render.CompactSearchHits(sr.Hits)
+	}
+	res.TotalHits = sr.TotalHits
+	return nil
+}
+
+func lookupIndexSummary(ctx context.Context, c *client.Client, index string) (*client.IndexInfo, int, bool) {
 	indices, err := c.CatIndices(ctx, index)
 	if err != nil || len(indices) == 0 {
-		return nil, false
+		return nil, 0, false
 	}
 	allClosed := true
 	for i := range indices {
@@ -185,13 +240,13 @@ func lookupIndexSummary(ctx context.Context, c *client.Client, index string) (*c
 	for i := range indices {
 		if indices[i].Index == index {
 			isClosed := strings.EqualFold(strings.TrimSpace(indices[i].Status), "close")
-			return &indices[i], isClosed
+			return &indices[i], 1, isClosed
 		}
 	}
 	if len(indices) == 1 {
-		return &indices[0], allClosed
+		return &indices[0], 1, allClosed
 	}
-	return aggregateIndexSummary(index, indices, allClosed), allClosed
+	return aggregateIndexSummary(index, indices, allClosed), len(indices), allClosed
 }
 
 func aggregateIndexSummary(target string, indices []client.IndexInfo, allClosed bool) *client.IndexInfo {
@@ -200,7 +255,7 @@ func aggregateIndexSummary(target string, indices []client.IndexInfo, allClosed 
 		status = "close"
 	}
 	agg := &client.IndexInfo{
-		Index:  fmt.Sprintf("%s (%d indices)", target, len(indices)),
+		Index:  target,
 		Status: status,
 	}
 	bestRank := 0

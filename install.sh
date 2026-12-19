@@ -7,7 +7,8 @@ set -eu
 
 REPO="GBerghoff/es9s"
 BINARY="es9s"
-INSTALL_DIR="${ES9S_INSTALL_DIR:-${INSTALL_DIR:-/usr/local/bin}}"
+EXPLICIT_INSTALL_DIR="${ES9S_INSTALL_DIR:-${INSTALL_DIR:-}}"
+INSTALL_DIR="${EXPLICIT_INSTALL_DIR:-/usr/local/bin}"
 case "$INSTALL_DIR" in
     "~/"*) INSTALL_DIR="${HOME}/${INSTALL_DIR#\~/}" ;;
     "~")   INSTALL_DIR="${HOME}" ;;
@@ -58,7 +59,7 @@ if [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; then
 fi
 VER_NO_V="${VERSION#v}"
 if [ -z "$VER_NO_V" ] || [ "$VER_NO_V" = "latest" ]; then
-    echo "Failed to resolve latest ${BINARY} release (repository may be private or have no stable releases yet; set VERSION=vX.Y.Z)." >&2
+    echo "Failed to resolve latest ${BINARY} release tag (set VERSION=vX.Y.Z to install a specific tag)." >&2
     exit 1
 fi
 VERSION="v${VER_NO_V}"
@@ -121,6 +122,13 @@ if [ "$GOOS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
 fi
 
 mkdir -p "$INSTALL_DIR" 2>/dev/null || true
+if [ ! -w "$INSTALL_DIR" ] && [ -z "$EXPLICIT_INSTALL_DIR" ] && [ ! -t 0 ] && [ ! -r /dev/tty ]; then
+    if ! (command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null); then
+        INSTALL_DIR="${HOME}/.local/bin"
+        TMP_BIN="${INSTALL_DIR}/.${BINARY}.tmp.$$"
+        mkdir -p "$INSTALL_DIR"
+    fi
+fi
 if [ -w "$INSTALL_DIR" ]; then
     cp "${WORK_DIR}/${BINARY}" "$TMP_BIN"
     chmod 0755 "$TMP_BIN"

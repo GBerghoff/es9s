@@ -49,6 +49,8 @@ func TestWriteGuard(t *testing.T) {
 		{"POST", "/_query", true},
 		{"POST", "/_query/async", false},
 		{"POST", "/%3Clogs-%7Bnow%2Fd%7D%3E/_search", true},
+		{"GET", "/%3Cidx%2F_refresh%3E", false},
+		{"GET", "/%3Cidx%7B1%7D%2F_refresh%3E", false},
 		{"POST", "/donn%C3%A9es-*/_search", true},
 		{"POST", "/_search#/../orders/_delete_by_query", false},
 		{"GET", "/_cluster/health#frag", false},
@@ -62,6 +64,8 @@ func TestWriteGuard(t *testing.T) {
 		{"GET", "/_search?scroll=1m", false},
 		{"GET", "/_search/scroll", false},
 		{"GET", "/app-logs?_method=DELETE", false},
+		{"GET", "/_plugins/_sql?sql=DELETE+FROM+app-logs", false},
+		{"POST", "/_search?keep_alive=5m", false},
 		{"POST", "/_plugins/_sql", true},
 		{"POST", "/_plugins/_ppl", true},
 		{"POST", "/_plugins/_sql/_explain", true},
@@ -437,6 +441,16 @@ func TestClientHelpers(t *testing.T) {
 	}
 	if !IsSystemIndex(".security-7") || !IsSystemIndex(".kibana") {
 		t.Fatal("expected dot-prefixed index to be system index")
+	}
+	for _, sysDS := range []string{
+		".ds-.fleet-actions-results-2026.01.01-000001",
+		".ds-.logs-deprecation.elasticsearch-default-2026.01.01-000001",
+		".ds-.slm-history-7-2026.01.01-000001",
+		".ds-ilm-history-5-2026.01.01-000001",
+	} {
+		if !IsSystemIndex(sysDS) {
+			t.Fatalf("expected IsSystemIndex(%q) = true", sysDS)
+		}
 	}
 	if IsSystemIndex(".ds-logs-2026.01.01-000001") || IsSystemIndex("app-logs") {
 		t.Fatal("unexpected IsSystemIndex=true for data stream or normal index")
@@ -851,7 +865,7 @@ func TestMTLSHandshakeWithEphemeralCA(t *testing.T) {
 		t.Fatalf("strict mTLS Info failed: info=%+v err=%v", info, err)
 	}
 
-	// 4. Insecure=true + Cert + Key MUST still load and present client certificates to mTLS servers!
+	// 4. Insecure=true + Cert + Key must still load and present client certificates to mTLS servers.
 	insecureMTLS, err := New(config.Resolved{
 		URL:      srv.URL,
 		Insecure: true,
@@ -996,6 +1010,7 @@ func TestCheckWriteGuardWithBodyAndForbiddenBaseURLs(t *testing.T) {
 		`{"query":"EXPLAIN SELECT * FROM app-logs"}`,
 		`{"query":"WITH recent AS (SELECT * FROM app-logs) SELECT * FROM recent"}`,
 		`{"query":"(SELECT 'DELETE; FROM' AS literal)"}`,
+		`{"query":"SELECT deleted_at, updated_at, created_at FROM app_logs WHERE action = 'DELETE' AND target = 'INTO'"}`,
 		`{"cursor":"dDXF1ZXJ5QW5kRmV0Y2gB"}`,
 	}
 	blockedBodies := []string{
@@ -1006,6 +1021,13 @@ func TestCheckWriteGuardWithBodyAndForbiddenBaseURLs(t *testing.T) {
 		`{"query":"INSERT INTO app-logs VALUES (1)"}`,
 		`{"query":"UPDATE app-logs SET status = 200"}`,
 		`{"query":"DROP TABLE app-logs"}`,
+		`{"query":"WITH t AS (SELECT 1) DELETE FROM app-logs"}`,
+		`{"query":"WITH t AS (SELECT 1) UPDATE app-logs SET x = 1"}`,
+		`{"query":"EXPLAIN ANALYZE DELETE FROM app-logs"}`,
+		`{"query":"SELECT * INTO new_table FROM app-logs"}`,
+		`{"query":"EXPLAIN CREATE TABLE evil (id INT)"}`,
+		`{"query":"WITH t AS (SELECT 1) MERGE INTO app-logs"}`,
+		`{"query":"WITH t AS (SELECT 1) TRUNCATE TABLE app-logs"}`,
 		`{"query":"SELECT 1; DELETE FROM app-logs"}`,
 		`{"query":"DELETE FROM app-logs","QUERY":"SELECT 1"}`,
 		`{}`,
@@ -1030,14 +1052,52 @@ func TestCheckWriteGuardWithBodyAndForbiddenBaseURLs(t *testing.T) {
 		}
 	}
 
-	// translate and _explain endpoints are excluded from SQL keyword rejection.
-	for _, explainPath := range []string{"/_sql/translate", "/_plugins/_sql/_explain", "/_opendistro/_sql/_explain"} {
+	// translate, _explain, and _ingest/pipeline/_simulate dry-run endpoints are allowed in RO mode.
+	for _, explainPath := range []string{
+		"/_sql/translate",
+		"/_plugins/_sql/_explain",
+		"/_opendistro/_sql/_explain",
+		"/_ingest/pipeline/_simulate",
+		"/_ingest/pipeline/api-events-normalize-v2/_simulate?verbose=true",
+	} {
 		if err := CheckWriteGuardWithBody("POST", explainPath, []byte(`{"query":"DELETE FROM app-logs"}`), false); err != nil {
 			t.Fatalf("expected %s to remain allowed, got %v", explainPath, err)
 		}
 	}
+	for _, blockedPipelinePath := range []string{
+		"/_ingest/pipeline/api-events-normalize-v2",
+		"/_ingest/pipeline/_all/_simulate",
+	} {
+		if err := CheckWriteGuardWithBody("POST", blockedPipelinePath, []byte(`{}`), false); exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected %s blocked in RO mode, got %v", blockedPipelinePath, err)
+		}
+	}
 
-	// End-to-end Client enforcement via doHTTPWithAccept + forbidden base URL suffixes + 4 MiB AWS creds cap.
+	// Non-empty request bodies on GET, HEAD, or OPTIONS are blocked in read-only mode.
+	for _, m := range []string{"GET", "HEAD", "OPTIONS"} {
+		if err := CheckWriteGuardWithBody(m, "/_sql", []byte(`{"query":"DELETE FROM app-logs"}`), false); exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected %s with body blocked in RO mode, got %v", m, err)
+		}
+		if err := CheckWriteGuardWithBody(m, "/_cluster/health", nil, false); err != nil {
+			t.Fatalf("expected %s without body allowed in RO mode, got %v", m, err)
+		}
+	}
+
+	// POST /_query allows synchronous ES|QL queries and blocks async search persistence options in read-only mode.
+	if err := CheckWriteGuardWithBody("POST", "/_query", []byte(`{"query":"FROM app-logs | LIMIT 5"}`), false); err != nil {
+		t.Fatalf("expected synchronous ES|QL POST /_query allowed, got %v", err)
+	}
+	for _, asyncBody := range []string{
+		`{"query":"FROM app-logs","keep_on_completion":true}`,
+		`{"query":"FROM app-logs","wait_for_completion_timeout":"0s"}`,
+		`{"query":"FROM app-logs","keep_alive":"5d"}`,
+	} {
+		if err := CheckWriteGuardWithBody("POST", "/_query", []byte(asyncBody), false); exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected POST /_query body %s blocked in RO mode, got %v", asyncBody, err)
+		}
+	}
+
+	// End-to-end Client enforcement via doHTTPWithAccept + forbidden base URL segments + multi-segment basePath POST guard.
 	var sqlHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		sqlHits.Add(1)
@@ -1059,6 +1119,19 @@ func TestCheckWriteGuardWithBodyAndForbiddenBaseURLs(t *testing.T) {
 		t.Fatalf("expected Client.RawRequest to allow SELECT on /_plugins/_sql, hits=%d err=%v", sqlHits.Load(), err)
 	}
 
+	// 2-segment basePath (/idx/type) + 1-segment _ POST (/_query) blocked in RO mode (ES 7 typed doc indexing split bypass).
+	twoSegClient, err := New(config.Resolved{URL: srv.URL + "/idx/type", Timeout: 5 * time.Second, AllowWrite: false})
+	if err != nil {
+		t.Fatalf("expected 2-segment proxy base URL to construct cleanly, got %v", err)
+	}
+	defer twoSegClient.Close()
+	if _, err := twoSegClient.RawRequest(ctx, "POST", "/_query", []byte(`{"query":"FROM logs"}`)); exitcode.CodeOf(err) != exitcode.BadRequest || sqlHits.Load() != 1 {
+		t.Fatalf("expected 2-segment basePath + POST /_query blocked in RO mode, hits=%d err=%v", sqlHits.Load(), err)
+	}
+	if _, err := twoSegClient.RawRequest(ctx, "POST", "/logs/_search", []byte(`{}`)); err != nil || sqlHits.Load() != 2 {
+		t.Fatalf("expected 2-segment basePath + POST /logs/_search allowed, hits=%d err=%v", sqlHits.Load(), err)
+	}
+
 	for _, badBase := range []string{
 		"http://localhost:9200/_flush",
 		"http://localhost:9200/_refresh",
@@ -1068,41 +1141,28 @@ func TestCheckWriteGuardWithBodyAndForbiddenBaseURLs(t *testing.T) {
 		"http://localhost:9200/_flush//synced",
 		"http://localhost:9200/%5frefresh",
 		"http://localhost:9200/_forcemerge",
+		"http://localhost:9200/_cache",
 		"http://localhost:9200/_cache/clear",
+		"http://localhost:9200/_search",
 		"http://localhost:9200/_search/scroll",
 		"http://localhost:9200/_search/scroll/tok",
+		"http://localhost:9200/_doc",
+		"http://localhost:9200/idx/_doc",
+		"http://localhost:9200/idx/_cache",
+		"http://localhost:9200/_sql",
+		"http://localhost:9200/_plugins",
+		"http://localhost:9200/es%2F_doc",
 	} {
 		if _, err := New(config.Resolved{URL: badBase, Timeout: 5 * time.Second}); exitcode.CodeOf(err) != exitcode.BadRequest {
 			t.Fatalf("expected client.New to reject base URL %q, got %v", badBase, err)
 		}
 	}
-
-	// > 4 MiB AWS shared credentials file rejected without OOM.
-	hugeCreds := filepath.Join(t.TempDir(), "huge-aws-creds")
-	if err := os.WriteFile(hugeCreds, []byte("[default]\naws_access_key_id=AKIA\naws_secret_access_key=SEC\n#"+strings.Repeat("a", (4<<20)+64)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, err = NewWithEnv(config.Resolved{
-		URL:        "https://search-test.us-east-1.es.amazonaws.com",
-		AWSSigV4:   true,
-		AWSRegion:  "us-east-1",
-		AWSService: "es",
-		Timeout:    5 * time.Second,
-	}, func(k string) string {
-		if k == "AWS_SHARED_CREDENTIALS_FILE" {
-			return hugeCreds
-		}
-		return ""
-	})
-	if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), "4 MiB") {
-		t.Fatalf("expected BadRequest mentioning 4 MiB for oversized AWS credentials file, got %v", err)
-	}
 }
 
-func TestCrossVersionInfoCatNodesMappingsAndAliasClosedSearch(t *testing.T) {
+func TestCrossVersionInfoCatNodes(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. OpenSearch 2.x/3.x Info pre-sets useClusterManager=true (1 CatNodes call),
+	// OpenSearch 2.x/3.x Info pre-sets useClusterManager=true (1 CatNodes call),
 	// while OpenSearch 1.x fallback from cluster_manager -> master works cleanly.
 	var os3NodeCalls atomic.Int32
 	os3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1154,8 +1214,12 @@ func TestCrossVersionInfoCatNodesMappingsAndAliasClosedSearch(t *testing.T) {
 	if nodes, err := cOS1.CatNodes(ctx); err != nil || len(nodes) != 1 || !nodes[0].Master || os1NodeCalls.Load() != 2 {
 		t.Fatalf("expected OS1 CatNodes fallback from cluster_manager to master in 2 calls, calls=%d nodes=%+v err=%v", os1NodeCalls.Load(), nodes, err)
 	}
+}
 
-	// 2. IndexMappings/IndexSettings ?expand_wildcards=all and SearchWithOptions comma + closed-alias retry.
+func TestIndexMappingsSettingsAndAliasClosedSearch(t *testing.T) {
+	ctx := context.Background()
+
+	// IndexMappings/IndexSettings ?expand_wildcards=all and SearchWithOptions comma + closed-alias retry.
 	var lastMappingQuery, lastSettingsQuery, lastCommaSearchQuery string
 	var aliasCalls, closedCalls atomic.Int32
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1163,10 +1227,18 @@ func TestCrossVersionInfoCatNodesMappingsAndAliasClosedSearch(t *testing.T) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/_mapping"):
 			lastMappingQuery = r.URL.RawQuery
+			if r.URL.Path == "/closed-only-*/_mapping" && r.URL.Query().Get("expand_wildcards") == "open" {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"idx":{"mappings":{}}}`))
 		case strings.HasSuffix(r.URL.Path, "/_settings"):
 			lastSettingsQuery = r.URL.RawQuery
-			_, _ = w.Write([]byte(`{"idx":{"settings":{}}}`))
+			if r.URL.Path == "/closed-only-*/_settings" && r.URL.Query().Get("expand_wildcards") == "open" {
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"idx":{"settings":{"secret_key":"RawSecretSetting123","number_of_shards":"1"}}}`))
 		case r.URL.Path == "/idx-a,idx-b/_search":
 			lastCommaSearchQuery = r.URL.RawQuery
 			_, _ = w.Write([]byte(`{"took":1,"_shards":{"total":2,"successful":2,"failed":0},"hits":{"total":{"value":1,"relation":"eq"},"hits":[]}}`))
@@ -1199,13 +1271,30 @@ func TestCrossVersionInfoCatNodesMappingsAndAliasClosedSearch(t *testing.T) {
 	cAPI, _ := New(config.Resolved{URL: apiSrv.URL, Timeout: 5 * time.Second})
 	defer cAPI.Close()
 
-	for _, pat := range []string{".kibana", "logs-*", "app-logs,.security"} {
+	for _, pat := range []string{".kibana", "app-logs,.security"} {
 		if _, err := cAPI.IndexMappings(ctx, pat); err != nil || lastMappingQuery != "expand_wildcards=all" {
 			t.Fatalf("IndexMappings(%q) query=%q err=%v, want expand_wildcards=all", pat, lastMappingQuery, err)
 		}
 		if _, err := cAPI.IndexSettings(ctx, pat); err != nil || lastSettingsQuery != "expand_wildcards=all" {
 			t.Fatalf("IndexSettings(%q) query=%q err=%v, want expand_wildcards=all", pat, lastSettingsQuery, err)
 		}
+	}
+	if _, err := cAPI.IndexMappings(ctx, "logs-*"); err != nil || lastMappingQuery != "expand_wildcards=open" {
+		t.Fatalf("IndexMappings(logs-*) query=%q err=%v, want expand_wildcards=open", lastMappingQuery, err)
+	}
+	settingsOut, err := cAPI.IndexSettings(ctx, "logs-*")
+	if err != nil || lastSettingsQuery != "expand_wildcards=open" {
+		t.Fatalf("IndexSettings(logs-*) query=%q err=%v, want expand_wildcards=open", lastSettingsQuery, err)
+	}
+	encodedSettings, _ := json.Marshal(settingsOut)
+	if strings.Contains(string(encodedSettings), "RawSecretSetting123") || !strings.Contains(string(encodedSettings), "[REDACTED]") {
+		t.Fatalf("expected IndexSettings to scrub sensitive JSON keys, got %s", encodedSettings)
+	}
+	if _, err := cAPI.IndexMappings(ctx, "closed-only-*"); err != nil || lastMappingQuery != "expand_wildcards=open,closed" {
+		t.Fatalf("IndexMappings(closed-only-*) expected fallback to expand_wildcards=open,closed, got query=%q err=%v", lastMappingQuery, err)
+	}
+	if _, err := cAPI.IndexSettings(ctx, "closed-only-*"); err != nil || lastSettingsQuery != "expand_wildcards=open,closed" {
+		t.Fatalf("IndexSettings(closed-only-*) expected fallback to expand_wildcards=open,closed, got query=%q err=%v", lastSettingsQuery, err)
 	}
 	if _, err := cAPI.IndexMappings(ctx, "plain-idx"); err != nil || lastMappingQuery != "" {
 		t.Fatalf("IndexMappings(plain-idx) unexpected query=%q err=%v", lastMappingQuery, err)
@@ -1226,5 +1315,97 @@ func TestCrossVersionInfoCatNodesMappingsAndAliasClosedSearch(t *testing.T) {
 	_, closedErr := cAPI.Search(ctx, "single-closed-idx", "", nil, 5, "", nil)
 	if exitcode.CodeOf(closedErr) != exitcode.BadRequest || !strings.Contains(closedErr.Error(), "closed") || closedCalls.Load() != 2 {
 		t.Fatalf("expected single closed index with 0 open shards to return original 400 error, calls=%d err=%v", closedCalls.Load(), closedErr)
+	}
+}
+
+func TestLightweightClientMethodsAndRawRequestMetadataRedaction(t *testing.T) {
+	ctx := context.Background()
+	var seenShardsQuery, seenAliasURI string
+	var pplPaths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_cat/shards/payments-*":
+			seenShardsQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`[{"index":"payments-1","shard":"0","prirep":"p","state":"STARTED","node":"es-1","unassigned.reason":null}]`))
+		case "/payments/_alias":
+			seenAliasURI = r.RequestURI
+			_, _ = w.Write([]byte(`{
+				"payments": {
+					"aliases": {
+						"payments-write": {"is_write_index": true, "index_routing": "r-in", "search_routing": "r-out"},
+						"payments-filtered": {"filter": {"term": {"tenant": "acme"}}}
+					}
+				}
+			}`))
+		case "/_plugins/_ppl":
+			pplPaths = append(pplPaths, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"no handler found for uri [/_plugins/_ppl]"}`))
+		case "/_opendistro/_ppl":
+			pplPaths = append(pplPaths, r.URL.Path)
+			_, _ = w.Write([]byte(`{"schema":[{"name":"status","type":"integer"}],"datarows":[[200]]}`))
+		case "/_snapshot":
+			_, _ = w.Write([]byte(`{"s3-repo":{"type":"s3","settings":{"bucket":"b1","secret_key":"TopSecretS3Key","access_key":"AKIA12345"}}}`))
+		case "/_cluster/settings":
+			_, _ = w.Write([]byte(`{"persistent":{"xpack.notification.slack.account.ops.url":"https://hooks.slack.com/services/T1/B2/SecretSlackHook","xpack.security.authc.realms.ldap.l1.secure_bind_password":"LdapSecretPassword"}}`))
+		case "/logs/_search":
+			_, _ = w.Write([]byte(`{"hits":{"hits":[{"_index":"logs","_id":"1","_source":{"password":"user-doc-value-untouched","secret_key":"user-doc-secret-untouched"}}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	shards, err := c.CatShardsRouting(ctx, "payments-*")
+	if err != nil || len(shards) != 1 || !shards[0].Primary || shards[0].Node != "es-1" {
+		t.Fatalf("CatShardsRouting failed: shards=%+v err=%v", shards, err)
+	}
+	if seenShardsQuery != "format=json&h=index,shard,prirep,state,node,unassigned.reason" {
+		t.Fatalf("CatShardsRouting query = %q", seenShardsQuery)
+	}
+
+	aliases, err := c.IndexAliases(ctx, "payments")
+	if err != nil || len(aliases) != 2 {
+		t.Fatalf("IndexAliases failed: aliases=%+v err=%v", aliases, err)
+	}
+	if seenAliasURI != "/payments/_alias?expand_wildcards=open,closed&ignore_unavailable=true" {
+		t.Fatalf("IndexAliases URI = %q", seenAliasURI)
+	}
+	if aliases[0].Alias != "payments-filtered" || !aliases[0].HasFilter {
+		t.Fatalf("unexpected first alias: %+v", aliases[0])
+	}
+	if aliases[1].Alias != "payments-write" || !aliases[1].IsWriteIndex || aliases[1].RoutingIndex != "r-in" || aliases[1].RoutingSearch != "r-out" {
+		t.Fatalf("unexpected second alias: %+v", aliases[1])
+	}
+
+	pplOut, err := c.ExecutePPL(ctx, "source=payments | head 5")
+	if err != nil || !strings.Contains(string(pplOut), `"datarows"`) {
+		t.Fatalf("ExecutePPL failed: out=%s err=%v", pplOut, err)
+	}
+	if strings.Join(pplPaths, ",") != "/_plugins/_ppl,/_opendistro/_ppl" {
+		t.Fatalf("unexpected ExecutePPL fallback sequence: %v", pplPaths)
+	}
+
+	snapResp, err := c.RawRequest(ctx, "GET", "/_snapshot", nil)
+	if err != nil || strings.Contains(string(snapResp.Body), "TopSecretS3Key") || strings.Contains(string(snapResp.Body), "AKIA12345") {
+		t.Fatalf("RawRequest GET /_snapshot leaked repo secrets: body=%s err=%v", snapResp.Body, err)
+	}
+
+	settingsResp, err := c.RawRequest(ctx, "GET", "/_cluster/settings", nil)
+	if err != nil || strings.Contains(string(settingsResp.Body), "SecretSlackHook") || strings.Contains(string(settingsResp.Body), "LdapSecretPassword") {
+		t.Fatalf("RawRequest GET /_cluster/settings leaked secrets: body=%s err=%v", settingsResp.Body, err)
+	}
+
+	searchResp, err := c.RawRequest(ctx, "GET", "/logs/_search", nil)
+	if err != nil || !strings.Contains(string(searchResp.Body), "user-doc-value-untouched") || !strings.Contains(string(searchResp.Body), "user-doc-secret-untouched") {
+		t.Fatalf("RawRequest GET /logs/_search unexpectedly altered user documents: body=%s err=%v", searchResp.Body, err)
 	}
 }

@@ -111,7 +111,7 @@ func TestTUIPollingLifecycleAndCircuitBreakerPivots(t *testing.T) {
 		t.Fatalf("expected 2 triage items (CIRCUIT_BREAKER_TRIPPED + grouped ILM_POLICY_ERROR), got %d: %+v", len(items), items)
 	}
 
-	// Passive poll seq=2 (2%3 != 0) skips NodeBreakers HTTP call, reuses cached breaker state, and never duplicates findings!
+	// Passive poll seq=2 (non-3rd tick) skips NodeBreakers HTTP call, reuses cached breaker state, and avoids duplicating findings.
 	m.fetchSeq = 2
 	m = runModelCmd(t, m, m.fetchClusterWithOptsCmd(m.buildFetchOptions(m.fetchSeq, false)))
 	if breakerCalls.Load() != 1 {
@@ -122,14 +122,14 @@ func TestTUIPollingLifecycleAndCircuitBreakerPivots(t *testing.T) {
 		t.Fatalf("expected stable 2 triage items on passive seq=2 poll without duplication, got %d: %+v", len(itemsSeq2), itemsSeq2)
 	}
 
-	// Passive poll seq=3 (3%3 == 0) refreshes NodeBreakers!
+	// Passive poll seq=3 (3%3 == 0) refreshes NodeBreakers.
 	m.fetchSeq = 3
 	m = runModelCmd(t, m, m.fetchClusterWithOptsCmd(m.buildFetchOptions(m.fetchSeq, false)))
 	if breakerCalls.Load() != 2 {
 		t.Fatalf("expected passive seq=3 poll to refresh NodeBreakers (2 calls), got %d", breakerCalls.Load())
 	}
 
-	// Verify Enter on CIRCUIT_BREAKER_TRIPPED pivots cleanly to 2 Nodes on es-data-02!
+	// Verify Enter on CIRCUIT_BREAKER_TRIPPED pivots to 2 Nodes on es-data-02.
 	var cbIdx int
 	var ilmItem TriageItem
 	for idx, it := range m.buildTriageItems() {
@@ -161,7 +161,7 @@ func TestTUIPollingLifecycleAndCircuitBreakerPivots(t *testing.T) {
 		t.Fatalf("expected Esc to return to ViewTriage, got %v", m.activeView)
 	}
 
-	// Verify ILM_POLICY_ERROR / ISM_POLICY_ERROR pivots to 3 Indices filtered to f.Indices[0] ("logs-app-000001")!
+	// Verify ILM_POLICY_ERROR / ISM_POLICY_ERROR pivots to 3 Indices filtered to f.Indices[0] ("logs-app-000001").
 	if ilmItem.Pivot != PivotIndices || ilmItem.TargetIndex != "logs-app-000001" || ilmItem.Impact != "2 indices" {
 		t.Fatalf("unexpected ILM triage item classification: %+v", ilmItem)
 	}
@@ -190,5 +190,87 @@ func TestClassifyISMPolicyErrorPivot(t *testing.T) {
 	subj, pivot, tNode, tIdx := classifyDoctorFindingPivot(f)
 	if pivot != PivotIndices || tNode != "" || tIdx != ".internal-orders-000001" || subj != "ISM_POLICY_ERROR (.internal-orders-000001)" {
 		t.Fatalf("unexpected ISM pivot classification: subj=%q pivot=%v node=%q idx=%q", subj, pivot, tNode, tIdx)
+	}
+}
+
+func TestOperationalFindingsDeduplicationAndIndexPivots(t *testing.T) {
+	operationalCodes := []string{
+		"CLOSED_INDEX",
+		"INDEX_WRITE_BLOCK",
+		"ROLLOVER_MISCONFIGURED",
+		"MULTI_WRITE_ALIAS",
+	}
+	for _, code := range operationalCodes {
+		if !isLifecycleFinding(code) {
+			t.Fatalf("expected isLifecycleFinding(%q) = true", code)
+		}
+		f := doctor.Finding{
+			Code:     code,
+			Severity: doctor.SeverityWarning,
+			Title:    code + " detected",
+			Indices:  []string{"orders-000001", "orders-000002"},
+		}
+		_, pivot, _, tIdx := classifyDoctorFindingPivot(f)
+		if pivot != PivotIndices || tIdx != "orders-000001" {
+			t.Fatalf("%s: expected PivotIndices targeting orders-000001, got pivot=%v target=%q", code, pivot, tIdx)
+		}
+
+		// Verify mergeCachedExplainFindings never duplicates operational/lifecycle findings from prev.
+		merged := mergeCachedExplainFindings([]doctor.Finding{f}, []doctor.Finding{f})
+		if len(merged) != 1 {
+			t.Fatalf("%s: expected mergeCachedExplainFindings not to duplicate finding, got %d", code, len(merged))
+		}
+	}
+
+	// Verify Triage does not emit a duplicate local MULTI_WRITE_ALIAS row when doctor already emitted MULTI_WRITE_ALIAS.
+	m := NewModel(nil, ui.NewStyles(false), Options{DisableOSClipboard: true})
+	m.health = &client.ClusterHealth{ClusterName: "op-test", Status: "green"}
+	m.indices = []client.IndexInfo{
+		{Index: "orders-000001", Health: "green", Status: "open"},
+		{Index: "orders-000002", Health: "green", Status: "open"},
+	}
+	m.aliases = []client.AliasInfo{
+		{Alias: "orders-write", Index: "orders-000001", IsWriteIndex: true},
+		{Alias: "orders-write", Index: "orders-000002", IsWriteIndex: true},
+	}
+	m.doctorRep = &doctor.Report{
+		ClusterName: "op-test",
+		Status:      "green",
+		Findings: []doctor.Finding{
+			{
+				Code:        "MULTI_WRITE_ALIAS",
+				Severity:    doctor.SeverityCritical,
+				Title:       `Alias "orders-write" has multiple write indices`,
+				Explanation: "writes fail when is_write_index is true on more than one index",
+				Indices:     []string{"orders-000001", "orders-000002"},
+			},
+			{
+				Code:        "CLOSED_INDEX",
+				Severity:    doctor.SeverityWarning,
+				Title:       "Closed index orders-000002",
+				Explanation: "index is closed",
+				Indices:     []string{"orders-000002"},
+			},
+		},
+	}
+	m.syncTableSelection(ViewTriage)
+
+	items := m.buildTriageItems()
+	multiCount := 0
+	for _, it := range items {
+		if it.Code == "MULTI_WRITE_ALIAS" {
+			multiCount++
+		}
+	}
+	if multiCount != 1 {
+		t.Fatalf("expected exactly 1 MULTI_WRITE_ALIAS triage item (no duplicate local row), got %d in %+v", multiCount, items)
+	}
+
+	// Pressing Enter on MULTI_WRITE_ALIAS from doctor must pivot to ViewIndices (not ViewShards unassigned).
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = runModelCmd(t, next.(Model), cmd)
+	if m.activeView != ViewIndices || m.unassignedOnly || m.selectedIndexName() != "orders-000001" {
+		t.Fatalf("expected Enter on operational finding to pivot to ViewIndices on orders-000001, got view=%v unassignedOnly=%v sel=%q",
+			m.activeView, m.unassignedOnly, m.selectedIndexName())
 	}
 }

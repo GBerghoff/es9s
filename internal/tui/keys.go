@@ -18,9 +18,6 @@ const (
 	ViewShards
 	ViewTasks
 	ViewQuery
-
-	// ViewDoctor is preserved as an alias for ViewTriage.
-	ViewDoctor = ViewTriage
 )
 
 var orderedViews = []ViewID{
@@ -135,8 +132,8 @@ var helpSections = []helpSection{
 		Title: "INSPECTOR, PIVOTS & CHORDS",
 		Rows: []helpRow{
 			{"Space", "Toggle synchronized Split Inspector (bottom split <120 cols, right split >=120 cols)"},
-			{"z", "Zoom open Inspector to 100% full-width (clean native multi-line mouse drag-select)"},
-			{"y", "Open which-key Yank menu (OSC 52 + OS clipboard: ID, alias/IP, JSON, curl, es9s CLI, incident line)"},
+			{"z · w", "Zoom open Inspector to 100% full-width (z), or toggle soft-wrap on long lines (w)"},
+			{"y", "Open which-key Yank menu (ID, alias/IP, JSON, curl, es9s CLI, incident line)"},
 			{"s · o / O", "Open mnemonic Sort column menu (s) or cycle/reverse sort column (o / O)"},
 			{"Triage: Enter", "Pivot directly to the offending Node, Unassigned Shards, or Runaway Task"},
 			{"Nodes: Enter/p · H · t · h", "Inspect thread pools & live rej/s (p), Hot Threads (H), node Tasks (t), node Shards (h)"},
@@ -153,10 +150,10 @@ var helpSections = []helpSection{
 			{"i / Enter · Esc", "Focus editor / target field, or return to normal Workbench navigation (Esc)"},
 			{"m · Alt+1..4", "Switch query mode: DSL (_search) · ES|QL or PPL pipe query · Lucene (q=) · Raw REST"},
 			{"Ctrl+R", "Execute active query or REST request (read-only write guard enforced)"},
-			{"Ctrl+E", "Edit multi-line query buffer in external $VISUAL / $EDITOR (e.g. nvim, vim, code --wait)"},
+			{"^G / ^E", "Edit multi-line query buffer in external $VISUAL / $EDITOR (^G anytime, ^E in normal mode)"},
 			{"Ctrl+F · Ctrl+Z", "Pretty-print & syntax-check JSON buffer (Ctrl+F), undo last edit (Ctrl+Z)"},
 			{"Ctrl+B", "Toggle left Field Schema sidebar (/ filters fields, Enter inserts path, f inserts filter clause)"},
-			{"t · J · a · v · C", "Toggle Hits Table/JSON (t), jump to JSON (J) or Aggs (a), raw vectors (v), fold JSON (C)"},
+			{"t · J · a · w · v · C", "Toggle Hits Table/JSON (t), jump to JSON (J) or Aggs (a), wrap (w), raw vectors (v), fold (C)"},
 			{"Alt+Up/Dn · [ / ]", "Cycle persistent per-profile query history"},
 		},
 	},

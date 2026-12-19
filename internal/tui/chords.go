@@ -16,6 +16,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
@@ -326,7 +327,8 @@ func (m Model) appendQueryRESTYankOptions(opts *[]YankOption) {
 	method := normalizeHTTPMethod(m.methodInput.Text())
 	rawPath := strings.TrimSpace(m.pathInput.Text())
 	safePath := redact.SanitizeInline(m.scrubForDisk(redact.URL(rawPath)))
-	safeBody := redact.SanitizeTerminal(m.scrubForDisk(strings.TrimSpace(m.restBodyBuf.Text())))
+	rawBody := m.restBodyBuf.Text()
+	safeBody := redact.SanitizeTerminal(m.scrubForDisk(strings.TrimSpace(rawBody)))
 
 	appendYankOpt(opts, 'y', "REST path ("+safePath+")", safePath)
 	if safeBody != "" {
@@ -337,7 +339,7 @@ func (m Model) appendQueryRESTYankOptions(opts *[]YankOption) {
 	}
 	appendYankOpt(opts, 'c', "redacted curl command", m.formatSafeCurl(method, safePath, safeBody))
 	var cliFlags []string
-	if client.CheckWriteGuard(method, rawPath, false) != nil {
+	if client.CheckWriteGuardWithBody(method, rawPath, []byte(rawBody), false) != nil {
 		cliFlags = append(cliFlags, "--allow-write")
 	}
 	if safeBody != "" {
@@ -757,7 +759,13 @@ func (m Model) overlayBottomRightCard(bodyLines []string, title string, cardRows
 	out := append([]string(nil), bodyLines...)
 	for i := 0; i < boxH && startRow+i < len(out); i++ {
 		bg := out[startRow+i]
-		prefix := render.PadRight(bg, leftCol)
+		clipped := ansi.Truncate(bg, leftCol, "")
+		padW := max(0, leftCol-lipgloss.Width(clipped))
+		reset := ""
+		if st.Color {
+			reset = "\x1b[m"
+		}
+		prefix := clipped + reset + strings.Repeat(" ", padW)
 		out[startRow+i] = prefix + boxLines[i]
 	}
 	return out

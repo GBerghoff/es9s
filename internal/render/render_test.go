@@ -419,16 +419,26 @@ func TestShortRenderers(t *testing.T) {
 	for i := range vec {
 		vec[i] = float64(i)
 	}
+	rawHits := []client.SearchHit{
+		{Index: "vectors", ID: "d1", Source: map[string]any{"msg": "hello\x1b[31m", "emb": vec}},
+	}
 	srShort := SearchShort(&client.SearchResponse{
 		TotalHits: 1,
 		TotalRel:  "eq",
 		Took:      5,
-		Hits: []client.SearchHit{
-			{Index: "vectors", ID: "d1", Source: map[string]any{"msg": "hello\x1b[31m", "emb": vec}},
-		},
+		Hits:      CompactSearchHits(rawHits),
 	}, plain)
 	if strings.Contains(srShort, "\x1b") || !strings.Contains(srShort, "[<numeric_array len=64>]") {
 		t.Fatalf("unexpected SearchShort:\n%s", srShort)
+	}
+	srRawShort := SearchShort(&client.SearchResponse{
+		TotalHits: 1,
+		TotalRel:  "eq",
+		Took:      5,
+		Hits:      rawHits,
+	}, plain)
+	if strings.Contains(srRawShort, "[<numeric_array len=64>]") || !strings.Contains(srRawShort, `"emb":[0,1,2`) {
+		t.Fatalf("expected SearchShort to preserve uncompacted raw hits, got:\n%s", srRawShort)
 	}
 
 	if out := IndicesShort([]client.IndexInfo{{Health: "yellow", Index: "idx-1", Primary: 1, Replica: 1, DocsCount: 10, StoreBytes: 1024}}, plain); !strings.Contains(out, "yellow=1") {
@@ -609,13 +619,25 @@ func TestCompactJSONBytesInt64AndVectorCompaction(t *testing.T) {
 		t.Fatalf("CompactJSONBytes emitted invalid JSON:\n%s", string(compacted))
 	}
 	got := string(compacted)
-	if !strings.Contains(got, "9007199254740993") || !strings.Contains(got, `"[<numeric_array len=64>]"`) || strings.Contains(got, "0.064") {
+	if !strings.Contains(got, "\n  ") || !strings.Contains(got, "9007199254740993") || !strings.Contains(got, `"[<numeric_array len=64>]"`) || strings.Contains(got, "0.064") {
 		t.Fatalf("unexpected CompactJSONBytes output:\n%s", got)
+	}
+
+	minified := CompactJSONBytesMinified(raw)
+	if !json.Valid(minified) {
+		t.Fatalf("CompactJSONBytesMinified emitted invalid JSON:\n%s", string(minified))
+	}
+	minStr := string(minified)
+	if strings.Contains(minStr, "\n") || !strings.Contains(minStr, "9007199254740993") || !strings.Contains(minStr, `"[<numeric_array len=64>]"`) || strings.Contains(minStr, "0.064") {
+		t.Fatalf("unexpected CompactJSONBytesMinified output:\n%s", minStr)
 	}
 
 	nonJSON := []byte("123 plain text response")
 	if out := CompactJSONBytes(nonJSON); string(out) != string(nonJSON) {
 		t.Fatalf("expected non-JSON bytes unchanged, got %q", string(out))
+	}
+	if out := CompactJSONBytesMinified(nonJSON); string(out) != string(nonJSON) {
+		t.Fatalf("expected non-JSON bytes unchanged in minified helper, got %q", string(out))
 	}
 }
 
@@ -801,5 +823,132 @@ func TestInspectShortFieldPriorityAndSampleDocPreviews(t *testing.T) {
 	}
 	if strings.Contains(out, "[6] doc-6") {
 		t.Fatalf("expected InspectShort sample previews capped at 5, got:\n%s", out)
+	}
+}
+
+func TestUXPolishRenderers(t *testing.T) {
+	plain := ui.NewStyles(false)
+	colored := ui.NewStyles(true)
+
+	// 1. InspectText never truncates deep ECS/Kubernetes field paths and displays MatchedIndices > 1.
+	deepPath := "kubernetes.pod.annotations.sidecar_istio_io/proxyCPU_limits_override_value"
+	inspRes := &InspectResult{
+		Index:          "logs-*",
+		MatchedIndices: 4,
+		Mappings: []FieldMapping{
+			{Path: "status", Type: "integer"},
+			{Path: deepPath, Type: "keyword"},
+		},
+	}
+	inspTxt := InspectText(inspRes, plain)
+	if !strings.Contains(inspTxt, "logs-* (4 indices)") {
+		t.Fatalf("InspectText missing matched indices count:\n%s", inspTxt)
+	}
+	if !strings.Contains(inspTxt, deepPath+"  keyword") {
+		t.Fatalf("InspectText truncated or misaligned deep field path:\n%s", inspTxt)
+	}
+
+	inspShort := InspectShort(inspRes, plain)
+	if !strings.Contains(inspShort, "index:   logs-* (4 indices)") {
+		t.Fatalf("InspectShort missing matched indices count:\n%s", inspShort)
+	}
+
+	// 2. InspectShort omits fields: when mappings were not fetched, and prints fields: 0 when fetched empty.
+	settingsOnlyShort := InspectShort(&InspectResult{
+		Index:    "logs-app",
+		Settings: map[string]any{"logs-app": map[string]any{}},
+	}, plain)
+	if strings.Contains(settingsOnlyShort, "fields:") {
+		t.Fatalf("expected settings-only InspectShort to omit fields:, got:\n%s", settingsOnlyShort)
+	}
+	emptyMappingsShort := InspectShort(&InspectResult{
+		Index:    "empty-idx",
+		Mappings: []FieldMapping{},
+	}, plain)
+	if !strings.Contains(emptyMappingsShort, "fields:  0") {
+		t.Fatalf("expected empty mappings InspectShort to show fields:  0, got:\n%s", emptyMappingsShort)
+	}
+
+	// 3. IndicesText and ShardsText use TruncateMiddle to preserve rollover suffixes.
+	longRolloverIdx := "logs-kubernetes-container-production-us-east-1-cluster-alpha-000142"
+	idxTxt := IndicesText([]client.IndexInfo{{Health: "green", Status: "open", Index: longRolloverIdx, Primary: 1}}, plain)
+	if !strings.Contains(idxTxt, "000142") {
+		t.Fatalf("IndicesText lost rollover suffix -000142:\n%s", idxTxt)
+	}
+
+	longReason := "NODE_LEFT [node-data-hot-us-east-1a-04 disconnected after transport timeout]"
+	shardsPlain := ShardsText([]client.ShardInfo{{Index: longRolloverIdx, Shard: 0, State: "UNASSIGNED", UnassignedReason: longReason}}, plain)
+	if !strings.Contains(shardsPlain, "000142") || !strings.Contains(shardsPlain, longReason) {
+		t.Fatalf("ShardsText plain should preserve rollover suffix and full reason:\n%s", shardsPlain)
+	}
+	shardsColored := ShardsText([]client.ShardInfo{{Index: "idx", Shard: 0, State: "UNASSIGNED", UnassignedReason: longReason}}, colored)
+	if strings.Contains(shardsColored, "transport timeout]") {
+		t.Fatalf("ShardsText colored should truncate overlong reason:\n%s", shardsColored)
+	}
+
+	// 4. TasksText preserves full Description when !st.Color.
+	longDesc := "indices[logs-2026-01,logs-2026-02], types[], search_type[QUERY_THEN_FETCH], source[{\"size\":100}]"
+	tasksPlain := TasksText([]client.TaskInfo{{Node: "n1", Action: "search", Type: "transport", RunningTime: "2s", TaskID: "n1:1", Description: longDesc}}, plain)
+	if !strings.Contains(tasksPlain, longDesc) {
+		t.Fatalf("TasksText plain should not truncate Description:\n%s", tasksPlain)
+	}
+
+	// 5. NodesText widens IP column dynamically for IPv6 addresses.
+	ipv6 := "2001:0db8:85a3:0000:0000:8a2e:0370:7334"
+	nodesTxt := NodesText([]client.NodeInfo{{Name: "es-v6", IP: ipv6, Role: "d", HeapPercent: 50, DiskUsedPercent: 40}}, plain)
+	if !strings.Contains(nodesTxt, ipv6) {
+		t.Fatalf("NodesText truncated IPv6 address:\n%s", nodesTxt)
+	}
+
+	// 6. DoctorText distinguishes diagnostic warnings with 0 findings from clean green report.
+	warnOnlyDoc := DoctorText(&doctor.Report{
+		ClusterName: "rbac-es",
+		Flavor:      client.FlavorElasticsearch,
+		Version:     "8.17.0",
+		Status:      "green",
+		Warnings:    []string{"GET /_ilm/explain: HTTP 403", "GET /_cat/shards: HTTP 403"},
+	}, plain)
+	if !strings.Contains(warnOnlyDoc, "No findings (2 diagnostic warning(s)).") || strings.Contains(warnOnlyDoc, "No issues found.") {
+		t.Fatalf("unexpected DoctorText with warnings and 0 findings:\n%s", warnOnlyDoc)
+	}
+
+	// 7. SearchText prints score=%.3f when Score != nil, and SearchShort summarizes aggregations.
+	score := 1.4286
+	searchTxt := SearchText(&client.SearchResponse{
+		TotalHits: 1,
+		TotalRel:  "eq",
+		Took:      3,
+		Hits:      []client.SearchHit{{Index: "docs", ID: "42", Score: &score, Source: map[string]any{"ok": true}}},
+	}, plain)
+	if !strings.Contains(searchTxt, "[1] docs / 42  score=1.429") {
+		t.Fatalf("SearchText missing formatted hit score:\n%s", searchTxt)
+	}
+
+	aggShort := SearchShort(&client.SearchResponse{
+		TotalHits: 64,
+		TotalRel:  "eq",
+		Took:      4,
+		Aggregations: map[string]any{
+			"avg_latency": map[string]any{"value": 18.5},
+			"by_service": map[string]any{
+				"buckets": []any{
+					map[string]any{"key": "checkout", "doc_count": 42, "p95": map[string]any{"value": 91.2}},
+					map[string]any{"key": "billing", "doc_count": 22},
+				},
+			},
+			"p_lat": map[string]any{
+				"values": map[string]any{"95.0": 88.1, "50.0": 12.3},
+			},
+		},
+	}, plain)
+	for _, want := range []string{
+		"aggs:    3 aggregation(s)",
+		"  avg_latency: 18.5",
+		"  by_service: checkout=42(p95=91.2), billing=22",
+		"  p_lat: 50.0=12.3, 95.0=88.1",
+	} {
+		if !strings.Contains(aggShort, want) {
+			t.Fatalf("SearchShort agg summary missing %q:\n%s", want, aggShort)
+		}
 	}
 }

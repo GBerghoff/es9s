@@ -33,16 +33,17 @@ type FieldMapping struct {
 
 // InspectResult bundles index metadata, aliases, flattened mappings, settings, and sample docs.
 type InspectResult struct {
-	Index         string             `json:"index"`
-	Summary       *client.IndexInfo  `json:"summary,omitempty"`
-	Aliases       []client.AliasInfo `json:"aliases,omitempty"`
-	MappingRoot   string             `json:"mapping_root,omitempty"`
-	Mappings      []FieldMapping     `json:"mappings,omitempty"`
-	Settings      map[string]any     `json:"settings,omitempty"`
-	SampleDocs    []client.SearchHit `json:"sample_docs,omitempty"`
-	TotalHits     int64              `json:"total_hits,omitempty"`
-	Warnings      []string           `json:"warnings,omitempty"`
-	SampleWarning string             `json:"sample_warning,omitempty"`
+	Index          string             `json:"index"`
+	MatchedIndices int                `json:"matched_indices,omitempty"`
+	Summary        *client.IndexInfo  `json:"summary,omitempty"`
+	Aliases        []client.AliasInfo `json:"aliases,omitempty"`
+	MappingRoot    string             `json:"mapping_root,omitempty"`
+	Mappings       []FieldMapping     `json:"mappings,omitempty"`
+	Settings       map[string]any     `json:"settings,omitempty"`
+	SampleDocs     []client.SearchHit `json:"sample_docs,omitempty"`
+	TotalHits      int64              `json:"total_hits,omitempty"`
+	Warnings       []string           `json:"warnings,omitempty"`
+	SampleWarning  string             `json:"sample_warning,omitempty"`
 }
 
 // ExplainResult wraps raw allocation explain output alongside its translated diagnosis.
@@ -227,504 +228,21 @@ func PadLeft(s string, width int) string {
 
 // FlattenMappings extracts nested mapping properties into sorted, deduplicated dot-delimited FieldMappings.
 func FlattenMappings(raw map[string]any) []FieldMapping {
-	if len(raw) == 0 {
-		return nil
-	}
-	idxNames := make([]string, 0, len(raw))
-	for k := range raw {
-		idxNames = append(idxNames, k)
-	}
-	sort.Strings(idxNames)
-
-	var collected []FieldMapping
-	for _, idxName := range idxNames {
-		collectIndexMappings(raw[idxName], &collected)
-	}
-	return mergeFieldMappings(collected)
-}
-
-func collectIndexMappings(idxVal any, out *[]FieldMapping) {
-	idxMap, ok := idxVal.(map[string]any)
-	if !ok {
-		return
-	}
-	mappingsObj, ok := idxMap["mappings"].(map[string]any)
-	if !ok {
-		return
-	}
-	foundDirect := false
-	if runtimeProps, ok := mappingsObj["runtime"].(map[string]any); ok {
-		walkProperties("", "", runtimeProps, out)
-		foundDirect = true
-	}
-	if props, ok := mappingsObj["properties"].(map[string]any); ok {
-		walkProperties("", "", props, out)
-		foundDirect = true
-	}
-	if foundDirect {
-		return
-	}
-	// ES 7 compatibility where a single mapping type wraps properties.
-	typeNames := make([]string, 0, len(mappingsObj))
-	for k := range mappingsObj {
-		if strings.HasPrefix(k, "_") && k != "_doc" {
-			continue
-		}
-		typeNames = append(typeNames, k)
-	}
-	sort.Strings(typeNames)
-	for _, typeName := range typeNames {
-		typeMap, ok := mappingsObj[typeName].(map[string]any)
-		if !ok {
-			continue
-		}
-		if runtimeProps, ok := typeMap["runtime"].(map[string]any); ok {
-			walkProperties("", "", runtimeProps, out)
-		}
-		if props, ok := typeMap["properties"].(map[string]any); ok {
-			walkProperties("", "", props, out)
-		}
-	}
-}
-
-func mergeFieldMappings(entries []FieldMapping) []FieldMapping {
+	entries := diff.FlattenMappings(raw)
 	if len(entries) == 0 {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Path < entries[j].Path
-	})
-
-	out := make([]FieldMapping, 0, len(entries))
-	for i := 0; i < len(entries); {
-		j := i + 1
-		for j < len(entries) && entries[j].Path == entries[i].Path {
-			j++
+	out := make([]FieldMapping, len(entries))
+	for i, e := range entries {
+		out[i] = FieldMapping{
+			Path:         e.Path,
+			Type:         e.Type,
+			Subfields:    e.Subfields,
+			NestedParent: e.NestedParent,
+			Meta:         e.Meta,
 		}
-		if j == i+1 && !strings.Contains(entries[i].Type, "|") {
-			out = append(out, entries[i])
-		} else {
-			out = append(out, mergeFieldMappingRun(entries[i:j]))
-		}
-		i = j
 	}
 	return out
-}
-
-func mergeFieldMappingRun(run []FieldMapping) FieldMapping {
-	return FieldMapping{
-		Path:         run[0].Path,
-		Type:         mergeRenderPipeField(run, func(m FieldMapping) string { return m.Type }),
-		Subfields:    mergeRenderSubfields(run),
-		NestedParent: mergeRenderPipeField(run, func(m FieldMapping) string { return m.NestedParent }),
-		Meta:         mergeRenderPipeField(run, func(m FieldMapping) string { return m.Meta }),
-	}
-}
-
-func mergeRenderPipeField(run []FieldMapping, get func(FieldMapping) string) string {
-	first := ""
-	var extra []string
-	for _, m := range run {
-		v := get(m)
-		if v == "" || v == first {
-			continue
-		}
-		if first == "" && !strings.Contains(v, "|") {
-			first = v
-			continue
-		}
-		if extra == nil && first != "" {
-			extra = append(extra, first)
-		}
-		for _, part := range strings.Split(v, "|") {
-			if part != "" {
-				extra = append(extra, part)
-			}
-		}
-	}
-	if extra == nil {
-		return first
-	}
-	return strings.Join(sortDedupRenderStrings(extra), "|")
-}
-
-func mergeRenderSubfields(run []FieldMapping) []string {
-	var base []string
-	var combined []string
-	for _, m := range run {
-		if len(m.Subfields) == 0 {
-			continue
-		}
-		if base == nil && combined == nil {
-			base = m.Subfields
-			continue
-		}
-		if combined == nil {
-			if equalRenderSlices(base, m.Subfields) {
-				continue
-			}
-			combined = make([]string, 0, len(base)+len(m.Subfields))
-			combined = append(combined, base...)
-		}
-		combined = append(combined, m.Subfields...)
-	}
-	if combined != nil {
-		return sortDedupRenderStrings(combined)
-	}
-	return sortDedupRenderStrings(base)
-}
-
-func equalRenderSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func sortDedupRenderStrings(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	if len(in) == 1 {
-		if in[0] == "" {
-			return nil
-		}
-		return in
-	}
-	sort.Strings(in)
-	w := 0
-	for _, s := range in {
-		if s == "" {
-			continue
-		}
-		if w == 0 || in[w-1] != s {
-			in[w] = s
-			w++
-		}
-	}
-	if w == 0 {
-		return nil
-	}
-	return in[:w]
-}
-
-func walkProperties(prefix, nestedParent string, props map[string]any, out *[]FieldMapping) {
-	keys := make([]string, 0, len(props))
-	for k := range props {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	cleanNested := redact.SanitizeInline(nestedParent)
-	for _, name := range keys {
-		cleanName := redact.SanitizeInline(name)
-		fullPath := cleanName
-		if prefix != "" {
-			fullPath = prefix + "." + cleanName
-		}
-		def, ok := props[name].(map[string]any)
-		if !ok {
-			continue
-		}
-
-		rawTypStr, _ := def["type"].(string)
-		rawTyp := redact.SanitizeInline(strings.TrimSpace(rawTypStr))
-		subProps, hasNested := def["properties"].(map[string]any)
-		typ := rawTyp
-		if typ == "" {
-			typ = "object"
-		}
-		typ = decorateMappingType(typ, def)
-		subfields := extractMappingSubfields(def)
-		*out = append(*out, FieldMapping{
-			Path:         fullPath,
-			Type:         typ,
-			Subfields:    subfields,
-			NestedParent: cleanNested,
-			Meta:         extractMappingMeta(rawTyp, def),
-		})
-		if hasNested {
-			childNested := cleanNested
-			if rawTyp == "nested" {
-				childNested = fullPath
-			}
-			walkProperties(fullPath, childNested, subProps, out)
-		}
-	}
-}
-
-func extractMappingMeta(rawTyp string, def map[string]any) string {
-	var parts []string
-	if sim := cleanRenderMappingStr(def["similarity"]); sim != "" {
-		parts = append(parts, sim)
-	}
-	if an := cleanRenderMappingStr(def["analyzer"]); an != "" {
-		parts = append(parts, "analyzer:"+an)
-	}
-	if san := cleanRenderMappingStr(def["search_analyzer"]); san != "" {
-		parts = append(parts, "search_analyzer:"+san)
-	}
-	if norm := cleanRenderMappingStr(def["normalizer"]); norm != "" {
-		parts = append(parts, "norm:"+norm)
-	}
-	if ig := redact.SanitizeInline(formatMappingInt(def["ignore_above"])); ig != "" {
-		parts = append(parts, "ignore_above:"+ig)
-	}
-	if isRenderExplicitFalse(def["index"]) {
-		parts = append(parts, "index=false")
-	}
-	if isRenderExplicitFalse(def["doc_values"]) {
-		parts = append(parts, "doc_values=false")
-	}
-	if isRenderExplicitFalse(def["enabled"]) {
-		parts = append(parts, "enabled=false")
-	}
-	if isRenderExplicitTrue(def["fielddata"]) {
-		parts = append(parts, "fielddata=true")
-	}
-	if isRenderExplicitTrue(def["store"]) {
-		parts = append(parts, "store=true")
-	}
-	if isRenderExplicitFalse(def["coerce"]) {
-		parts = append(parts, "coerce=false")
-	}
-	if nv := cleanRenderMappingScalar(def["null_value"]); nv != "" {
-		parts = append(parts, "null_value:"+nv)
-	}
-	if ct := formatRenderCopyToMeta(def["copy_to"]); ct != "" {
-		parts = append(parts, "copy_to:"+ct)
-	}
-	parts = appendRenderTypeSpecificMeta(parts, rawTyp, def)
-	return redact.SanitizeInline(strings.Join(parts, " · "))
-}
-
-func appendRenderTypeSpecificMeta(parts []string, rawTyp string, def map[string]any) []string {
-	switch rawTyp {
-	case "date":
-		if fmtStr := cleanRenderMappingStr(def["format"]); fmtStr != "" {
-			parts = append(parts, fmtStr)
-		}
-	case "scaled_float":
-		if sf := cleanRenderMappingScalar(def["scaling_factor"]); sf != "" {
-			parts = append(parts, "scaling_factor:"+sf)
-		}
-	case "semantic_text":
-		if infID := cleanRenderMappingStr(def["inference_id"]); infID != "" {
-			parts = append(parts, "inference_id:"+infID)
-		}
-	case "constant_keyword":
-		if val, ok := formatRenderConstantKeywordValue(def); ok {
-			parts = append(parts, "value:"+val)
-		}
-	case "dense_vector":
-		parts = appendRenderDenseVectorMeta(parts, def)
-	case "knn_vector":
-		parts = appendRenderKNNVectorMeta(parts, def)
-	}
-	return parts
-}
-
-func formatRenderConstantKeywordValue(def map[string]any) (string, bool) {
-	raw, exists := def["value"]
-	if !exists || raw == nil {
-		return "", false
-	}
-	if s, isStr := raw.(string); isStr && strings.TrimSpace(s) == "" {
-		return `""`, true
-	}
-	val := cleanRenderMappingScalar(raw)
-	if val == "" {
-		return "", false
-	}
-	return val, true
-}
-
-func appendRenderDenseVectorMeta(parts []string, def map[string]any) []string {
-	if elemType := cleanRenderMappingStr(def["element_type"]); elemType != "" && !strings.EqualFold(elemType, "float") {
-		parts = append(parts, "element_type:"+elemType)
-	}
-	if idxOpts, ok := def["index_options"].(map[string]any); ok {
-		if optType := cleanRenderMappingStr(idxOpts["type"]); optType != "" {
-			parts = append(parts, "index_options.type:"+optType)
-		}
-	}
-	return parts
-}
-
-func appendRenderKNNVectorMeta(parts []string, def map[string]any) []string {
-	methodMap, _ := def["method"].(map[string]any)
-	if methodMap != nil {
-		if eng := cleanRenderMappingStr(methodMap["engine"]); eng != "" {
-			parts = append(parts, "method.engine:"+eng)
-		}
-		if mn := cleanRenderMappingStr(methodMap["name"]); mn != "" {
-			parts = append(parts, "method.name:"+mn)
-		}
-	}
-	spaceType := cleanRenderMappingStr(def["space_type"])
-	if spaceType == "" && methodMap != nil {
-		spaceType = cleanRenderMappingStr(methodMap["space_type"])
-	}
-	if spaceType != "" {
-		parts = append(parts, "space_type:"+spaceType)
-	}
-	if dt := cleanRenderMappingStr(def["data_type"]); dt != "" {
-		parts = append(parts, "data_type:"+dt)
-	}
-	if cl := cleanRenderMappingScalar(def["compression_level"]); cl != "" {
-		parts = append(parts, "compression_level:"+cl)
-	}
-	if mode := cleanRenderMappingStr(def["mode"]); mode != "" {
-		parts = append(parts, "mode:"+mode)
-	}
-	return parts
-}
-
-func cleanRenderMappingStr(v any) string {
-	s, ok := v.(string)
-	if !ok {
-		return ""
-	}
-	return redact.SanitizeInline(strings.TrimSpace(s))
-}
-
-func cleanRenderMappingScalar(v any) string {
-	switch val := v.(type) {
-	case string:
-		return redact.SanitizeInline(strings.TrimSpace(val))
-	case json.Number:
-		return redact.SanitizeInline(val.String())
-	case bool:
-		return strconv.FormatBool(val)
-	case int:
-		return strconv.Itoa(val)
-	case int64:
-		return strconv.FormatInt(val, 10)
-	case float64:
-		if val == float64(int64(val)) {
-			return strconv.FormatInt(int64(val), 10)
-		}
-		return strconv.FormatFloat(val, 'f', -1, 64)
-	default:
-		return ""
-	}
-}
-
-func isRenderExplicitFalse(v any) bool {
-	switch val := v.(type) {
-	case bool:
-		return !val
-	case string:
-		return strings.EqualFold(strings.TrimSpace(val), "false")
-	default:
-		return false
-	}
-}
-
-func isRenderExplicitTrue(v any) bool {
-	switch val := v.(type) {
-	case bool:
-		return val
-	case string:
-		return strings.EqualFold(strings.TrimSpace(val), "true")
-	default:
-		return false
-	}
-}
-
-func formatRenderCopyToMeta(v any) string {
-	switch val := v.(type) {
-	case string:
-		return redact.SanitizeInline(strings.TrimSpace(val))
-	case []any:
-		var items []string
-		for _, item := range val {
-			if s := cleanRenderMappingStr(item); s != "" {
-				items = append(items, s)
-			}
-		}
-		items = sortDedupRenderStrings(items)
-		return strings.Join(items, ",")
-	default:
-		return ""
-	}
-}
-
-func decorateMappingType(typ string, def map[string]any) string {
-	switch typ {
-	case "dense_vector":
-		if dims := redact.SanitizeInline(formatMappingInt(def["dims"])); dims != "" {
-			return fmt.Sprintf("dense_vector[%s]", dims)
-		}
-	case "knn_vector":
-		dims := formatMappingInt(def["dimension"])
-		if dims == "" {
-			dims = formatMappingInt(def["dims"])
-		}
-		if cleanDims := redact.SanitizeInline(dims); cleanDims != "" {
-			return fmt.Sprintf("knn_vector[%s]", cleanDims)
-		}
-	case "alias":
-		if target := cleanRenderMappingStr(def["path"]); target != "" {
-			return "alias->" + target
-		}
-	}
-	return redact.SanitizeInline(typ)
-}
-
-func formatMappingInt(v any) string {
-	switch n := v.(type) {
-	case json.Number:
-		return n.String()
-	case float64:
-		return fmt.Sprintf("%.0f", n)
-	case int:
-		return fmt.Sprintf("%d", n)
-	case int64:
-		return fmt.Sprintf("%d", n)
-	default:
-		return ""
-	}
-}
-
-func extractMappingSubfields(def map[string]any) []string {
-	fieldsObj, ok := def["fields"].(map[string]any)
-	if !ok || len(fieldsObj) == 0 {
-		return nil
-	}
-	sfKeys := make([]string, 0, len(fieldsObj))
-	for sf := range fieldsObj {
-		sfKeys = append(sfKeys, sf)
-	}
-	sort.Strings(sfKeys)
-	subfields := make([]string, 0, len(sfKeys))
-	for _, sf := range sfKeys {
-		cleanSF := redact.SanitizeInline(sf)
-		sfDef, ok := fieldsObj[sf].(map[string]any)
-		if !ok {
-			subfields = append(subfields, cleanSF)
-			continue
-		}
-		sfTypeRaw, _ := sfDef["type"].(string)
-		sfType := redact.SanitizeInline(strings.TrimSpace(sfTypeRaw))
-		if sfType != "" {
-			entry := cleanSF + ":" + sfType
-			if sfAn := cleanRenderMappingStr(sfDef["analyzer"]); sfAn != "" {
-				entry += "(" + sfAn + ")"
-			} else if sfNorm := cleanRenderMappingStr(sfDef["normalizer"]); sfNorm != "" {
-				entry += "(" + sfNorm + ")"
-			}
-			subfields = append(subfields, entry)
-		} else {
-			subfields = append(subfields, cleanSF)
-		}
-	}
-	return sortDedupRenderStrings(subfields)
 }
 
 // PruneExplain returns a shallow copy of exp containing only non-YES deciders per node,
@@ -787,6 +305,16 @@ func WrapLine(s string, width int) []string {
 // into "[<numeric_array len=N>]", preserving all top-level and hit-level fields
 // (_explanation, inner_hits, highlight, sort, matched_queries) with 64-bit integer precision.
 func CompactJSONBytes(raw []byte) []byte {
+	return compactJSONBytes(raw, false)
+}
+
+// CompactJSONBytesMinified minifies raw JSON onto a single line while collapsing
+// numeric slices (len > 32) into "[<numeric_array len=N>]", preserving 64-bit integer precision.
+func CompactJSONBytesMinified(raw []byte) []byte {
+	return compactJSONBytes(raw, true)
+}
+
+func compactJSONBytes(raw []byte, minified bool) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil
@@ -798,11 +326,23 @@ func CompactJSONBytes(raw []byte) []byte {
 	dec.UseNumber()
 	var root any
 	if err := dec.Decode(&root); err != nil {
+		if minified {
+			var cbuf bytes.Buffer
+			if json.Compact(&cbuf, trimmed) == nil {
+				return redact.EscapeJSONControls(cbuf.Bytes())
+			}
+		}
 		return raw
 	}
 	compacted, _ := compactValue(root)
 	var buf bytes.Buffer
-	if err := WriteJSON(&buf, compacted); err != nil {
+	var err error
+	if minified {
+		err = WriteJSONCompact(&buf, compacted)
+	} else {
+		err = WriteJSON(&buf, compacted)
+	}
+	if err != nil {
 		return raw
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n")
@@ -961,7 +501,12 @@ func DoctorText(rep *doctor.Report, st ui.Styles) string {
 	}
 
 	if len(rep.Findings) == 0 {
-		b.WriteString("\n" + st.Pass.Render("No issues found.") + "\n")
+		if len(rep.Warnings) > 0 {
+			msg := fmt.Sprintf("No findings (%d diagnostic warning(s)).", len(rep.Warnings))
+			b.WriteString("\n" + st.Warn.Render(msg) + "\n")
+		} else {
+			b.WriteString("\n" + st.Pass.Render("No issues found.") + "\n")
+		}
 		return b.String()
 	}
 
@@ -1023,7 +568,7 @@ func IndicesText(indices []client.IndexInfo, st ui.Styles) string {
 		fmt.Fprintf(&b, "%s %s %s %4d %4d %10d %10s\n",
 			health,
 			PadRight(sanitizeLine(idx.Status), 7),
-			PadRight(sanitizeLine(idx.Index), idxW),
+			PadRight(TruncateMiddle(sanitizeLine(idx.Index), idxW), idxW),
 			idx.Primary,
 			idx.Replica,
 			idx.DocsCount,
@@ -1074,15 +619,20 @@ func ShardsText(shards []client.ShardInfo, st ui.Styles) string {
 			stateCell = st.Fail.Render(stateCell)
 		}
 
+		reason := sanitizeLine(sh.UnassignedReason)
+		if st.Color {
+			reason = Truncate(reason, 32)
+		}
+
 		fmt.Fprintf(&b, "%s %5d %s %s %10d %s %s %s\n",
-			PadRight(sanitizeLine(sh.Index), idxW),
+			PadRight(TruncateMiddle(sanitizeLine(sh.Index), idxW), idxW),
 			sh.Shard,
 			PadRight(prirep, 3),
 			stateCell,
 			sh.Docs,
 			PadLeft(FormatBytes(sh.StoreBytes), 10),
 			PadRight(sanitizeLine(sh.Node), nodeW),
-			Truncate(sanitizeLine(sh.UnassignedReason), 32),
+			reason,
 		)
 	}
 	return b.String()
@@ -1111,13 +661,17 @@ func TasksText(tasks []client.TaskInfo, st ui.Styles) string {
 	b.WriteString(st.Divider.Render(strings.Repeat("-", nodeW+actW+typeW+runW+idW+18)) + "\n")
 
 	for _, t := range tasks {
+		desc := sanitizeLine(t.Description)
+		if st.Color {
+			desc = Truncate(desc, 48)
+		}
 		fmt.Fprintf(&b, "%s %s %s %s %s %s\n",
 			PadRight(sanitizeLine(t.Node), nodeW),
 			PadRight(sanitizeLine(t.Action), actW),
 			PadRight(sanitizeLine(t.Type), typeW),
 			PadLeft(sanitizeLine(t.RunningTime), runW),
 			PadRight(sanitizeLine(t.TaskID), idW),
-			Truncate(sanitizeLine(t.Description), 48),
+			desc,
 		)
 	}
 	return b.String()
@@ -1182,7 +736,11 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 	}
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "%s  %s\n", st.Title.Render("es9s inspect"), sanitizeLine(res.Index))
+	idxHeader := sanitizeLine(res.Index)
+	if res.MatchedIndices > 1 {
+		idxHeader = fmt.Sprintf("%s (%d indices)", idxHeader, res.MatchedIndices)
+	}
+	fmt.Fprintf(&b, "%s  %s\n", st.Title.Render("es9s inspect"), idxHeader)
 	if res.Summary != nil {
 		fmt.Fprintf(&b, "Health: %s  Status: %s  Shards: %dp/%dr  Docs: %d  Size: %s\n",
 			sanitizeLine(res.Summary.Health),
@@ -1214,8 +772,18 @@ func InspectText(res *InspectResult, st ui.Styles) string {
 		}
 		hdr += ")"
 		b.WriteString("\n" + st.Section.Render(hdr) + "\n")
+		pathW := calcColWidth(24, 56, len(res.Mappings), func(i int) string {
+			return sanitizeLine(res.Mappings[i].Path)
+		})
 		for _, m := range res.Mappings {
-			line := fmt.Sprintf("  %s %s", PadRight(sanitizeLine(m.Path), 36), sanitizeLine(m.Type))
+			p := sanitizeLine(m.Path)
+			var pathCell string
+			if lipgloss.Width(p) > pathW {
+				pathCell = p + "  "
+			} else {
+				pathCell = PadRight(p, pathW) + "  "
+			}
+			line := fmt.Sprintf("  %s%s", pathCell, sanitizeLine(m.Type))
 			if len(m.Subfields) > 0 {
 				line += " (" + sanitizeLine(strings.Join(m.Subfields, ", ")) + ")"
 			}
@@ -1308,7 +876,11 @@ func SearchText(res *client.SearchResponse, st ui.Styles) string {
 	}
 
 	for i, hit := range res.Hits {
-		fmt.Fprintf(&b, "\n[%d] %s / %s\n", i+1, sanitizeLine(hit.Index), sanitizeLine(hit.ID))
+		if hit.Score != nil {
+			fmt.Fprintf(&b, "\n[%d] %s / %s  score=%.3f\n", i+1, sanitizeLine(hit.Index), sanitizeLine(hit.ID), *hit.Score)
+		} else {
+			fmt.Fprintf(&b, "\n[%d] %s / %s\n", i+1, sanitizeLine(hit.Index), sanitizeLine(hit.ID))
+		}
 		payload := hit.Source
 		if len(payload) == 0 {
 			payload = hit.Fields
@@ -1480,6 +1052,8 @@ func buildTabularPayloadError(dialect string, statusCode int, errVal any) error 
 	}
 	if msg == "" {
 		msg = fmt.Sprintf("%s query returned error response", safeDialect)
+	} else {
+		msg = fmt.Sprintf("%s query failed: %s", safeDialect, msg)
 	}
 	return exitcode.New(code, msg, nil)
 }
@@ -1756,11 +1330,12 @@ func NodesText(nodes []client.NodeInfo, st ui.Styles) string {
 		return st.Dim.Render("No nodes matched.") + "\n"
 	}
 	nodeW := calcColWidth(16, 36, len(nodes), func(i int) string { return sanitizeLine(nodes[i].Name) })
+	ipW := calcColWidth(15, 39, len(nodes), func(i int) string { return sanitizeLine(nodes[i].IP) })
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "%s %-15s %-12s %-2s %5s %6s %6s %5s %6s %6s\n",
-		PadRight("NODE", nodeW), "IP", "ROLES", "M", "CPU%", "LOAD", "HEAP%", "RAM%", "DISK%", "SHARDS")
-	b.WriteString(st.Divider.Render(strings.Repeat("-", nodeW+74)) + "\n")
+	fmt.Fprintf(&b, "%s %s %-12s %-2s %5s %6s %6s %5s %6s %6s\n",
+		PadRight("NODE", nodeW), PadRight("IP", ipW), "ROLES", "M", "CPU%", "LOAD", "HEAP%", "RAM%", "DISK%", "SHARDS")
+	b.WriteString(st.Divider.Render(strings.Repeat("-", nodeW+ipW+59)) + "\n")
 
 	for _, n := range nodes {
 		master := ""
@@ -1786,7 +1361,7 @@ func NodesText(nodes []client.NodeInfo, st ui.Styles) string {
 
 		fmt.Fprintf(&b, "%s %s %s %-2s %4.0f%% %6.2f %s %4.0f%% %s %6d\n",
 			PadRight(sanitizeLine(n.Name), nodeW),
-			PadRight(sanitizeLine(n.IP), 15),
+			PadRight(sanitizeLine(n.IP), ipW),
 			PadRight(sanitizeLine(n.Role), 12),
 			master,
 			n.CPUPercent,

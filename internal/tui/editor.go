@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode"
@@ -380,7 +381,7 @@ func (b *TextBuffer) FormatJSON() error {
 	var out bytes.Buffer
 	if err := json.Indent(&out, []byte(full), "", "  "); err != nil {
 		var synErr *json.SyntaxError
-		if asJSONSyntaxError(err, &synErr) && synErr != nil {
+		if errors.As(err, &synErr) && synErr != nil {
 			line, col := byteOffsetToLineCol(full, int(synErr.Offset))
 			b.row = min(max(0, line-1), max(0, len(b.lines)-1))
 			b.col = min(max(0, col-1), len(b.lines[b.row]))
@@ -396,15 +397,6 @@ func (b *TextBuffer) FormatJSON() error {
 	b.col = min(prevCol, len(b.lines[b.row]))
 	b.dirty = wasDirty
 	return nil
-}
-
-func asJSONSyntaxError(err error, target **json.SyntaxError) bool {
-	se, ok := err.(*json.SyntaxError)
-	if ok {
-		*target = se
-		return true
-	}
-	return false
 }
 
 func byteOffsetToLineCol(s string, offset int) (int, int) {
@@ -473,7 +465,7 @@ func (b *TextBuffer) HandleKey(msg tea.KeyPressMsg) bool {
 	case k.Code == tea.KeyHome, ks == "ctrl+a":
 		b.col = 0
 		return true
-	case k.Code == tea.KeyEnd:
+	case k.Code == tea.KeyEnd, ks == "ctrl+e":
 		b.col = len(b.lines[b.row])
 		return true
 	case k.Code == tea.KeyPgUp:
@@ -488,7 +480,7 @@ func (b *TextBuffer) HandleKey(msg tea.KeyPressMsg) bool {
 		b.undo()
 		return true
 	case ks == "ctrl+u":
-		// Standard readline kill-to-BOL (never wipe entire multi-line query!).
+		// Standard readline kill-to-BOL on the active line.
 		if b.col > 0 {
 			b.snapshotUndo()
 			b.lines[b.row] = b.lines[b.row][b.col:]

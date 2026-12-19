@@ -508,14 +508,24 @@ func TestCompareLiveConcurrentAndCCSHint(t *testing.T) {
 	}
 }
 
-func TestResolveSidesCrossOriginSecurityRT01(t *testing.T) {
+func TestResolveSidesCrossOriginSecurity(t *testing.T) {
 	t.Run("default localhost origin scrubs CLI and ambient auth on cross-origin --right-url", func(t *testing.T) {
 		envMap := map[string]string{
-			"ES_API_KEY":       "ambient-local-key",
-			"ES9S_AWS_PROFILE": "local-aws-prof",
-			"AWS_PROFILE":      "ambient-aws-prof",
-			"ES9S_CERT":        "/tmp/local.crt",
-			"ES9S_KEY":         "/tmp/local.key",
+			"ES_API_KEY":             "ambient-local-key",
+			"ES9S_AWS_PROFILE":       "local-aws-prof",
+			"AWS_PROFILE":            "ambient-aws-prof",
+			"ES9S_AWS_REGION":        "us-west-2",
+			"ES9S_AWS_SERVICE":       "aoss",
+			"ES9S_CERT":              "/tmp/local.crt",
+			"ES9S_KEY":               "/tmp/local.key",
+			"ES9S_CACERT":            "/tmp/es9s-ca.pem",
+			"ES_CACERT":              "/tmp/es-ca.pem",
+			"ELASTICSEARCH_CACERT":   "/tmp/elastic-ca.pem",
+			"OPENSEARCH_CACERT":      "/tmp/os-ca.pem",
+			"ES_INSECURE":            "true",
+			"ES9S_INSECURE":          "true",
+			"ELASTICSEARCH_INSECURE": "true",
+			"OPENSEARCH_INSECURE":    "true",
 		}
 		env := func(k string) string { return envMap[k] }
 		ov := config.Overrides{
@@ -538,7 +548,7 @@ func TestResolveSidesCrossOriginSecurityRT01(t *testing.T) {
 		if left.Config.APIKey != "cli-local-key" || len(left.Config.Headers) != 1 || !left.Config.Insecure {
 			t.Fatalf("expected left default localhost side to keep CLI overrides: %+v", left.Config)
 		}
-		if right.Config.APIKey != "" || right.Config.AWSProfile != "" || right.Config.Cert != "" || right.Config.Key != "" || right.Config.Insecure || len(right.Config.Headers) != 0 {
+		if right.Config.APIKey != "" || right.Config.AWSProfile != "" || right.Config.AWSRegion != "" || right.Config.Cert != "" || right.Config.Key != "" || right.Config.CACert != "" || right.Config.Insecure || len(right.Config.Headers) != 0 {
 			t.Fatalf("CRITICAL: auth/TLS/headers leaked to cross-origin --right-url: %+v", right.Config)
 		}
 	})
@@ -607,7 +617,7 @@ func TestResolveSidesCrossOriginSecurityRT01(t *testing.T) {
 	})
 }
 
-func TestResolveSidesShorthandEnvIsolationRT01(t *testing.T) {
+func TestResolveSidesShorthandEnvIsolation(t *testing.T) {
 	t.Run("profile:index shorthand masks ambient env and CLI auth unless keepEnvKeys or matching explicit global URL", func(t *testing.T) {
 		file := &config.File{
 			ActiveProfile: "prod",
@@ -630,8 +640,12 @@ func TestResolveSidesShorthandEnvIsolationRT01(t *testing.T) {
 			"ES9S_AWS_SIGV4":   "true",
 			"ES9S_AWS_PROFILE": "ambient-es9s-aws",
 			"AWS_PROFILE":      "ambient-aws",
+			"ES9S_AWS_REGION":  "eu-central-1",
+			"ES9S_AWS_SERVICE": "es",
 			"ES9S_CERT":        "/tmp/ambient.crt",
 			"ES9S_KEY":         "/tmp/ambient.key",
+			"ES_CACERT":        "/tmp/ambient-ca.pem",
+			"ES_INSECURE":      "true",
 		}
 		env := func(k string) string { return envMap[k] }
 		ov := config.Overrides{
@@ -652,13 +666,13 @@ func TestResolveSidesShorthandEnvIsolationRT01(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveSides shorthand failed: %v", err)
 		}
-		// staging explicitly references APIKeyEnv: "ES_API_KEY", so keepEnvKeys preserves ES_API_KEY,
-		// while masking ES9S_AWS_SIGV4, ES9S_CERT/KEY, and CLI bearer/headers!
-		if left.Config.APIKey != "shared-env-api-key" || left.Config.Bearer != "" || left.Config.AWSSigV4 || left.Config.Cert != "" || left.Config.Insecure || len(left.Config.Headers) != 0 {
+		// staging explicitly references APIKeyEnv "ES_API_KEY", so keepEnvKeys preserves ES_API_KEY
+		// while masking ES_INSECURE, ES_CACERT, ES9S_AWS_SIGV4, ES9S_CERT/KEY, and CLI bearer/headers.
+		if left.Config.APIKey != "shared-env-api-key" || left.Config.Bearer != "" || left.Config.AWSSigV4 || left.Config.Cert != "" || left.Config.CACert != "" || left.Config.Insecure || len(left.Config.Headers) != 0 {
 			t.Fatalf("unexpected staging shorthand config: %+v", left.Config)
 		}
-		// prod does NOT reference ES_API_KEY; despite ActiveProfile=="prod", ambient env & CLI overrides are masked!
-		if right.Config.APIKey != "saved-prod-key" || right.Config.Bearer != "" || right.Config.AWSSigV4 || right.Config.AWSProfile != "prod-pinned-aws" || right.Config.Cert != "" || right.Config.Insecure || len(right.Config.Headers) != 0 {
+		// prod does not reference ES_API_KEY; despite ActiveProfile=="prod", ambient env and CLI overrides are masked.
+		if right.Config.APIKey != "saved-prod-key" || right.Config.Bearer != "" || right.Config.AWSSigV4 || right.Config.AWSProfile != "prod-pinned-aws" || right.Config.Cert != "" || right.Config.CACert != "" || right.Config.Insecure || len(right.Config.Headers) != 0 {
 			t.Fatalf("CRITICAL: ambient env or CLI auth leaked into prod:payments shorthand: %+v", right.Config)
 		}
 
@@ -813,7 +827,7 @@ func TestVectorSemanticMetadataAndMultiIndexNewestSettings(t *testing.T) {
 		},
 	}
 
-	// Left settings: rolled-over logs-000001 has read_only_allow_delete=true, newest logs-000002 does NOT!
+	// Left settings: rolled-over logs-000001 has read_only_allow_delete=true, newest logs-000002 does not.
 	// Both sides also contain volatile store.snapshot.* and shrink.source.* settings plus real store.snapshot.type / cache.*.
 	leftSettings := map[string]any{
 		"logs-000001": map[string]any{
@@ -866,7 +880,7 @@ func TestVectorSemanticMetadataAndMultiIndexNewestSettings(t *testing.T) {
 	)
 
 	// dense_def (float vs omitted) and knn_same_space (dims+method.space_type vs dimension+space_type) must NOT diff.
-	// body, env, dense_q, knn_drift MUST all be MappingMetaChanged with SeverityBreaking!
+	// body, env, dense_q, knn_drift must all be MappingMetaChanged with SeverityBreaking.
 	if len(rep.MappingDiffs) != 4 {
 		t.Fatalf("expected 4 breaking vector/semantic mapping diffs, got %d: %+v", len(rep.MappingDiffs), rep.MappingDiffs)
 	}
@@ -877,7 +891,7 @@ func TestVectorSemanticMetadataAndMultiIndexNewestSettings(t *testing.T) {
 	}
 
 	// Only index.store.snapshot.cache.prewarm.enabled should diff; old logs-000001 read_only_allow_delete,
-	// shrink.source.*, and store.snapshot.{snapshot_name,repository_name} must NOT appear in SettingDiffs!
+	// shrink.source.*, and store.snapshot.{snapshot_name,repository_name} must not appear in SettingDiffs.
 	if len(rep.SettingDiffs) != 1 || rep.SettingDiffs[0].Key != "index.store.snapshot.cache.prewarm.enabled" {
 		t.Fatalf("expected only store.snapshot.cache.prewarm.enabled setting diff, got %+v", rep.SettingDiffs)
 	}
@@ -992,4 +1006,246 @@ func TestRootMappingOptionsAndTypeMismatchMetaPreservation(t *testing.T) {
 	if d, ok := byPath["price"]; !ok || d.Severity != SeverityBreaking || !strings.Contains(d.Detail, "scaling_factor:100") {
 		t.Fatalf("expected breaking scaled_float scaling_factor diff, got %+v", d)
 	}
+}
+
+func TestZeroWildcardMatchFieldMappingJSONAndSubfieldRootSettingsParity(t *testing.T) {
+	t.Run("FieldMapping JSON tags serialize snake_case public fields and omit internal analysis fields", func(t *testing.T) {
+		fm := FieldMapping{
+			Path:           "event.action",
+			Type:           "text",
+			Subfields:      []string{"keyword:keyword(ignore_above=256)"},
+			NestedParent:   "event",
+			Meta:           "analyzer:english",
+			Analyzer:       "english",
+			SearchAnalyzer: "standard",
+			Normalizer:     "lc",
+			Similarity:     "BM25",
+		}
+		raw, err := json.Marshal(fm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(raw)
+		for _, want := range []string{`"path":"event.action"`, `"type":"text"`, `"subfields":["keyword:keyword(ignore_above=256)"]`, `"meta":"analyzer:english"`} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("FieldMapping JSON missing %s: %s", want, s)
+			}
+		}
+		for _, forbidden := range []string{"NestedParent", "Analyzer", "SearchAnalyzer", "Normalizer", "Similarity"} {
+			if strings.Contains(s, forbidden) {
+				t.Fatalf("FieldMapping JSON leaked internal field %s: %s", forbidden, s)
+			}
+		}
+	})
+
+	t.Run("live Compare returns BadRequest when wildcard matches 0 indices on either side", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/missing-*/_mapping", "/missing-*/_settings":
+				_, _ = w.Write([]byte(`{}`))
+			case "/orders/_mapping":
+				_, _ = w.Write([]byte(`{"orders":{"mappings":{"properties":{"id":{"type":"keyword"}}}}}`))
+			case "/orders/_settings":
+				_, _ = w.Write([]byte(`{"orders":{"settings":{"index":{"number_of_shards":"1"}}}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := client.New(config.Resolved{URL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		for _, opts := range []Options{{}, {MappingsOnly: true}, {SettingsOnly: true}} {
+			_, err := Compare(context.Background(),
+				Target{Client: c, Index: "missing-*"},
+				Target{Client: c, Index: "orders"},
+				opts,
+			)
+			if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), `no indices matched "missing-*"`) {
+				t.Fatalf("expected BadRequest for 0-index left wildcard with opts=%+v, got %v", opts, err)
+			}
+			_, err = Compare(context.Background(),
+				Target{Client: c, Index: "orders"},
+				Target{Client: c, Index: "missing-*", Profile: "prod"},
+				opts,
+			)
+			if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), `no indices matched "missing-*"`) {
+				t.Fatalf("expected BadRequest for 0-index right wildcard with opts=%+v, got %v", opts, err)
+			}
+		}
+	})
+
+	t.Run("subfield metadata, root dynamic detection/templates, date_nanos, creation_date, and default blocks=false", func(t *testing.T) {
+		leftMap := map[string]any{
+			"idx-l": map[string]any{
+				"mappings": map[string]any{
+					"date_detection":       true,
+					"numeric_detection":    false,
+					"dynamic_date_formats": []any{"strict_date_optional_time", "yyyy/MM/dd HH:mm:ss Z||yyyy/MM/dd Z"},
+					"dynamic_templates": []any{
+						map[string]any{
+							"strings_as_keywords": map[string]any{
+								"match_mapping_type": "string",
+								"mapping":            map[string]any{"type": "keyword", "ignore_above": 256},
+							},
+						},
+					},
+					"properties": map[string]any{
+						"host": map[string]any{
+							"type": "text",
+							"fields": map[string]any{
+								"keyword": map[string]any{"type": "keyword", "normalizer": "lc", "ignore_above": 256},
+								"short":   map[string]any{"type": "keyword", "ignore_above": 256},
+								"plain":   map[string]any{"type": "keyword"},
+								"vec":     map[string]any{"type": "dense_vector", "dims": 384},
+							},
+						},
+						"audit_field": map[string]any{
+							"type": "text",
+							"fields": map[string]any{
+								"raw": map[string]any{"type": "keyword", "index": false, "doc_values": false},
+								"num": map[string]any{"type": "scaled_float", "scaling_factor": 100},
+							},
+						},
+						"ts_nano": map[string]any{
+							"type":   "date_nanos",
+							"format": "strict_date_optional_time_nanos",
+						},
+					},
+				},
+			},
+		}
+		rightMap := map[string]any{
+			"idx-r": map[string]any{
+				"mappings": map[string]any{
+					"date_detection":       false,
+					"numeric_detection":    true,
+					"dynamic_date_formats": []any{"epoch_millis"},
+					"dynamic_templates": []any{
+						map[string]any{
+							"strings_as_keywords": map[string]any{
+								"match_mapping_type": "string",
+								"mapping":            map[string]any{"type": "keyword", "ignore_above": 8191},
+							},
+						},
+						map[string]any{
+							"metrics_float": map[string]any{
+								"match":   "metric_*",
+								"mapping": map[string]any{"type": "float"},
+							},
+						},
+					},
+					"properties": map[string]any{
+						"host": map[string]any{
+							"type": "text",
+							"fields": map[string]any{
+								"keyword": map[string]any{"type": "keyword", "normalizer": "lc", "ignore_above": 8191},
+								"short":   map[string]any{"type": "keyword", "ignore_above": 8191},
+								"plain":   map[string]any{"type": "keyword"},
+								"vec":     map[string]any{"type": "dense_vector", "dims": 384},
+							},
+						},
+						"audit_field": map[string]any{
+							"type": "text",
+							"fields": map[string]any{
+								"raw": map[string]any{"type": "keyword"},
+								"num": map[string]any{"type": "scaled_float", "scaling_factor": 1000},
+							},
+						},
+						"ts_nano": map[string]any{
+							"type":   "date_nanos",
+							"format": "epoch_nanos",
+						},
+					},
+				},
+			},
+		}
+
+		// Multi-index left settings: payments-9 is older (creation_date=100, replicas=3),
+		// payments-10 is newer (creation_date=200, replicas=1) despite "payments-10" < "payments-9" lexicographically.
+		// Also includes default blocks.read_only_allow_delete="false" and volatile lifecycle.indexing_complete/origination_date.
+		leftSet := map[string]any{
+			"payments-9": map[string]any{
+				"settings": map[string]any{
+					"index": map[string]any{
+						"creation_date":      "100",
+						"number_of_replicas": "3",
+					},
+				},
+			},
+			"payments-10": map[string]any{
+				"settings": map[string]any{
+					"index": map[string]any{
+						"creation_date":      "200",
+						"number_of_replicas": "1",
+						"blocks":             map[string]any{"read_only_allow_delete": "false"},
+						"lifecycle": map[string]any{
+							"name":              "payments-ilm",
+							"indexing_complete": "true",
+							"origination_date":  "1700000000000",
+						},
+					},
+				},
+			},
+		}
+		rightSet := map[string]any{
+			"payments-prod": map[string]any{
+				"settings": map[string]any{
+					"index": map[string]any{
+						"creation_date":      "300",
+						"number_of_replicas": "1",
+						"lifecycle": map[string]any{
+							"name": "payments-ilm",
+						},
+					},
+				},
+			},
+		}
+
+		rep := CompareRaw(
+			TargetSummary{Label: "left", Index: "payments-*"},
+			TargetSummary{Label: "right", Index: "payments-prod"},
+			leftMap, leftSet, rightMap, rightSet, Options{},
+		)
+
+		// Settings must have 0 diffs: payments-10 won by numeric creation_date, blocks=false and volatile lifecycle fields were stripped.
+		if len(rep.SettingDiffs) != 0 {
+			t.Fatalf("expected 0 setting diffs (newest creation_date + blocks=false + volatile ILM stripped), got %+v", rep.SettingDiffs)
+		}
+
+		byPath := make(map[string]FieldDiff, len(rep.MappingDiffs))
+		for _, d := range rep.MappingDiffs {
+			byPath[d.Path] = d
+		}
+		hostDiff, ok := byPath["host"]
+		if !ok || hostDiff.Severity != SeverityWarning ||
+			!strings.Contains(hostDiff.Detail, "keyword(normalizer=lc,ignore_above=256)") ||
+			!strings.Contains(hostDiff.Detail, "keyword(normalizer=lc,ignore_above=8191)") ||
+			!strings.Contains(hostDiff.Detail, "short:keyword(ignore_above=256)") ||
+			!strings.Contains(hostDiff.Detail, "short:keyword(ignore_above=8191)") ||
+			!strings.Contains(hostDiff.Detail, "vec:dense_vector[384]") ||
+			!strings.Contains(hostDiff.Detail, "plain:keyword, ") {
+			t.Fatalf("expected subfield ignore_above diff with clean plain subfield formatting, got %+v", hostDiff)
+		}
+		auditDiff, ok := byPath["audit_field"]
+		if !ok || auditDiff.Severity != SeverityBreaking ||
+			!strings.Contains(auditDiff.Detail, "raw:keyword(index=false,doc_values=false)") ||
+			!strings.Contains(auditDiff.Detail, "num:scaled_float(scaling_factor=100)") {
+			t.Fatalf("expected breaking subfield index/doc_values/scaling_factor diff, got %+v", auditDiff)
+		}
+		nanoDiff, ok := byPath["ts_nano"]
+		if !ok || nanoDiff.Severity != SeverityWarning || strings.Contains(nanoDiff.Detail, "similarity") {
+			t.Fatalf("expected date_nanos format change to be SeverityWarning without false similarity diff, got %+v", nanoDiff)
+		}
+		for _, rootPath := range []string{"_date_detection", "_numeric_detection", "_dynamic_date_formats", "_dynamic_template.strings_as_keywords", "_dynamic_template.metrics_float"} {
+			if _, exists := byPath[rootPath]; !exists {
+				t.Fatalf("expected root mapping diff on %s, got %+v", rootPath, rep.MappingDiffs)
+			}
+		}
+	})
 }

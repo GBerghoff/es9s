@@ -99,10 +99,24 @@ func (m Model) buildTriageItems() []TriageItem {
 	return items
 }
 
+func (m Model) doctorHasFindingCode(code string) bool {
+	if m.doctorRep == nil {
+		return false
+	}
+	for _, f := range m.doctorRep.Findings {
+		if f.Code == code {
+			return true
+		}
+	}
+	return false
+}
+
 func (m Model) buildTriageItemsFiltered(flt string) []TriageItem {
 	cf := compileFilter(flt)
 	items := m.buildLivePressureTriageItems(cf)
-	items = append(items, m.buildMultiWriteAliasTriageItems(cf)...)
+	if !m.doctorHasFindingCode("MULTI_WRITE_ALIAS") {
+		items = append(items, m.buildMultiWriteAliasTriageItems(cf)...)
+	}
 	items = append(items, m.buildDoctorTriageItems(cf)...)
 	items = append(items, m.buildTaskTriageItems(cf)...)
 	return items
@@ -129,7 +143,7 @@ func (m Model) buildLivePressureTriageItems(cf compiledFilter) []TriageItem {
 		quotedNode := shellQuoteSafe(n)
 		var it TriageItem
 		if np.TotalRejDelta > 0 {
-			// Put node name at tail so middle-truncation preserves node ordinal (-01 vs -11)!
+			// Put node name at tail so middle-truncation preserves node ordinal (-01 vs -11).
 			it = TriageItem{
 				Key:        "rej:" + cleanNode,
 				Badge:      "✖ REJECT",
@@ -267,17 +281,20 @@ func classifyDoctorFindingPivot(f doctor.Finding) (string, TriagePivotKind, stri
 	if len(f.Nodes) > 0 && isNodeResourceFinding(f.Code) {
 		return fmt.Sprintf("%s (%s)", s(f.Code), s(f.Nodes[0])), PivotNode, f.Nodes[0], ""
 	}
-	if isLifecycleFinding(f.Code) && len(f.Indices) > 0 {
+	if isLifecycleFinding(f.Code) {
 		if len(f.Indices) == 1 {
 			return fmt.Sprintf("%s (%s)", s(f.Code), s(f.Indices[0])), PivotIndices, "", f.Indices[0]
 		}
-		return fmt.Sprintf("%s (%s +%d)", s(f.Code), s(f.Indices[0]), len(f.Indices)-1), PivotIndices, "", f.Indices[0]
+		if len(f.Indices) > 1 {
+			return fmt.Sprintf("%s (%s +%d)", s(f.Code), s(f.Indices[0]), len(f.Indices)-1), PivotIndices, "", f.Indices[0]
+		}
+		return s(f.Title), PivotIndices, "", ""
 	}
 	if len(f.Indices) == 1 {
 		return fmt.Sprintf("%s (%s)", s(f.Code), s(f.Indices[0])), PivotShards, "", f.Indices[0]
 	}
 	if len(f.Indices) > 1 {
-		// Leave TargetIndex empty so pivoting shows unassigned shards across ALL affected indices!
+		// Leave TargetIndex empty so pivoting shows unassigned shards across all affected indices.
 		return fmt.Sprintf("%s (%d indices)", s(f.Code), len(f.Indices)), PivotShards, "", ""
 	}
 	if f.ShardCount > 0 {
@@ -392,8 +409,9 @@ func (m Model) renderTriageViewWidth(w, bodyHeight int) []string {
 	}
 
 	out := make([]string, 0, bodyHeight)
+	ts := m.tableStates[ViewTriage]
 	if len(items) == 0 {
-		hdr := renderBandBetween("ACTIVE FINDINGS (ALL CHECKS NOMINAL)", "0 ISSUES", w, st)
+		hdr := renderBandBetween("FINDINGS", "0 ISSUES", w, st)
 		out = append(out, hdr)
 		if flt := m.filters[ViewTriage]; flt != "" {
 			out = append(out, st.Dim.Render(render.Truncate(fmt.Sprintf(" No findings matching /%s (press Esc or X to clear)", s(flt)), w)))
@@ -406,11 +424,10 @@ func (m Model) renderTriageViewWidth(w, bodyHeight int) []string {
 	} else {
 		cols := []Column{
 			{Title: "SEV", MinWidth: 8, Weight: 0},
-			{Title: "FINDING (ENTER TO PIVOT)", MinWidth: 20, Weight: 2, TruncMiddle: true},
+			{Title: "FINDING", MinWidth: 20, Weight: 2, TruncMiddle: true},
 			{Title: "EXPLANATION / CONTEXT", MinWidth: 22, Weight: 3},
 			{Title: "IMPACT", MinWidth: 11, Weight: 0, RightAlign: true},
 		}
-		ts := m.tableStates[ViewTriage]
 		rendered := renderVirtualStyledTable(
 			cols,
 			len(items),
@@ -434,13 +451,11 @@ func (m Model) renderTriageViewWidth(w, bodyHeight int) []string {
 			"No matching findings",
 			st,
 		)
-		m.tableStates[ViewTriage] = ts
 		out = append(out, rendered...)
 	}
 
 	fixLine := ""
 	if len(items) > 0 {
-		ts := m.tableStates[ViewTriage]
 		sel := min(max(0, ts.Selected), len(items)-1)
 		if items[sel].Fix != "" {
 			fixLine = st.Key.Render(" Fix: ") + st.Dim.Render(render.Truncate(items[sel].Fix, max(8, w-7)))
@@ -463,7 +478,7 @@ func (m Model) sortedNodesByPressure() []client.NodeInfo {
 func (m Model) nodeScore(n client.NodeInfo) float64 {
 	np := m.nodePressure[n.Name]
 	diskPct := 0.0
-	if isDataNodeRole(n.Role) {
+	if doctor.IsDataCapableRole(n.Role) {
 		diskPct = n.DiskUsedPercent
 	}
 	score := max(n.HeapPercent, max(diskPct, n.CPUPercent))
@@ -491,10 +506,10 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, pm precomputedMatri
 	showMeters := w >= 88
 	leftFixedW := 1 + nodeW + 2 // " " + nodeCol + "  "
 	if showMeters {
-		leftFixedW += 30 // "  heap ▰▰▰▰ 95%  disk ▰▰▰▰ 91%"
+		leftFixedW += 22 // "  heap  95%  disk  91%"
 	}
 
-	// Compute fixed column width per hot index so header labels & shard pipes align vertically!
+	// Compute fixed column width per hot index so header labels and shard pipes align vertically.
 	remW := max(10, w-leftFixedW)
 	sepTotal := max(0, len(hotIndices)-1) * 3
 	colW := max(8, min(18, (remW-sepTotal)/max(1, len(hotIndices))))
@@ -522,7 +537,7 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, pm precomputedMatri
 
 	for i := 0; i < nodeLimit; i++ {
 		n := nodes[i]
-		isData := isDataNodeRole(n.Role)
+		isData := doctor.IsDataCapableRole(n.Role)
 		name := s(n.Name)
 		if n.Master {
 			name += " ★"
@@ -543,8 +558,8 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, pm precomputedMatri
 			if isData {
 				dTone = percentTone(n.DiskUsedPercent, 85, 90)
 			}
-			hCell := applyCellTone(fmt.Sprintf("heap %s %3.0f%%", microMeter(n.HeapPercent), n.HeapPercent), hTone, st)
-			dCell := applyCellTone(fmt.Sprintf("disk %s %3.0f%%", microMeter(n.DiskUsedPercent), n.DiskUsedPercent), dTone, st)
+			hCell := applyCellTone(fmt.Sprintf("heap %3.0f%%", n.HeapPercent), hTone, st)
+			dCell := applyCellTone(fmt.Sprintf("disk %3.0f%%", n.DiskUsedPercent), dTone, st)
 			meterStr = "  " + hCell + "  " + dCell
 		}
 
@@ -560,7 +575,7 @@ func (m Model) renderTopologyMatrix(nodes []client.NodeInfo, pm precomputedMatri
 		uCol := applyCellTone(padPlainCell("unassigned pool", nodeW, false, false), ToneWarn, st)
 		padMeters := ""
 		if showMeters {
-			padMeters = "  " + st.Dim.Render(padPlainCell("unallocated shards", 30, false, false))
+			padMeters = "  " + st.Dim.Render(padPlainCell("unallocated shards", 20, false, false))
 		}
 		groups := make([]string, len(hotIndices))
 		for gIdx, hIdx := range hotIndices {
@@ -634,23 +649,6 @@ func formatShardCellGroupPreSorted(cp []client.ShardInfo, unassigned bool, colW 
 		return joined + strings.Repeat(" ", colW-jw)
 	}
 	return render.Truncate(joined, colW)
-}
-
-func microMeter(pct float64) string {
-	if pct < 0 {
-		pct = 0
-	}
-	if pct > 100 {
-		pct = 100
-	}
-	filled := int((pct + 12.5) / 25.0)
-	if pct > 0 && filled == 0 {
-		filled = 1
-	}
-	if filled > 4 {
-		filled = 4
-	}
-	return strings.Repeat("▰", filled) + strings.Repeat("▱", 4-filled)
 }
 
 func percentTone(pct, warnAt, critAt float64) CellTone {

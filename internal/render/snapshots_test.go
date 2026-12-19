@@ -87,6 +87,9 @@ func TestSnapshotsTextAndHighlighting(t *testing.T) {
 	if strings.Contains(plain, "\x1b") {
 		t.Fatalf("expected OSC escape sanitized from plain output:\n%s", plain)
 	}
+	if !strings.Contains(plain, "2023-11-14 ") || strings.Contains(plain, "03:00:00") || strings.Contains(plain, "01:00:00") {
+		t.Fatalf("expected StartEpoch formatted consistently as full UTC timestamp without time-only StartTime:\n%s", plain)
+	}
 
 	colored := SnapshotsText(repos, snaps, ui.NewStyles(true))
 	if !strings.Contains(colored, "\x1b[") {

@@ -288,15 +288,15 @@ func styleSnapshotStatus(cell, statusUpper string, st ui.Styles) string {
 }
 
 func formatSnapshotStart(s client.SnapshotInfo) string {
-	if t := strings.TrimSpace(sanitizeLine(s.StartTime)); t != "" {
-		return t
-	}
 	if s.StartEpoch > 0 {
 		sec := s.StartEpoch
 		if sec > 100_000_000_000 {
 			sec /= 1000
 		}
 		return time.Unix(sec, 0).UTC().Format("2006-01-02 15:04:05")
+	}
+	if t := strings.TrimSpace(sanitizeLine(s.StartTime)); t != "" {
+		return t
 	}
 	return "-"
 }
