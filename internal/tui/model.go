@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -82,6 +83,8 @@ type Model struct {
 	pollingPaused   bool
 	fetchSeq        int
 	profileGen      int
+	profileCtx      context.Context
+	profileCancel   context.CancelFunc
 	lastRefresh     time.Time
 	pollMs          int64
 	statusMsg       string
@@ -134,6 +137,7 @@ type Model struct {
 	queryLoading            bool
 	queryPane               QueryPane
 	querySchemaOpen         bool
+	querySchemaPinned       bool
 	schemaFiltering         bool
 	schemaFilter            LineEditor
 	schemaSel               int
@@ -183,6 +187,7 @@ func NewModel(c *client.Client, st ui.Styles, opts ...Options) Model {
 	histPath := resolveDefaultHistoryPath(cfg.ConfigPath, cfg.HistoryPath)
 	loadedHist := loadQueryHistoryFromDisk(histPath)
 	preloadedProfiles, preloadedSel, _ := loadProfileEntries(cfg.ConfigPath, cfg.ProfileName)
+	profCtx, profCancel := context.WithCancel(context.Background())
 
 	return Model{
 		client:             c,
@@ -192,6 +197,8 @@ func NewModel(c *client.Client, st ui.Styles, opts ...Options) Model {
 		profileName:        cfg.ProfileName,
 		historyPath:        histPath,
 		disableOSClipboard: cfg.DisableOSClipboard,
+		profileCtx:         profCtx,
+		profileCancel:      profCancel,
 		width:              110,
 		height:             32,
 		activeView:         ViewTriage,
@@ -240,6 +247,31 @@ func scheduleTickCmd() tea.Cmd {
 	return tea.Tick(refreshInterval, func(time.Time) tea.Msg {
 		return tickMsg{}
 	})
+}
+
+func (m Model) activeProfileContext() context.Context {
+	if m.profileCtx != nil {
+		return m.profileCtx
+	}
+	return context.Background()
+}
+
+func (m *Model) cancelProfileContext() {
+	if m.profileCancel != nil {
+		m.profileCancel()
+	}
+}
+
+func (m *Model) toggleQuerySchemaSidebar() {
+	if m.shouldShowQuerySchemaRail(m.width) {
+		m.querySchemaOpen = false
+		if m.queryPane == QPaneSchema {
+			m.queryPane = QPaneEditor
+		}
+	} else {
+		m.querySchemaOpen = true
+	}
+	m.querySchemaPinned = true
 }
 
 func cmdTimeout(c *client.Client, minDur time.Duration) time.Duration {
@@ -440,8 +472,12 @@ func (m Model) handleDetailResult(msg detailResultMsg) Model {
 				} else {
 					m.inspectorTitle = "Closed Index"
 				}
+				warnGlyph := "▲"
+				if !m.styles.Color {
+					warnGlyph = "!"
+				}
 				m.inspectorLines = []string{
-					m.styles.Warn.Render(" ▲ Index is closed (index_closed_exception) — sample documents and search are unavailable while closed."),
+					m.styles.Warn.Render(" " + warnGlyph + " Index is closed (index_closed_exception) - sample documents and search are unavailable while closed."),
 					m.styles.Dim.Render("   Switch to m Mappings or i Settings, or open the index before querying."),
 					m.styles.Dim.Render("   Detail: " + errStr),
 				}
@@ -451,8 +487,12 @@ func (m Model) handleDetailResult(msg detailResultMsg) Model {
 				} else {
 					m.inspectorTitle = "Inspector Error"
 				}
+				failGlyph := "✖"
+				if !m.styles.Color {
+					failGlyph = "X"
+				}
 				m.inspectorLines = []string{
-					m.styles.Fail.Render(" ✖ " + errStr),
+					m.styles.Fail.Render(" " + failGlyph + " " + errStr),
 				}
 			}
 			m.recomputeInspectorMatches()
@@ -614,6 +654,7 @@ func (m Model) handlePaste(raw string) Model {
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	ks := msg.String()
 	if ks == "ctrl+c" {
+		m.cancelProfileContext()
 		return m, tea.Quit
 	}
 
@@ -653,9 +694,10 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case ks == "q":
 		if m.hasDirtyQueryDraft() && time.Now().After(m.quitArmedUntil) {
 			m.quitArmedUntil = time.Now().Add(4 * time.Second)
-			m.setTimedStatus("Unsaved query draft — press q again or :q to quit", 4*time.Second)
+			m.setTimedStatus("Unsaved query draft - press q again or :q to quit", 4*time.Second)
 			return m, nil
 		}
+		m.cancelProfileContext()
 		return m, tea.Quit
 	case ks == "?":
 		m.overlay = OverlayHelp
@@ -956,7 +998,7 @@ func (m Model) handleHelpOverlayKey(msg tea.KeyPressMsg) Model {
 		m.helpScroll = min(maxOff, m.helpScroll+contentH)
 	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
 		m.helpScroll = max(0, m.helpScroll-contentH)
-	case ks == "g" || k.Code == tea.KeyHome:
+	case ks == "g" || ks == "0" || k.Code == tea.KeyHome:
 		m.helpScroll = 0
 	case ks == "G" || k.Code == tea.KeyEnd:
 		m.helpScroll = maxOff
@@ -1284,7 +1326,7 @@ func (m Model) handleFocusedInspectorKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
 		m.inspectorScroll = max(0, m.inspectorScroll-page)
 		return m, nil
-	case ks == "g" || k.Code == tea.KeyHome:
+	case ks == "g" || ks == "0" || k.Code == tea.KeyHome:
 		m.inspectorScroll = 0
 		return m, nil
 	case ks == "G" || k.Code == tea.KeyEnd:
@@ -1410,7 +1452,7 @@ func (m *Model) handleTableCursorMove(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		ts.MoveCount(vis, total, vis, keyAt, findKey)
 	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
 		ts.MoveCount(-vis, total, vis, keyAt, findKey)
-	case ks == "g" || k.Code == tea.KeyHome:
+	case ks == "g" || ks == "0" || k.Code == tea.KeyHome:
 		ts.MoveCount(-max(1, total), total, vis, keyAt, findKey)
 	case ks == "G" || k.Code == tea.KeyEnd:
 		ts.MoveCount(max(1, total), total, vis, keyAt, findKey)
@@ -1443,7 +1485,7 @@ func (m Model) handleTriageKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
 		ts.MoveCount(-vis, total, vis, keyAt, nil)
 		m.tableStates[ViewTriage] = ts
-	case ks == "g" || k.Code == tea.KeyHome:
+	case ks == "g" || ks == "0" || k.Code == tea.KeyHome:
 		ts.MoveCount(-max(1, total), total, vis, keyAt, nil)
 		m.tableStates[ViewTriage] = ts
 	case ks == "G" || k.Code == tea.KeyEnd:
@@ -1715,7 +1757,7 @@ func (m Model) handleTasksActionKey(ks string, k tea.Key) (tea.Model, tea.Cmd) {
 		m.restBodyBuf.SetText("")
 		m.queryEditing = false
 		if m.readOnly {
-			m.setTimedStatus("Staged _cancel in REST ([RO] active — press y e / y c to yank CLI/curl)", 5*time.Second)
+			m.setTimedStatus("Staged _cancel in REST ([RO] active - press y e / y c to yank CLI/curl)", 5*time.Second)
 		} else {
 			m.setTimedStatus("Staged _cancel in REST (press Ctrl+R then y to execute)", 4*time.Second)
 		}
@@ -1736,7 +1778,7 @@ func (m Model) handleQueryNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case ks == "ctrl+b":
-		m.querySchemaOpen = !m.querySchemaOpen
+		m.toggleQuerySchemaSidebar()
 		return m, m.ensureQuerySchemaCmd()
 	case ks == "ctrl+g" || ks == "ctrl+e" || ks == "ctrl+o":
 		return m, m.launchExternalEditorCmd()
@@ -1858,6 +1900,12 @@ func (m Model) handleSchemaPaneKey(msg tea.KeyPressMsg) Model {
 		if m.schemaSel > 0 {
 			m.schemaSel--
 		}
+	case ks == "g" || ks == "0" || k.Code == tea.KeyHome:
+		m.schemaSel = 0
+	case ks == "G" || k.Code == tea.KeyEnd:
+		if len(fields) > 0 {
+			m.schemaSel = len(fields) - 1
+		}
 	case ks == "f":
 		if len(fields) > 0 {
 			sel := min(max(0, m.schemaSel), len(fields)-1)
@@ -1945,7 +1993,7 @@ func (m Model) handleQueryResultsNavKey(msg tea.KeyPressMsg) Model {
 			case k.Code == tea.KeyPgUp || ks == "ctrl+u":
 				m.queryHitTableState.Move(-vis, rows, vis)
 				return m
-			case ks == "g" || k.Code == tea.KeyHome:
+			case ks == "g" || ks == "0" || k.Code == tea.KeyHome:
 				m.queryHitTableState.Move(-len(rows), rows, vis)
 				return m
 			case ks == "G" || k.Code == tea.KeyEnd:
@@ -1977,7 +2025,7 @@ func (m Model) handleQueryResultsNavKey(msg tea.KeyPressMsg) Model {
 		m.queryRespScroll = min(maxOff, m.queryRespScroll+page)
 	case k.Code == tea.KeyPgUp || ks == "ctrl+u":
 		m.queryRespScroll = max(0, m.queryRespScroll-page)
-	case ks == "g" || k.Code == tea.KeyHome:
+	case ks == "g" || ks == "0" || k.Code == tea.KeyHome:
 		m.queryRespScroll = 0
 	case ks == "G" || k.Code == tea.KeyEnd:
 		m.queryRespScroll = maxOff
@@ -2016,7 +2064,7 @@ func (m Model) handleQueryEditingKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case ks == "ctrl+f":
 		return m.formatActiveQueryBuffer(), nil
 	case ks == "ctrl+b":
-		m.querySchemaOpen = !m.querySchemaOpen
+		m.toggleQuerySchemaSidebar()
 		return m, m.ensureQuerySchemaCmd()
 	case ks == "alt+1":
 		m.setQueryMode(QueryModeDSL)
@@ -2132,6 +2180,7 @@ func (m Model) executeCommand(raw string) (tea.Model, tea.Cmd) {
 
 	switch verb {
 	case "q", "quit", "exit":
+		m.cancelProfileContext()
 		return m, tea.Quit
 	case "pause":
 		m.pollingPaused = !m.pollingPaused
@@ -2448,6 +2497,8 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	oldClient := m.client
+	m.cancelProfileContext()
+	m.profileCtx, m.profileCancel = context.WithCancel(context.Background())
 
 	m.client = newClient
 	m.profileName = name
@@ -2510,11 +2561,20 @@ func (m Model) switchProfile(name string) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) recordQueryHistory(entry QueryHistoryEntry) {
-	if len(m.queryHistory) > 0 && m.queryHistory[len(m.queryHistory)-1] == entry {
+	safe := QueryHistoryEntry{
+		Profile: redact.SanitizeInline(entry.Profile),
+		Mode:    entry.Mode,
+		Target:  m.scrubForDisk(entry.Target),
+		Query:   m.scrubForDisk(entry.Query),
+		Method:  redact.SanitizeInline(entry.Method),
+		Path:    m.scrubForDisk(entry.Path),
+		Body:    m.scrubForDisk(entry.Body),
+	}
+	if len(m.queryHistory) > 0 && m.queryHistory[len(m.queryHistory)-1] == safe {
 		m.queryHistoryIdx = len(m.queryHistory) - 1
 		return
 	}
-	m.queryHistory = append(m.queryHistory, entry)
+	m.queryHistory = append(m.queryHistory, safe)
 	if len(m.queryHistory) > maxQueryHistory {
 		m.queryHistory = m.queryHistory[len(m.queryHistory)-maxQueryHistory:]
 	}

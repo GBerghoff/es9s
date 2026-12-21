@@ -442,7 +442,7 @@ func TestReadlineCtrlESoftWrapPopupClipAndPureView(t *testing.T) {
 	for i := range bgLines {
 		bgLines[i] = strings.Repeat("W", 90)
 	}
-	cardOut := m.overlayBottomRightCard(bgLines, "y — Yank", []string{" y  index name "})
+	cardOut := m.overlayBottomRightCard(bgLines, "y - Yank", []string{" y  index name "})
 	for idx, line := range cardOut {
 		plain := ansi.Strip(line)
 		if strings.Contains(plain, "...╭") || strings.Contains(plain, "...│") || strings.Contains(plain, "...╰") {

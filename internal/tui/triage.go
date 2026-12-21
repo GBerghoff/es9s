@@ -143,10 +143,14 @@ func (m Model) buildLivePressureTriageItems(cf compiledFilter) []TriageItem {
 		quotedNode := shellQuoteSafe(n)
 		var it TriageItem
 		if np.TotalRejDelta > 0 {
+			badge := "✖ REJECT"
+			if !m.styles.Color {
+				badge = "X REJECT"
+			}
 			// Put node name at tail so middle-truncation preserves node ordinal (-01 vs -11).
 			it = TriageItem{
 				Key:        "rej:" + cleanNode,
-				Badge:      "✖ REJECT",
+				Badge:      badge,
 				Tone:       ToneFail,
 				Code:       "THREAD_POOL_REJECTIONS",
 				Subject:    fmt.Sprintf("REJECTING_REQUESTS (%s)", cleanNode),
@@ -157,9 +161,13 @@ func (m Model) buildLivePressureTriageItems(cf compiledFilter) []TriageItem {
 				TargetNode: n,
 			}
 		} else {
+			badge := "▲ QUEUE"
+			if !m.styles.Color {
+				badge = "! QUEUE"
+			}
 			it = TriageItem{
 				Key:        "queue:" + cleanNode,
-				Badge:      "▲ QUEUE",
+				Badge:      badge,
 				Tone:       ToneWarn,
 				Code:       "THREAD_POOL_QUEUE_HIGH",
 				Subject:    fmt.Sprintf("QUEUE_ELEVATED (%s)", cleanNode),
@@ -189,13 +197,17 @@ func (m Model) buildMultiWriteAliasTriageItems(cf compiledFilter) []TriageItem {
 		targets := mw.sanitizedTargets
 		cleanAlias := s(al)
 		subj := fmt.Sprintf("MULTI_WRITE_ALIAS (%s)", cleanAlias)
-		sum := fmt.Sprintf("alias has %d is_write_index:true targets (%s) — writes will fail", len(targets), strings.Join(targets, ", "))
-		if !cf.matches("✖ CRIT", "MULTI_WRITE_ALIAS", subj, sum) {
+		sum := fmt.Sprintf("alias has %d is_write_index:true targets (%s) - writes will fail", len(targets), strings.Join(targets, ", "))
+		badge := "✖ CRIT"
+		if !m.styles.Color {
+			badge = "X CRIT"
+		}
+		if !cf.matches(badge, "CRIT", "MULTI_WRITE_ALIAS", subj, sum) {
 			continue
 		}
 		items = append(items, TriageItem{
 			Key:         "alias:" + cleanAlias,
-			Badge:       "✖ CRIT",
+			Badge:       badge,
 			Tone:        ToneFail,
 			Code:        "MULTI_WRITE_ALIAS",
 			Subject:     subj,
@@ -228,11 +240,20 @@ func (m Model) buildDoctorTriageItems(cf compiledFilter) []TriageItem {
 	seenKeys := make(map[string]int)
 	for _, f := range m.doctorRep.Findings {
 		tone, badge := ToneAccent, "● INFO"
+		if !m.styles.Color {
+			badge = "* INFO"
+		}
 		switch f.Severity {
 		case doctor.SeverityCritical:
 			tone, badge = ToneFail, "✖ CRIT"
+			if !m.styles.Color {
+				badge = "X CRIT"
+			}
 		case doctor.SeverityWarning:
 			tone, badge = ToneWarn, "▲ WARN"
+			if !m.styles.Color {
+				badge = "! WARN"
+			}
 		}
 		subject, pivot, tNode, tIndex := classifyDoctorFindingPivot(f)
 		impact := s(f.Code)
@@ -330,6 +351,9 @@ func (m Model) buildTaskTriageItems(cf compiledFilter) []TriageItem {
 		tone, badge := ToneWarn, "! TASK"
 		if t.RunningTimeNs >= int64(60*time.Second) {
 			tone, badge = ToneFail, "✖ TASK"
+			if !m.styles.Color {
+				badge = "X TASK"
+			}
 		}
 		// Keep task ordinal and node suffix legible under middle truncation.
 		shortTask := render.TruncateMiddle(s(t.TaskID), 18)
@@ -416,7 +440,11 @@ func (m Model) renderTriageViewWidth(w, bodyHeight int) []string {
 		if flt := m.filters[ViewTriage]; flt != "" {
 			out = append(out, st.Dim.Render(render.Truncate(fmt.Sprintf(" No findings matching /%s (press Esc or X to clear)", s(flt)), w)))
 		} else {
-			out = append(out, st.Pass.Render(render.Truncate(" ● Cluster checks healthy — 0 unassigned shards, watermark breaches, or runaway tasks.", w)))
+			okPrefix := " ● "
+			if !st.Color {
+				okPrefix = " OK "
+			}
+			out = append(out, st.Pass.Render(render.Truncate(okPrefix+"Cluster checks healthy - 0 unassigned shards, watermark breaches, or runaway tasks.", w)))
 		}
 		for len(out) < findingsHeight {
 			out = append(out, "")

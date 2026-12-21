@@ -113,7 +113,7 @@ func (m Model) buildTriageYankOptions() []YankOption {
 		cleanSubj := s(it.Subject)
 		appendYankOpt(&opts, 'y', "finding subject ("+render.TruncateMiddle(cleanSubj, 20)+")", cleanSubj)
 		appendYankOpt(&opts, 'f', "recommended fix command", s(it.Fix))
-		appendYankOpt(&opts, 's', "1-line incident summary", fmt.Sprintf("[%s %s] %s — %s (%s)", m.clusterLabelPlain(), m.healthStatusUpper(), cleanSubj, s(it.Summary), s(it.Impact)))
+		appendYankOpt(&opts, 's', "1-line incident summary", fmt.Sprintf("[%s %s] %s - %s (%s)", m.clusterLabelPlain(), m.healthStatusUpper(), cleanSubj, s(it.Summary), s(it.Impact)))
 	}
 	if m.inspectorOpen && m.inspectorRawJSON != "" {
 		appendYankOpt(&opts, 'j', "open inspector payload", redact.SanitizeTerminal(m.inspectorRawJSON))

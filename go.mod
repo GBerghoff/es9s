@@ -1,6 +1,6 @@
 module github.com/GBerghoff/es9s
 
-go 1.26.0
+go 1.26.12
 
 require (
 	charm.land/bubbletea/v2 v2.3.0

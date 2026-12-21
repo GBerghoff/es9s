@@ -107,8 +107,8 @@ func TestTUIPollingLifecycleAndCircuitBreakerPivots(t *testing.T) {
 	}
 
 	items := m.buildTriageItems()
-	if len(items) != 2 {
-		t.Fatalf("expected 2 triage items (CIRCUIT_BREAKER_TRIPPED + grouped ILM_POLICY_ERROR), got %d: %+v", len(items), items)
+	if len(items) != 3 {
+		t.Fatalf("expected 3 triage items (correlated JVM_HEAP_HIGH + CIRCUIT_BREAKER_TRIPPED + grouped ILM_POLICY_ERROR), got %d: %+v", len(items), items)
 	}
 
 	// Passive poll seq=2 (non-3rd tick) skips NodeBreakers HTTP call, reuses cached breaker state, and avoids duplicating findings.
@@ -118,8 +118,8 @@ func TestTUIPollingLifecycleAndCircuitBreakerPivots(t *testing.T) {
 		t.Fatalf("expected passive seq=2 poll to reuse cached breakers (1 call), got %d", breakerCalls.Load())
 	}
 	itemsSeq2 := m.buildTriageItems()
-	if len(itemsSeq2) != 2 {
-		t.Fatalf("expected stable 2 triage items on passive seq=2 poll without duplication, got %d: %+v", len(itemsSeq2), itemsSeq2)
+	if len(itemsSeq2) != 3 {
+		t.Fatalf("expected stable 3 triage items on passive seq=2 poll without duplication, got %d: %+v", len(itemsSeq2), itemsSeq2)
 	}
 
 	// Passive poll seq=3 (3%3 == 0) refreshes NodeBreakers.

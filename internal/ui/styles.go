@@ -11,9 +11,9 @@ import (
 
 // ANSI 256 color tokens tuned for calm dark slate chrome and WCAG AA contrast.
 const (
-	ColorSecondary = "246" // Slate gray (#949494): column headers, muted metadata (>= 4.5:1 on dark surfaces)
+	ColorSecondary = "248" // Slate gray (#a8a8a8): column headers, muted metadata (>= 5.5:1 on dark surfaces)
 	ColorPass      = "42"  // Emerald green: healthy status, string literals
-	ColorFail      = "203" // Coral red (#ff5f5f): critical errors, unassigned primaries (5.4:1 on dark surfaces)
+	ColorFail      = "210" // Soft coral red (#ff8787): critical errors, unassigned primaries (>= 5.7:1 on dark surfaces)
 	ColorWarn      = "214" // Amber: warnings, yellow status, unassigned replicas, watermarks
 	ColorValue     = "252" // Crisp off-white: primary table values
 	ColorDivider   = "237" // Hairline gray: subtle pane dividers
@@ -107,13 +107,13 @@ func NewStylesWithBg(color, darkBg bool) Styles {
 			Value:   lipgloss.NewStyle().Foreground(lipgloss.Color("235")),
 			Dim:     lipgloss.NewStyle().Foreground(lipgloss.Color("240")),
 			Divider: lipgloss.NewStyle().Foreground(lipgloss.Color("251")),
-			Pass:    lipgloss.NewStyle().Foreground(lipgloss.Color("28")),
-			Warn:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("130")),
-			Fail:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("160")),
+			Pass:    lipgloss.NewStyle().Foreground(lipgloss.Color("22")),
+			Warn:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("58")),
+			Fail:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("124")),
 			Accent:  lipgloss.NewStyle().Foreground(lipgloss.Color("25")),
-			Bool:    lipgloss.NewStyle().Foreground(lipgloss.Color("130")),
+			Bool:    lipgloss.NewStyle().Foreground(lipgloss.Color("58")),
 
-			BadgeGreen:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("28")),
+			BadgeGreen:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("22")),
 			BadgeYellow: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("214")).Padding(0, 1),
 			BadgeRed:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("160")).Padding(0, 1),
 			BadgeRO:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("25")).Background(lipgloss.Color("189")).Padding(0, 1),
@@ -164,11 +164,24 @@ func NewStylesWithBg(color, darkBg bool) Styles {
 	}
 }
 
-// HealthBadge formats a cluster health string with shape + hue (● GREEN, ▲ YELLOW, ✖ RED).
+// HealthBadge formats a cluster health string with shape + hue in color mode
+// and pure ASCII status tokens when Color is disabled (NO_COLOR).
 func (s Styles) HealthBadge(status string) string {
 	upper := strings.ToUpper(strings.TrimSpace(redact.SanitizeInline(status)))
 	if upper == "" {
 		upper = "UNKNOWN"
+	}
+	if !s.Color {
+		switch strings.ToLower(upper) {
+		case "green":
+			return "OK GREEN"
+		case "yellow":
+			return "WARN YELLOW"
+		case "red":
+			return "CRIT RED"
+		default:
+			return upper
+		}
 	}
 	switch strings.ToLower(upper) {
 	case "green":

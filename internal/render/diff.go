@@ -184,6 +184,19 @@ func collectShortDiffItems(rep *diff.Report, st ui.Styles) []string {
 }
 
 func diffStatusBadge(rep *diff.Report, st ui.Styles) string {
+	if !st.Color {
+		if rep.Identical {
+			return "OK IDENTICAL"
+		}
+		switch {
+		case rep.Summary.Breaking > 0:
+			return "CRIT DRIFT"
+		case rep.Summary.Warning > 0:
+			return "WARN DRIFT"
+		default:
+			return "INFO DRIFT"
+		}
+	}
 	if rep.Identical {
 		return st.BadgeGreen.Render("● IDENTICAL")
 	}

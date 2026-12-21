@@ -162,8 +162,8 @@ func TestBackgroundColorMsgRestylesCachedLinesAndRWMasthead(t *testing.T) {
 	if !strings.Contains(strings.Join(m.queryOutput, "\n"), lightAccent[:7]) {
 		t.Fatalf("expected queryOutput re-colored with light Accent token, got:\n%q", strings.Join(m.queryOutput, "\n"))
 	}
-	if !strings.Contains(strings.Join(m.queryHitDetailLines, "\n"), "38;5;28") {
-		t.Fatalf("expected queryHitDetailLines re-colored with light Pass token 28, got:\n%q", strings.Join(m.queryHitDetailLines, "\n"))
+	if !strings.Contains(strings.Join(m.queryHitDetailLines, "\n"), "38;5;22") {
+		t.Fatalf("expected queryHitDetailLines re-colored with light Pass token 22, got:\n%q", strings.Join(m.queryHitDetailLines, "\n"))
 	}
 
 	// Switch back to Dark and ensure cached lines re-color back to dark tokens.
@@ -183,6 +183,9 @@ func TestNoColorZeroEscapesCursorMarkersAndCompactBadges(t *testing.T) {
 	triageOut := m.View().Content
 	if strings.Contains(triageOut, "\x1b") {
 		t.Fatalf("NO_COLOR Triage leaked ANSI escape:\n%q", triageOut)
+	}
+	if strings.ContainsAny(triageOut, "●▲✖✓") {
+		t.Fatalf("NO_COLOR Triage leaked Unicode status glyph:\n%s", triageOut)
 	}
 	if strings.Contains(triageOut, "::cmd") || !strings.Contains(triageOut, ": cmd") {
 		t.Fatalf("expected ': cmd' without '::cmd' in NO_COLOR footer:\n%s", triageOut)
@@ -324,6 +327,9 @@ func verifyAllViewsAt80x24(t *testing.T, m Model) {
 		next, _ := m.Update(tea.KeyPressMsg{Code: key, Text: string(key)})
 		m = next.(Model)
 		assertFixedGridBounds(t, m)
+		if !m.styles.Color && strings.ContainsAny(m.View().Content, "●▲✖✓") {
+			t.Fatalf("NO_COLOR view %c emitted Unicode status glyph:\n%s", key, m.View().Content)
+		}
 
 		footerPlain := ansi.Strip(strings.Split(m.View().Content, "\n")[23])
 		if strings.Contains(footerPlain, "y y...") || strings.Contains(footerPlain, "Es...") || strings.HasSuffix(strings.TrimSpace(footerPlain), "...") {
@@ -418,5 +424,74 @@ func Test132x38SplitViewPolish(t *testing.T) {
 	focusedPlain := ansi.Strip(mWide.View().Content)
 	if !strings.Contains(focusedPlain, "FOCUSED") || !strings.Contains(focusedPlain, "/replica") {
 		t.Fatalf("expected FOCUSED and /replica match indicator visible in 63-col Split Inspector header:\n%s", focusedPlain)
+	}
+}
+
+func TestNarrowWorkbenchSchemaCollapseAndTableJumpKeys(t *testing.T) {
+	m := seedPopulatedTUIModel(ui.NewStyles(true), false)
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = next.(Model)
+
+	// Switch to 7 Query Workbench at 80x24: schema sidebar auto-collapses with Ctrl+B hint.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '7', Text: "7"})
+	m = next.(Model)
+	if m.shouldShowQuerySchemaRail(m.width) {
+		t.Fatal("expected Workbench schema sidebar auto-collapsed by default at width <= 92")
+	}
+	narrowPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(narrowPlain, "Ctrl+B schema") {
+		t.Fatalf("expected Ctrl+B schema toggle hint in narrow Workbench mode bar:\n%s", narrowPlain)
+	}
+	assertFixedGridBounds(t, m)
+
+	// Pressing Ctrl+B explicitly opens the schema rail on demand at 80 cols; pressing again closes it.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if !m.shouldShowQuerySchemaRail(m.width) {
+		t.Fatal("expected Ctrl+B to open Workbench schema sidebar on demand at width 80")
+	}
+	assertFixedGridBounds(t, m)
+
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'b', Mod: tea.ModCtrl})
+	m = next.(Model)
+	if m.shouldShowQuerySchemaRail(m.width) {
+		t.Fatal("expected second Ctrl+B to collapse Workbench schema sidebar")
+	}
+
+	// Table navigation: G/End jumps to bottom row, 0/Home/g jumps back to top row.
+	m.indices = []client.IndexInfo{
+		{Index: "idx-a", Health: "green", Status: "open"},
+		{Index: "idx-b", Health: "green", Status: "open"},
+		{Index: "idx-c", Health: "green", Status: "open"},
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: '3', Text: "3"})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'G', Text: "G"})
+	m = next.(Model)
+	if m.tableStates[ViewIndices].Selected != 2 {
+		t.Fatalf("expected G to jump to last row (2), got %d", m.tableStates[ViewIndices].Selected)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: '0', Text: "0"})
+	m = next.(Model)
+	if m.tableStates[ViewIndices].Selected != 0 {
+		t.Fatalf("expected 0 to jump to top row (0), got %d", m.tableStates[ViewIndices].Selected)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnd})
+	m = next.(Model)
+	if m.tableStates[ViewIndices].Selected != 2 {
+		t.Fatalf("expected End to jump to last row (2), got %d", m.tableStates[ViewIndices].Selected)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyHome})
+	m = next.(Model)
+	if m.tableStates[ViewIndices].Selected != 0 {
+		t.Fatalf("expected Home to jump to top row (0), got %d", m.tableStates[ViewIndices].Selected)
+	}
+
+	// Verify '?' help overlay documents 0/Home and G/End navigation.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '?', Text: "?"})
+	m = next.(Model)
+	helpPlain := ansi.Strip(strings.Join(m.helpLines(), "\n"))
+	if !strings.Contains(helpPlain, "0/g/Home") || !strings.Contains(helpPlain, "G/End") {
+		t.Fatalf("expected help overlay to document 0/g/Home and G/End:\n%s", helpPlain)
 	}
 }

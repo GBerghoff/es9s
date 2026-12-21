@@ -82,41 +82,11 @@ var blockedGetTwoSegs = map[string]bool{
 
 // IsReadOnlyRequest reports whether an HTTP method and path are safe in read-only mode.
 // GET, HEAD, and OPTIONS are allowed when rawPath has no traversal, fragment, matrix,
-// scroll-allocating, or mutating (_flush / _refresh) segments; PUT, DELETE, and PATCH
-// are blocked; POST is allowed only for known read-only search, explain, and query routes.
+// scroll/async-allocating, mutating (_flush / _refresh), or unsafe ?source= segments;
+// PUT, DELETE, and PATCH are blocked; POST is allowed only for known read-only search,
+// explain, and query routes.
 func IsReadOnlyRequest(method, rawPath string) bool {
-	if hasControlByte(rawPath) {
-		return false
-	}
-	p := strings.TrimSpace(rawPath)
-	if strings.ContainsAny(p, "#;\\") {
-		return false
-	}
-
-	pathPart := p
-	rawQuery := ""
-	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
-		pathPart = p[:qIdx]
-		rawQuery = p[qIdx+1:]
-	}
-	if !isSafeReadOnlyQuery(rawQuery) {
-		return false
-	}
-
-	segs, ok := parseAndValidateSegments(pathPart)
-	if !ok {
-		return false
-	}
-
-	m := strings.ToUpper(strings.TrimSpace(method))
-	switch m {
-	case "GET", "HEAD", "OPTIONS":
-		return isSafeGetSegments(segs)
-	case "POST":
-		return isSafePostSegments(segs)
-	default:
-		return false
-	}
+	return evaluateReadOnlyGuard(method, rawPath, nil, false) == nil
 }
 
 func hasControlByte(s string) bool {
@@ -128,28 +98,51 @@ func hasControlByte(s string) bool {
 	return false
 }
 
-func isSafeReadOnlyQuery(rawQuery string) bool {
+func parseReadOnlyQuery(rawQuery string) ([]string, bool) {
 	if rawQuery == "" {
-		return true
+		return nil, true
 	}
+	_, parseErr := url.ParseQuery(rawQuery)
+	var sourceVals []string
 	for _, part := range strings.Split(rawQuery, "&") {
 		if part == "" {
 			continue
 		}
 		keyRaw := part
+		valRaw := ""
+		hasEq := false
 		if eq := strings.IndexByte(part, '='); eq >= 0 {
 			keyRaw = part[:eq]
+			valRaw = part[eq+1:]
+			hasEq = true
 		}
 		key, err := url.QueryUnescape(keyRaw)
 		if err != nil {
-			return false
+			return nil, false
 		}
-		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "scroll", "_method", "sql", "keep_alive":
-			return false
+		lk := strings.ToLower(strings.TrimSpace(key))
+		switch lk {
+		case "scroll", "_method", "sql", "keep_alive", "keep_on_completion", "wait_for_completion_timeout":
+			return nil, false
+		case "source":
+			if parseErr != nil {
+				return nil, false
+			}
+			if hasEq {
+				val, verr := url.QueryUnescape(valRaw)
+				if verr != nil {
+					return nil, false
+				}
+				if strings.TrimSpace(val) != "" {
+					sourceVals = append(sourceVals, val)
+				}
+			}
 		}
 	}
-	return true
+	if parseErr != nil && strings.Contains(strings.ToLower(rawQuery), "source") {
+		return nil, false
+	}
+	return sourceVals, true
 }
 
 func parseAndValidateSegments(pathPart string) ([]string, bool) {
@@ -276,35 +269,88 @@ func isSafePostSegments(segs []string) bool {
 // CheckWriteGuard returns a CodedError (exit code 5) if a mutating request is
 // attempted while allowWrite is false.
 func CheckWriteGuard(method, rawPath string, allowWrite bool) error {
-	if allowWrite || IsReadOnlyRequest(method, rawPath) {
-		return nil
-	}
-	m := redact.SanitizeInline(strings.ToUpper(strings.TrimSpace(method)))
-	safePath := redact.SanitizeInline(redact.URL(rawPath))
-	return exitcode.New(
-		exitcode.BadRequest,
-		fmt.Sprintf("read-only mode blocked %s %s (pass --allow-write to allow mutations)", m, safePath),
-		nil,
-	)
-}
-
-// CheckWriteGuardWithBody enforces CheckWriteGuard and additionally rejects
-// non-empty bodies on GET/HEAD/OPTIONS, async-search persistence keys on POST /_query,
-// and mutating SQL statements on SQL execution endpoints when allowWrite is false.
-func CheckWriteGuardWithBody(method, rawPath string, body []byte, allowWrite bool) error {
-	if err := CheckWriteGuard(method, rawPath, allowWrite); err != nil {
-		return err
-	}
 	if allowWrite {
 		return nil
 	}
+	return evaluateReadOnlyGuard(method, rawPath, nil, false)
+}
+
+// CheckWriteGuardWithBody enforces CheckWriteGuard and additionally rejects
+// non-empty bodies on GET/HEAD/OPTIONS, unsafe ?source= query payloads,
+// async-search persistence keys, mutating SQL statements, and invalid PPL
+// bodies when allowWrite is false.
+func CheckWriteGuardWithBody(method, rawPath string, body []byte, allowWrite bool) error {
+	if allowWrite {
+		return nil
+	}
+	return evaluateReadOnlyGuard(method, rawPath, body, true)
+}
+
+type bodyCheckStatus int
+
+const (
+	bodyCheckOK bodyCheckStatus = iota
+	bodyCheckMalformedJSON
+	bodyCheckBlockedAsync
+	bodyCheckBlockedSQL
+	bodyCheckBlockedPPL
+)
+
+func evaluateReadOnlyGuard(method, rawPath string, body []byte, checkBody bool) error {
+	blockedErr := func() error {
+		safeM := redact.SanitizeInline(strings.ToUpper(strings.TrimSpace(method)))
+		safePath := redact.SanitizeInline(redact.URL(rawPath))
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("read-only mode blocked %s %s (pass --allow-write to allow mutations)", safeM, safePath),
+			nil,
+		)
+	}
+
+	if hasControlByte(rawPath) {
+		return blockedErr()
+	}
+	p := strings.TrimSpace(rawPath)
+	if strings.ContainsAny(p, "#;\\") {
+		return blockedErr()
+	}
+
+	pathPart := p
+	rawQuery := ""
+	if qIdx := strings.IndexByte(p, '?'); qIdx >= 0 {
+		pathPart = p[:qIdx]
+		rawQuery = p[qIdx+1:]
+	}
+	sourceVals, queryOK := parseReadOnlyQuery(rawQuery)
+	if !queryOK {
+		return blockedErr()
+	}
+
+	segs, ok := parseAndValidateSegments(pathPart)
+	if !ok {
+		return blockedErr()
+	}
 
 	m := strings.ToUpper(strings.TrimSpace(method))
+	safeM := redact.SanitizeInline(m)
+	safePath := redact.SanitizeInline(redact.URL(rawPath))
+
 	switch m {
 	case "GET", "HEAD", "OPTIONS":
-		if len(bytes.TrimSpace(body)) > 0 {
-			safeM := redact.SanitizeInline(m)
-			safePath := redact.SanitizeInline(redact.URL(rawPath))
+		if !isSafeGetSegments(segs) {
+			return blockedErr()
+		}
+		if len(sourceVals) > 0 {
+			if m != "GET" || !isSafeGetSourceSegments(segs) {
+				return blockedErr()
+			}
+			for _, src := range sourceVals {
+				if st := validateEndpointPayload(segs, []byte(src), true); st != bodyCheckOK {
+					return formatBodyCheckError(st, safeM, safePath)
+				}
+			}
+		}
+		if checkBody && len(bytes.TrimSpace(body)) > 0 {
 			return exitcode.New(
 				exitcode.BadRequest,
 				fmt.Sprintf("read-only mode blocked non-empty request body on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
@@ -313,39 +359,84 @@ func CheckWriteGuardWithBody(method, rawPath string, body []byte, allowWrite boo
 		}
 		return nil
 	case "POST":
+		if !isSafePostSegments(segs) {
+			return blockedErr()
+		}
+		for _, src := range sourceVals {
+			if st := validateEndpointPayload(segs, []byte(src), true); st != bodyCheckOK {
+				return formatBodyCheckError(st, safeM, safePath)
+			}
+		}
+		if checkBody && (len(bytes.TrimSpace(body)) > 0 || len(sourceVals) == 0) {
+			if st := validateEndpointPayload(segs, body, false); st != bodyCheckOK {
+				return formatBodyCheckError(st, safeM, safePath)
+			}
+		}
+		return nil
+	default:
+		return blockedErr()
+	}
+}
+
+func formatBodyCheckError(st bodyCheckStatus, safeM, safePath string) error {
+	switch st {
+	case bodyCheckMalformedJSON:
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("invalid JSON request body on %s %s", safeM, safePath),
+			nil,
+		)
+	case bodyCheckBlockedAsync:
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("read-only mode blocked async persistence parameters on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
+			nil,
+		)
+	case bodyCheckBlockedSQL:
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("read-only mode blocked mutating SQL query on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
+			nil,
+		)
+	case bodyCheckBlockedPPL:
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("read-only mode blocked invalid PPL query on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
+			nil,
+		)
 	default:
 		return nil
 	}
+}
 
-	segs, ok := parsePathOnlySegments(rawPath)
-	if !ok {
-		return nil
-	}
+func validateEndpointPayload(segs []string, body []byte, fromSourceQuery bool) bodyCheckStatus {
 	if len(segs) == 1 && segs[0] == "_query" {
-		if !isSafeReadOnlyESQLQueryBody(body) {
-			safeM := redact.SanitizeInline(m)
-			safePath := redact.SanitizeInline(redact.URL(rawPath))
-			return exitcode.New(
-				exitcode.BadRequest,
-				fmt.Sprintf("read-only mode blocked async persistence parameters on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
-				nil,
-			)
-		}
-		return nil
+		return validateESQLBody(body)
 	}
-	if !isSQLExecSegments(segs) {
-		return nil
+	if isSQLExecSegments(segs) {
+		return validateSQLBody(body)
 	}
-	if isSafeReadOnlySQLBody(body) {
-		return nil
+	if isPPLExecSegments(segs) {
+		return validatePPLBody(body)
 	}
-	safeM := redact.SanitizeInline(m)
-	safePath := redact.SanitizeInline(redact.URL(rawPath))
-	return exitcode.New(
-		exitcode.BadRequest,
-		fmt.Sprintf("read-only mode blocked mutating SQL query on %s %s (pass --allow-write to allow mutations)", safeM, safePath),
-		nil,
-	)
+	if fromSourceQuery {
+		return validateGenericSourceBody(body)
+	}
+	return bodyCheckOK
+}
+
+func isResolveIndexSegments(segs []string) bool {
+	if len(segs) == 2 {
+		return segs[0] == "_resolve" && segs[1] == "index"
+	}
+	if len(segs) == 3 {
+		return segs[0] == "_resolve" && segs[1] == "index" && segs[2] != ""
+	}
+	return false
+}
+
+func isSafeGetSourceSegments(segs []string) bool {
+	return isSafeGetSegments(segs) && (isSafePostSegments(segs) || isResolveIndexSegments(segs))
 }
 
 func parsePathOnlySegments(rawPath string) ([]string, bool) {
@@ -368,63 +459,94 @@ func isSQLExecSegments(segs []string) bool {
 	}
 }
 
-func isSafeReadOnlyESQLQueryBody(body []byte) bool {
+func isPPLExecSegments(segs []string) bool {
+	switch len(segs) {
+	case 1:
+		return segs[0] == "_ppl"
+	case 2:
+		two := segs[0] + "/" + segs[1]
+		return two == "_plugins/_ppl" || two == "_opendistro/_ppl"
+	default:
+		return false
+	}
+}
+
+func isAsyncPersistenceKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "keep_on_completion", "wait_for_completion_timeout", "keep_alive":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateESQLBody(body []byte) bodyCheckStatus {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return true
+		return bodyCheckOK
+	}
+	if !json.Valid(trimmed) {
+		return bodyCheckMalformedJSON
 	}
 	if trimmed[0] != '{' {
-		return false
+		return bodyCheckMalformedJSON
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	tok, err := dec.Token()
 	if err != nil {
-		return false
+		return bodyCheckMalformedJSON
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return false
+		return bodyCheckMalformedJSON
 	}
 	for dec.More() {
 		kTok, kerr := dec.Token()
 		if kerr != nil {
-			return false
+			return bodyCheckMalformedJSON
 		}
 		key, ok := kTok.(string)
 		if !ok {
-			return false
+			return bodyCheckMalformedJSON
 		}
 		var rawVal json.RawMessage
 		if verr := dec.Decode(&rawVal); verr != nil {
-			return false
+			return bodyCheckMalformedJSON
 		}
-		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "keep_on_completion", "wait_for_completion_timeout", "keep_alive":
-			return false
+		if isAsyncPersistenceKey(key) {
+			return bodyCheckBlockedAsync
 		}
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return false
+		return bodyCheckMalformedJSON
 	}
 	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return false
+		return bodyCheckMalformedJSON
 	}
-	_, err = dec.Token()
-	return err == io.EOF
+	if _, err := dec.Token(); err != io.EOF {
+		return bodyCheckMalformedJSON
+	}
+	return bodyCheckOK
 }
 
-func isSafeReadOnlySQLBody(body []byte) bool {
+func validateSQLBody(body []byte) bodyCheckStatus {
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return false
+	if len(trimmed) == 0 {
+		return bodyCheckBlockedSQL
+	}
+	if !json.Valid(trimmed) {
+		return bodyCheckMalformedJSON
+	}
+	if trimmed[0] != '{' {
+		return bodyCheckMalformedJSON
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	tok, err := dec.Token()
 	if err != nil {
-		return false
+		return bodyCheckMalformedJSON
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return false
+		return bodyCheckMalformedJSON
 	}
 
 	queryKeys := 0
@@ -432,25 +554,28 @@ func isSafeReadOnlySQLBody(body []byte) bool {
 	for dec.More() {
 		kTok, kerr := dec.Token()
 		if kerr != nil {
-			return false
+			return bodyCheckMalformedJSON
 		}
 		key, ok := kTok.(string)
 		if !ok {
-			return false
+			return bodyCheckMalformedJSON
 		}
 		var rawVal json.RawMessage
 		if verr := dec.Decode(&rawVal); verr != nil {
-			return false
+			return bodyCheckMalformedJSON
+		}
+		if isAsyncPersistenceKey(key) {
+			return bodyCheckBlockedAsync
 		}
 		switch {
 		case strings.EqualFold(key, "query"):
 			queryKeys++
 			if queryKeys > 1 {
-				return false
+				return bodyCheckBlockedSQL
 			}
 			var q string
 			if uerr := json.Unmarshal(rawVal, &q); uerr != nil || !isReadOnlySQLQuery(q) {
-				return false
+				return bodyCheckBlockedSQL
 			}
 		case strings.EqualFold(key, "cursor"):
 			var cur string
@@ -462,15 +587,144 @@ func isSafeReadOnlySQLBody(body []byte) bool {
 
 	endTok, err := dec.Token()
 	if err != nil {
-		return false
+		return bodyCheckMalformedJSON
 	}
 	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return false
+		return bodyCheckMalformedJSON
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return false
+		return bodyCheckMalformedJSON
 	}
-	return queryKeys == 1 || (queryKeys == 0 && hasCursor)
+	if queryKeys == 1 || (queryKeys == 0 && hasCursor) {
+		return bodyCheckOK
+	}
+	return bodyCheckBlockedSQL
+}
+
+func validatePPLBody(body []byte) bodyCheckStatus {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return bodyCheckBlockedPPL
+	}
+	if !json.Valid(trimmed) {
+		return bodyCheckMalformedJSON
+	}
+	if trimmed[0] != '{' {
+		return bodyCheckMalformedJSON
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return bodyCheckMalformedJSON
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return bodyCheckMalformedJSON
+	}
+
+	queryKeys := 0
+	for dec.More() {
+		kTok, kerr := dec.Token()
+		if kerr != nil {
+			return bodyCheckMalformedJSON
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return bodyCheckMalformedJSON
+		}
+		var rawVal json.RawMessage
+		if verr := dec.Decode(&rawVal); verr != nil {
+			return bodyCheckMalformedJSON
+		}
+		if isAsyncPersistenceKey(key) {
+			return bodyCheckBlockedAsync
+		}
+		if strings.EqualFold(key, "query") {
+			queryKeys++
+			if queryKeys > 1 {
+				return bodyCheckBlockedPPL
+			}
+			var q string
+			if uerr := json.Unmarshal(rawVal, &q); uerr != nil || strings.TrimSpace(q) == "" {
+				return bodyCheckBlockedPPL
+			}
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return bodyCheckMalformedJSON
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return bodyCheckMalformedJSON
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return bodyCheckMalformedJSON
+	}
+	if queryKeys == 1 {
+		return bodyCheckOK
+	}
+	return bodyCheckBlockedPPL
+}
+
+func validateGenericSourceBody(body []byte) bodyCheckStatus {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return bodyCheckOK
+	}
+	if json.Valid(trimmed) {
+		if trimmed[0] == '{' {
+			return checkJSONObjectNoAsyncOrScroll(trimmed)
+		}
+		return bodyCheckOK
+	}
+	if bytes.ContainsRune(trimmed, '\n') {
+		for _, line := range bytes.Split(trimmed, []byte{'\n'}) {
+			lt := bytes.TrimSpace(line)
+			if len(lt) == 0 {
+				continue
+			}
+			if !json.Valid(lt) {
+				return bodyCheckMalformedJSON
+			}
+			if lt[0] == '{' {
+				if st := checkJSONObjectNoAsyncOrScroll(lt); st != bodyCheckOK {
+					return st
+				}
+			}
+		}
+		return bodyCheckOK
+	}
+	return bodyCheckMalformedJSON
+}
+
+func checkJSONObjectNoAsyncOrScroll(obj []byte) bodyCheckStatus {
+	dec := json.NewDecoder(bytes.NewReader(obj))
+	tok, err := dec.Token()
+	if err != nil {
+		return bodyCheckMalformedJSON
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return bodyCheckOK
+	}
+	for dec.More() {
+		kTok, kerr := dec.Token()
+		if kerr != nil {
+			return bodyCheckMalformedJSON
+		}
+		key, ok := kTok.(string)
+		if !ok {
+			return bodyCheckMalformedJSON
+		}
+		var rawVal json.RawMessage
+		if verr := dec.Decode(&rawVal); verr != nil {
+			return bodyCheckMalformedJSON
+		}
+		lk := strings.ToLower(strings.TrimSpace(key))
+		if isAsyncPersistenceKey(lk) || lk == "scroll" {
+			return bodyCheckBlockedAsync
+		}
+	}
+	return bodyCheckOK
 }
 
 var forbiddenSQLKeywords = map[string]bool{
@@ -503,7 +757,13 @@ func isReadOnlySQLQuery(sql string) bool {
 	default:
 		return false
 	}
-	return isSingleReadOnlySQLStatement(sql, end)
+	if !isSingleReadOnlySQLStatement(sql, end, false) {
+		return false
+	}
+	if strings.ContainsRune(sql[end:], '\\') && !isSingleReadOnlySQLStatement(sql, end, true) {
+		return false
+	}
+	return true
 }
 
 func skipSQLTrivia(s string, i int, allowOpenParen bool) (int, bool) {
@@ -537,7 +797,7 @@ func skipSQLTrivia(s string, i int, allowOpenParen bool) (int, bool) {
 	return i, true
 }
 
-func isSingleReadOnlySQLStatement(s string, i int) bool {
+func isSingleReadOnlySQLStatement(s string, i int, backslashEscapes bool) bool {
 	for i < len(s) {
 		next, ok := skipSQLTrivia(s, i, false)
 		if !ok {
@@ -549,7 +809,7 @@ func isSingleReadOnlySQLStatement(s string, i int) bool {
 		}
 		switch s[i] {
 		case '\'', '"', '`':
-			endQuote, qok := skipSQLQuoted(s, i)
+			endQuote, qok := skipSQLQuoted(s, i, backslashEscapes)
 			if !qok {
 				return false
 			}
@@ -583,11 +843,11 @@ func isSingleReadOnlySQLStatement(s string, i int) bool {
 	return true
 }
 
-func skipSQLQuoted(s string, start int) (int, bool) {
+func skipSQLQuoted(s string, start int, backslashEscapes bool) (int, bool) {
 	quote := s[start]
 	i := start + 1
 	for i < len(s) {
-		if s[i] == '\\' && quote != '`' {
+		if backslashEscapes && s[i] == '\\' && quote != '`' {
 			if i+1 >= len(s) {
 				return 0, false
 			}

@@ -102,6 +102,52 @@
     try {
         $ArchivePath = Join-Path $TempDir $ArchiveName
         $ChecksumsPath = Join-Path $TempDir "checksums.txt"
+        $assetUrls = $null
+        $downloadAsset = {
+            param([string]$AssetUrl, [string]$OutFile)
+            $aReq = [System.Net.HttpWebRequest]::Create($AssetUrl)
+            $aReq.AllowAutoRedirect = $false
+            $aReq.UserAgent = "es9s-installer"
+            $aReq.Accept = "application/octet-stream"
+            $aReq.Headers["Authorization"] = "Bearer $AuthToken"
+            $aResp = $null
+            try {
+                $aResp = $aReq.GetResponse()
+            } catch [System.Net.WebException] {
+                $errResp = $_.Exception.Response
+                if ($errResp -and [int]$errResp.StatusCode -ge 300 -and [int]$errResp.StatusCode -lt 400) {
+                    $aResp = $errResp
+                } else {
+                    throw
+                }
+            }
+            $redirectUrl = $null
+            try {
+                $code = [int]$aResp.StatusCode
+                if ($code -ge 300 -and $code -lt 400 -and $aResp.Headers["Location"]) {
+                    $locHeader = $aResp.Headers["Location"]
+                    $redirectUri = $null
+                    if ([System.Uri]::TryCreate([System.Uri]$AssetUrl, $locHeader, [ref]$redirectUri)) {
+                        $redirectUrl = $redirectUri.AbsoluteUri
+                    } else {
+                        $redirectUrl = $locHeader
+                    }
+                } else {
+                    $inStream = $aResp.GetResponseStream()
+                    $outStream = [System.IO.File]::Create($OutFile)
+                    try {
+                        $inStream.CopyTo($outStream)
+                    } finally {
+                        $outStream.Dispose()
+                    }
+                }
+            } finally {
+                $aResp.Close()
+            }
+            if ($redirectUrl) {
+                Invoke-WebRequest -Uri $redirectUrl -OutFile $OutFile -UseBasicParsing
+            }
+        }
 
         Write-Host "Downloading es9s $Tag (windows/$Arch)..."
         $downloaded = $false
@@ -143,54 +189,57 @@
                 throw "Release asset 'checksums.txt' not found in $Repo release $Tag."
             }
 
-            $downloadAsset = {
-                param([string]$AssetUrl, [string]$OutFile)
-                $aReq = [System.Net.HttpWebRequest]::Create($AssetUrl)
-                $aReq.AllowAutoRedirect = $false
-                $aReq.UserAgent = "es9s-installer"
-                $aReq.Accept = "application/octet-stream"
-                $aReq.Headers["Authorization"] = "Bearer $AuthToken"
-                $aResp = $null
-                try {
-                    $aResp = $aReq.GetResponse()
-                } catch [System.Net.WebException] {
-                    $errResp = $_.Exception.Response
-                    if ($errResp -and [int]$errResp.StatusCode -ge 300 -and [int]$errResp.StatusCode -lt 400) {
-                        $aResp = $errResp
-                    } else {
-                        throw
-                    }
-                }
-                $redirectUrl = $null
-                try {
-                    $code = [int]$aResp.StatusCode
-                    if ($code -ge 300 -and $code -lt 400 -and $aResp.Headers["Location"]) {
-                        $locHeader = $aResp.Headers["Location"]
-                        $redirectUri = $null
-                        if ([System.Uri]::TryCreate([System.Uri]$AssetUrl, $locHeader, [ref]$redirectUri)) {
-                            $redirectUrl = $redirectUri.AbsoluteUri
-                        } else {
-                            $redirectUrl = $locHeader
-                        }
-                    } else {
-                        $inStream = $aResp.GetResponseStream()
-                        $outStream = [System.IO.File]::Create($OutFile)
-                        try {
-                            $inStream.CopyTo($outStream)
-                        } finally {
-                            $outStream.Dispose()
-                        }
-                    }
-                } finally {
-                    $aResp.Close()
-                }
-                if ($redirectUrl) {
-                    Invoke-WebRequest -Uri $redirectUrl -OutFile $OutFile -UseBasicParsing
-                }
-            }
-
             & $downloadAsset $assetUrls[$ArchiveName] $ArchivePath
             & $downloadAsset $assetUrls["checksums.txt"] $ChecksumsPath
+        }
+
+        if (Get-Command cosign -ErrorAction SilentlyContinue) {
+            $BundleName = "checksums.txt.sigstore.json"
+            $BundlePath = Join-Path $TempDir $BundleName
+            $bundleFetched = $false
+            try {
+                Invoke-WebRequest -Uri "$DownloadBaseUrl/$BundleName" -OutFile $BundlePath -UseBasicParsing
+                $bundleFetched = $true
+            } catch {
+                if ($AuthToken) {
+                    if ($null -eq $assetUrls) {
+                        $apiHeaders = @{
+                            "User-Agent"    = "es9s-installer"
+                            "Accept"        = "application/vnd.github+json"
+                            "Authorization" = "Bearer $AuthToken"
+                        }
+                        try {
+                            $relInfo = Invoke-RestMethod -Uri "$ApiBaseUrl/repos/$Repo/releases/tags/v$Version" -Headers $apiHeaders
+                            $assetUrls = @{}
+                            if ($relInfo -and $relInfo.assets) {
+                                foreach ($asset in $relInfo.assets) {
+                                    if ($asset.name -and $asset.url) {
+                                        $assetUrls[[string]$asset.name] = [string]$asset.url
+                                    }
+                                }
+                            }
+                        } catch {
+                        }
+                    }
+                    if ($assetUrls -and $assetUrls.ContainsKey($BundleName)) {
+                        & $downloadAsset $assetUrls[$BundleName] $BundlePath
+                        $bundleFetched = $true
+                    }
+                }
+            }
+            if ($bundleFetched) {
+                Write-Host "Verifying checksums.txt signature with cosign..."
+                & cosign verify-blob `
+                    --bundle $BundlePath `
+                    --certificate-identity-regexp '^https://github\.com/GBerghoff/es9s/\.github/workflows/release\.yml@refs/tags/v.*$' `
+                    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' `
+                    $ChecksumsPath | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Cosign signature verification failed for checksums.txt."
+                }
+            } else {
+                Write-Host "Note: $BundleName not found; skipping Cosign signature verification."
+            }
         }
 
         $Expected = $null

@@ -952,3 +952,111 @@ func TestUXPolishRenderers(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamingVectorCompactionEdgeCases(t *testing.T) {
+	vec32 := make([]string, 32)
+	for i := range vec32 {
+		vec32[i] = fmt.Sprintf("%d", i)
+	}
+	vec33 := make([]string, 33)
+	for i := range vec33 {
+		vec33[i] = fmt.Sprintf("-1.%03de+2", i)
+	}
+	mixed35 := make([]string, 35)
+	for i := range mixed35 {
+		mixed35[i] = fmt.Sprintf("%d", i)
+	}
+	mixed35[34] = `"tail"`
+
+	raw := []byte(`{
+		"exact_32": [` + strings.Join(vec32, ",") + `],
+		"compact_33": [` + strings.Join(vec33, ",") + `],
+		"mixed_35": [` + strings.Join(mixed35, ",") + `],
+		"nested_vecs": [[` + strings.Join(vec33, ",") + `], []],
+		"empty_obj": {},
+		"flags": [true, false, null],
+		"bidi": "safe\u202e` + "\x7f" + `"
+	}`)
+
+	pretty := CompactJSONBytes(raw)
+	if !json.Valid(pretty) {
+		t.Fatalf("CompactJSONBytes emitted invalid JSON:\n%s", string(pretty))
+	}
+	s := string(pretty)
+	if !strings.Contains(s, `"[<numeric_array len=33>]"`) {
+		t.Fatalf("expected 33-element numeric array compacted:\n%s", s)
+	}
+	if !strings.Contains(s, `"tail"`) || strings.Contains(s, `len=35`) {
+		t.Fatalf("expected mixed 35-element array preserved intact:\n%s", s)
+	}
+	if strings.Contains(s, `len=32`) {
+		t.Fatalf("expected 32-element numeric array preserved intact:\n%s", s)
+	}
+	if strings.ContainsRune(s, '\x7f') {
+		t.Fatalf("expected DEL control character escaped:\n%q", s)
+	}
+
+	minified := CompactJSONBytesMinified(raw)
+	if !json.Valid(minified) || strings.Contains(string(minified), "\n") || !strings.Contains(string(minified), `"[<numeric_array len=33>]"`) {
+		t.Fatalf("unexpected minified streaming output:\n%s", string(minified))
+	}
+
+	// Trailing garbage or broken syntax inside long array must fall back to raw unchanged.
+	for _, invalid := range [][]byte{
+		[]byte(`{"v":[` + strings.Join(vec33, ",") + `]} trailing`),
+		[]byte(`{"v":[` + strings.Join(vec33, ",") + `, 1.2.3]}`),
+		[]byte(`{"v":[` + strings.Join(vec33, ",") + `, 01]}`),
+	} {
+		if got := CompactJSONBytes(invalid); !bytes.Equal(got, invalid) {
+			t.Fatalf("expected invalid JSON fallback to raw, got %q", string(got))
+		}
+	}
+
+	// Verify NO_COLOR DoctorText / DoctorShort contain zero Unicode status glyphs.
+	plain := ui.NewStyles(false)
+	for _, status := range []string{"green", "yellow", "red"} {
+		rep := &doctor.Report{ClusterName: "es", Flavor: client.FlavorElasticsearch, Version: "8.17.0", Status: status}
+		if strings.ContainsAny(DoctorText(rep, plain), "●▲✖✓") {
+			t.Fatalf("NO_COLOR DoctorText(%s) leaked Unicode status glyph", status)
+		}
+		if strings.ContainsAny(DoctorShort(rep, plain), "●▲✖✓") {
+			t.Fatalf("NO_COLOR DoctorShort(%s) leaked Unicode status glyph", status)
+		}
+	}
+}
+
+func buildMultiMBVectorSearchPayload(numHits, dims int) []byte {
+	var b bytes.Buffer
+	b.Grow(numHits * dims * 9)
+	b.WriteString(`{"took":12,"hits":{"total":{"value":`)
+	fmt.Fprintf(&b, "%d", numHits)
+	b.WriteString(`,"relation":"eq"},"hits":[`)
+	for h := 0; h < numHits; h++ {
+		if h > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"_index":"rag-docs","_id":"doc-%04d","_score":9.875,"_source":{"title":"doc %d","embedding":[`, h, h)
+		for d := 0; d < dims; d++ {
+			if d > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString("0.123456")
+		}
+		b.WriteString(`]}}`)
+	}
+	b.WriteString(`]}}`)
+	return b.Bytes()
+}
+
+func BenchmarkCompactJSONBytesMultiMBVectors(b *testing.B) {
+	payload := buildMultiMBVectorSearchPayload(150, 1536) // ~2.1 MiB vector JSON
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out := CompactJSONBytes(payload)
+		if len(out) == 0 {
+			b.Fatal("empty compacted output")
+		}
+	}
+}

@@ -254,6 +254,7 @@ func runTabularQuery(cmd *cobra.Command, rt *cliRuntime, dialect, targetIdx, raw
 func executePPLQuery(ctx context.Context, c *client.Client, reqBody []byte) ([]byte, error) {
 	var firstErr error
 	var specific404Err error
+	allMissing := len(pplEndpoints) > 0
 	for _, ep := range pplEndpoints {
 		status, respBytes, err := c.Do(ctx, "POST", ep, reqBody)
 		if err == nil {
@@ -263,6 +264,9 @@ func executePPLQuery(ctx context.Context, c *client.Client, reqBody []byte) ([]b
 			firstErr = err
 		}
 		missing := isPPLHandlerMissing(status, respBytes, ep)
+		if !missing {
+			allMissing = false
+		}
 		if !missing && status != http.StatusNotFound {
 			return nil, err
 		}
@@ -273,12 +277,27 @@ func executePPLQuery(ctx context.Context, c *client.Client, reqBody []byte) ([]b
 	if specific404Err != nil {
 		return nil, specific404Err
 	}
+	if allMissing && firstErr != nil {
+		return nil, appendPPLOpenSearchHint(firstErr)
+	}
 	return nil, firstErr
+}
+
+const pplOpenSearchHint = `(hint: PPL requires OpenSearch; on Elasticsearch 8.11+, use --esql "FROM <index> | LIMIT 10")`
+
+func appendPPLOpenSearchHint(err error) error {
+	if err == nil || strings.Contains(err.Error(), pplOpenSearchHint) {
+		return err
+	}
+	return exitcode.New(exitcode.CodeOf(err), err.Error()+" "+pplOpenSearchHint, nil)
 }
 
 func isPPLHandlerMissing(status int, body []byte, endpoint string) bool {
 	if status != http.StatusNotFound && status != http.StatusBadRequest && status != http.StatusMethodNotAllowed {
 		return false
+	}
+	if status == http.StatusMethodNotAllowed {
+		return true
 	}
 	lower := strings.ToLower(string(body))
 	for _, marker := range []string{

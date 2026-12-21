@@ -70,16 +70,17 @@ jobs:
         run: |
           go mod tidy -diff
           sh -n install.sh
+          shellcheck install.sh
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: latest
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-      - name: Validate GoReleaser config
+      - name: Validate GoReleaser build
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           version: "~> v2"
-          args: check
+          args: build --snapshot --clean
 
   live-clusters:
     runs-on: ubuntu-latest

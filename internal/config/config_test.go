@@ -872,3 +872,113 @@ func TestMaskAmbientClusterEnv(t *testing.T) {
 		t.Fatalf("ambient env leaked into masked Resolve: %+v", res)
 	}
 }
+
+func TestValidateHeaderBlocksMethodAndURLOverrideHeaders(t *testing.T) {
+	blocked := []string{
+		"X-HTTP-Method-Override: DELETE",
+		"x-http-method-override: PUT",
+		"X-HTTP-Method: DELETE",
+		"X-Method-Override: POST",
+		"X-Original-URL: /_all",
+		"X-Rewrite-URL: /_cluster/settings",
+		"X-Url-Override: /admin",
+	}
+	for _, hdr := range blocked {
+		if _, err := Resolve(nil, nil, Overrides{Headers: []string{hdr}}); exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected BadRequest for override header %q via CLI flag, got %v", hdr, err)
+		}
+	}
+
+	for _, name := range []string{
+		"X-HTTP-Method-Override",
+		"x-http-method",
+		"X-Method-Override",
+		"x-original-url",
+		"X-Rewrite-URL",
+		"X-Url-Override",
+	} {
+		file := &File{
+			Profiles: map[string]Profile{
+				"bad": {
+					URL:     "https://es.local:9200",
+					Headers: map[string]string{name: "DELETE"},
+				},
+			},
+		}
+		if _, err := Resolve(file, nil, Overrides{Profile: "bad"}); exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected BadRequest for profile header %q, got %v", name, err)
+		}
+	}
+}
+
+func TestCrossOriginAmbientEnvIsolation(t *testing.T) {
+	envMap := map[string]string{
+		"ES_URL":      "https://cluster-a.internal:9200",
+		"ES_API_KEY":  "key-for-cluster-a",
+		"ES_USER":     "user-a",
+		"ES_PASSWORD": "pass-a",
+		"ES_INSECURE": "true",
+		"ES_CACERT":   "/etc/cluster-a/ca.pem",
+	}
+	envFn := func(k string) string { return envMap[k] }
+
+	// Targeting a different origin via --url strips ambient ES_* auth and TLS settings.
+	cross, err := Resolve(nil, envFn, Overrides{URL: "https://cluster-b.internal:9200"})
+	if err != nil {
+		t.Fatalf("cross-origin Resolve failed: %v", err)
+	}
+	if cross.URL != "https://cluster-b.internal:9200" {
+		t.Fatalf("URL = %q, want https://cluster-b.internal:9200", cross.URL)
+	}
+	if cross.APIKey != "" || cross.User != "" || cross.Password != "" || cross.Bearer != "" || cross.Insecure || cross.CACert != "" {
+		t.Fatalf("ambient env creds/TLS leaked across origins: %+v", cross)
+	}
+
+	// Same origin (including default port normalization) keeps ambient env creds and TLS settings.
+	samePortEnv := map[string]string{
+		"OPENSEARCH_URL":      "https://os-a.internal:443",
+		"OPENSEARCH_USER":     "admin",
+		"OPENSEARCH_PASSWORD": "os-secret-password",
+		"OPENSEARCH_INSECURE": "true",
+	}
+	same, err := Resolve(nil, func(k string) string { return samePortEnv[k] }, Overrides{URL: "https://os-a.internal"})
+	if err != nil {
+		t.Fatalf("same-origin Resolve failed: %v", err)
+	}
+	if same.User != "admin" || same.Password != "os-secret-password" || !same.Insecure {
+		t.Fatalf("expected same-origin ambient env to apply, got %+v", same)
+	}
+
+	// Different origin from OPENSEARCH_URL isolates OPENSEARCH_* creds and insecure flag.
+	crossOS, err := Resolve(nil, func(k string) string { return samePortEnv[k] }, Overrides{URL: "https://os-b.internal:9200"})
+	if err != nil {
+		t.Fatalf("cross-origin OpenSearch Resolve failed: %v", err)
+	}
+	if crossOS.User != "" || crossOS.Password != "" || crossOS.Insecure {
+		t.Fatalf("ambient OPENSEARCH_* env leaked across origins: %+v", crossOS)
+	}
+
+	// When ES_URL is not exported, ambient ES_API_KEY still applies with --url.
+	keyOnlyEnv := func(k string) string {
+		if k == "ES_API_KEY" {
+			return "shared-ci-key"
+		}
+		return ""
+	}
+	withKeyOnly, err := Resolve(nil, keyOnlyEnv, Overrides{URL: "https://ci-target.internal:9200"})
+	if err != nil || withKeyOnly.APIKey != "shared-ci-key" {
+		t.Fatalf("expected ES_API_KEY to apply when ES_URL is unset, got=%+v err=%v", withKeyOnly, err)
+	}
+
+	// Explicit CLI flags still apply when ambient env is isolated across origins.
+	crossWithFlag, err := Resolve(nil, envFn, Overrides{
+		URL:         "https://cluster-b.internal:9200",
+		APIKey:      "explicit-b-key",
+		APIKeySet:   true,
+		Insecure:    true,
+		InsecureSet: true,
+	})
+	if err != nil || crossWithFlag.APIKey != "explicit-b-key" || !crossWithFlag.Insecure {
+		t.Fatalf("expected explicit CLI flags to apply on cross-origin target, got=%+v err=%v", crossWithFlag, err)
+	}
+}

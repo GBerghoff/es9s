@@ -11,14 +11,14 @@ Read-only-by-default CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Mutatin
 ## Usage Notes
 
 - **Target cluster:** Pass `-P <profile>`, `--url <url>`, or set `ES9S_URL`. Connection flags (`--cloud-id`, `-u`/`-p`, `--api-key`, `--bearer`, `--aws-sigv4`, `--cacert`, `-k`) override profile defaults.
-- **Output modes:** Stdout defaults to pretty JSON when piped. Pass `--text` or `--short` (`-s`) when reading output directly to avoid verbose JSON framing; pass `-c` (`--compact`) for single-line JSON (and `>32`-element float vector compaction in `req`).
+- **Output modes:** Stdout defaults to pretty JSON when piped. Pass `--text` or `--short` (`-s`) when reading output directly to avoid verbose JSON framing; pass `-c` (`--compact`) for single-line JSON. Long `>32`-element numeric vectors are collapsed by default across `inspect`, `query`, and `req` (pass `--raw` to keep full arrays).
 - **Scope index targets:** On large clusters, filter with `es9s indices <pattern>` or `es9s aliases <pattern>` first and pass specific index/alias targets to `inspect`, `query`, and `diff` rather than scanning `*`.
 
 ## Subcommands
 
 | Command | When to Use |
 |---|---|
-| `es9s doctor --text` | Cluster health, node heap/disk watermarks, unassigned shard allocation reasons, ILM/ISM errors, rollover/alias/template checks, closed indices, write blocks, and JVM circuit breakers |
+| `es9s doctor --text` | Cluster health, node heap/disk watermarks, unassigned shard allocation reasons, ILM/ISM errors, rollover/alias/template checks, closed indices, write blocks, and JVM circuit breakers (`--exit-zero` returns exit `0` on warnings/critical findings while preserving errors `3`-`5`) |
 | `es9s indices [pattern] --text` | List indices (`--unhealthy`, `--sort name\|docs\|size\|health`, `--include-system`; includes `.ds-*` user data streams) |
 | `es9s aliases [pattern] --text` | Resolve read/write aliases and `is_write_index` targets (`--write-only`) |
 | `es9s inspect <target> --text` | Index summary, aliases, root `dynamic`/`_source` options, flattened `--mappings` (analyzers, normalizers, subfields, `index=false`, vector dims), `--settings` (including `default_pipeline`), and vector-compacted `--sample N` docs (`--sample 0` skips search; `--raw` keeps full vectors) |
@@ -27,6 +27,6 @@ Read-only-by-default CLI for Elasticsearch (7/8/9) and OpenSearch (2/3). Mutatin
 | `es9s snapshots [repo] --text` | Snapshot repositories, SLM status/policies, uncovered user indices, and shard failure details (`--failed`, `--limit`) |
 | `es9s shards [index] --text` / `explain [index] --text` | Shard routing states (`--unassigned`) and pruned allocation explain deciders |
 | `es9s nodes [node] --text` / `tasks --text` | Node metrics, `--thread-pools` (`--active`), `--hot-threads`, and running cluster tasks (`--action`) |
-| `es9s req <METHOD> <PATH> [-d ...] [-c]` | Read-safe raw REST call (compact 1-line JSON when piped; `-c` also collapses `>32`-float vectors) for `/_analyze`, `/_ingest/pipeline`, `/_cluster/settings`, `/_search` aggs |
+| `es9s req <METHOD> <PATH> [-d ...] [-c] [--raw]` | Read-safe raw REST call (compacts `>32`-element numeric vectors by default; pass `--raw` for full arrays, `-c` for single-line JSON) for `/_analyze`, `/_ingest/pipeline`, `/_cluster/settings`, `/_search` aggs |
 
 Exit codes: `0` OK/green, `1` warning/yellow/drift, `2` critical/red/5xx, `3` connection/TLS, `4` auth, `5` 4xx or write blocked. Do not pass `--allow-write` without explicit user approval.

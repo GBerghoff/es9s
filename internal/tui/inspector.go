@@ -302,13 +302,14 @@ func (m Model) fetchIndexInspectorCmd(cacheKey, index string, tab InspectorTab) 
 	c := m.client
 	st := m.styles
 	gen := m.profileGen
+	parentCtx := m.activeProfileContext()
 	knownDateField := m.detectCachedDateField(index)
 
 	return func() tea.Msg {
 		if c == nil {
 			return detailResultMsg{profileGen: gen, cacheKey: cacheKey, tab: tab, targetKey: index, err: fmt.Errorf("no cluster client")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 10*time.Second))
 		defer cancel()
 
 		switch tab {
@@ -421,7 +422,7 @@ func formatMappingsInspectorLines(flat []render.FieldMapping, rawJSON string, st
 	if rawJSON != "" {
 		lines = append(lines, "", " "+st.Section.Render("RAW MAPPING JSON"))
 		if len(flat) > 1000 {
-			lines = append(lines, st.Dim.Render(" (raw mapping JSON omitted for >1,000 fields — press y j to copy full JSON)"))
+			lines = append(lines, st.Dim.Render(" (raw mapping JSON omitted for >1,000 fields - press y j to copy full JSON)"))
 		} else {
 			formatted := render.FormatJSON([]byte(rawJSON), st)
 			lines = append(lines, strings.Split(strings.TrimRight(formatted, "\n"), "\n")...)
@@ -455,6 +456,7 @@ func (m Model) fetchNodeInspectorCmd(cacheKey, nodeName string, tab InspectorTab
 	c := m.client
 	st := m.styles
 	gen := m.profileGen
+	parentCtx := m.activeProfileContext()
 	ratesSnapshot := make(map[string]PoolRate, len(m.poolRates))
 	for k, v := range m.poolRates {
 		ratesSnapshot[k] = v
@@ -464,7 +466,7 @@ func (m Model) fetchNodeInspectorCmd(cacheKey, nodeName string, tab InspectorTab
 		if c == nil {
 			return detailResultMsg{profileGen: gen, cacheKey: cacheKey, tab: tab, targetKey: nodeName, err: fmt.Errorf("no cluster client")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 15*time.Second))
 		defer cancel()
 
 		if tab == InspNodeHot {
@@ -544,6 +546,7 @@ func (m Model) fetchShardExplainInspectorCmd(cacheKey string, sh client.ShardInf
 	c := m.client
 	st := m.styles
 	gen := m.profileGen
+	parentCtx := m.activeProfileContext()
 	flavor := client.FlavorUnknown
 	if m.info != nil && m.info.Flavor != "" {
 		flavor = m.info.Flavor
@@ -557,7 +560,7 @@ func (m Model) fetchShardExplainInspectorCmd(cacheKey string, sh client.ShardInf
 		if c == nil {
 			return detailResultMsg{profileGen: gen, cacheKey: cacheKey, tab: InspShardExplain, err: fmt.Errorf("no cluster client")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 10*time.Second))
 		defer cancel()
 
 		exp, err := c.AllocationExplain(ctx, &client.ExplainRequest{
@@ -610,13 +613,14 @@ func (m Model) fetchPointDocCmd(index, docID string) tea.Cmd {
 	c := m.client
 	st := m.styles
 	gen := m.profileGen
+	parentCtx := m.activeProfileContext()
 	ck := fmt.Sprintf("%d:doc:%s:%s", gen, index, docID)
 
 	return func() tea.Msg {
 		if c == nil {
 			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, targetKey: index, err: fmt.Errorf("no cluster client")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 10*time.Second))
 		defer cancel()
 
 		cleanIdx := strings.TrimLeft(strings.TrimSpace(index), "/")
@@ -752,6 +756,7 @@ func (m Model) fetchAnalyzeCmd(index, fieldOrAnalyzer string, isAnalyzer bool, t
 	c := m.client
 	st := m.styles
 	gen := m.profileGen
+	parentCtx := m.activeProfileContext()
 	ck := fmt.Sprintf("%d:analyze:%s:%s:%v:%s", gen, index, fieldOrAnalyzer, isAnalyzer, text)
 	cleanOrig := strings.TrimLeft(strings.TrimSpace(index), "/")
 	resolvedTarget := m.resolveMultiIndexAliasTarget(cleanOrig)
@@ -760,7 +765,7 @@ func (m Model) fetchAnalyzeCmd(index, fieldOrAnalyzer string, isAnalyzer bool, t
 		if c == nil {
 			return detailResultMsg{profileGen: gen, cacheKey: ck, tab: InspCustom, targetKey: index, err: fmt.Errorf("no cluster client")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 10*time.Second))
 		defer cancel()
 
 		bodyMap := map[string]string{"text": text}

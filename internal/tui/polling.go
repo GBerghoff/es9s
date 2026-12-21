@@ -61,6 +61,7 @@ type NodePressure struct {
 
 type fetchOptions struct {
 	seq           int
+	parentCtx     context.Context
 	cachedInfo    *client.ClusterInfo
 	prevHealth    *client.ClusterHealth
 	prevShards    []client.ShardInfo
@@ -121,6 +122,7 @@ func (m Model) buildFetchOptions(seq int, forceFull bool) fetchOptions {
 	}
 	return fetchOptions{
 		seq:           seq,
+		parentCtx:     m.activeProfileContext(),
 		cachedInfo:    m.info,
 		prevHealth:    prevHealth,
 		prevShards:    m.shards,
@@ -184,7 +186,11 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 	if c == nil {
 		return clusterSnapshotMsg{seq: opts.seq, fetchedAt: start, err: errors.New("no cluster client configured")}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 10*time.Second))
+	parent := opts.parentCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, cmdTimeout(c, 10*time.Second))
 	defer cancel()
 
 	info, err := resolveClusterInfoForPoll(ctx, c, opts.cachedInfo)
@@ -237,14 +243,20 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 	refreshLifecycle := isCadenceTick || !haveCachedLifecycle
 
 	cachedOperational, haveCachedOperational := rc.loadOperational(c)
-	refreshOperational := isCadenceTick || !haveCachedOperational
+	refreshOperational := (isCadenceTick || !haveCachedOperational) && !healthLocal
 
-	wg.Add(5)
-	go func() { defer wg.Done(); indices, indicesLocal, indicesErr = c.CatIndicesResilient(ctx, "") }()
+	wg.Add(4)
 	go func() { defer wg.Done(); nodes, nodesErr = c.CatNodes(ctx) }()
 	go func() { defer wg.Done(); tasks, tasksErr = c.CatTasks(ctx) }()
 	go func() { defer wg.Done(); aliases, aliasesErr = c.CatAliases(ctx, "") }()
 	go func() { defer wg.Done(); threadPools, threadPoolsErr = c.CatThreadPool(ctx, "") }()
+
+	// When operational states are refreshed on a healthy master, IndexOperationalStates already
+	// queries /_cat/indices once; reuse its slice instead of firing a duplicate /_cat/indices call.
+	if !refreshOperational {
+		wg.Add(1)
+		go func() { defer wg.Done(); indices, indicesLocal, indicesErr = c.CatIndicesResilient(ctx, "") }()
+	}
 
 	if refreshLifecycle {
 		wg.Add(1)
@@ -283,6 +295,18 @@ func executeClusterFetch(c *client.Client, opts fetchOptions) clusterSnapshotMsg
 		go func() { defer wg.Done(); shards, shardsLocal, shardsErr = c.CatShardsResilient(ctx, "") }()
 	}
 	wg.Wait()
+
+	if refreshOperational {
+		if operational != nil && operational.Indices != nil {
+			indices = operational.Indices
+		} else {
+			indices, indicesLocal, indicesErr = c.CatIndicesResilient(ctx, "")
+		}
+	}
+	if aliasesErr != nil && operational != nil && len(operational.Aliases) > 0 {
+		aliases = aliasInfosFromOperational(operational.Aliases)
+		aliasesErr = nil
+	}
 
 	if healthUnavailable {
 		backfillDegradedHealth(health, nodes, nodesErr, shards, shardsErr)
@@ -394,6 +418,18 @@ func fetchBreakersForPoll(
 	return nil
 }
 
+func aliasInfosFromOperational(bindings []client.IndexAliasBinding) []client.AliasInfo {
+	out := make([]client.AliasInfo, 0, len(bindings))
+	for _, b := range bindings {
+		out = append(out, client.AliasInfo{
+			Alias:        b.Alias,
+			Index:        b.Index,
+			IsWriteIndex: b.IsWriteIndex != nil && *b.IsWriteIndex,
+		})
+	}
+	return out
+}
+
 func fetchOperationalForPoll(
 	ctx context.Context,
 	c *client.Client,
@@ -402,7 +438,7 @@ func fetchOperationalForPoll(
 	cached *client.IndexOperationalSnapshot,
 	haveCached bool,
 ) *client.IndexOperationalSnapshot {
-	opCtx, cancel := context.WithTimeout(ctx, cmdTimeout(c, 5*time.Second))
+	opCtx, cancel := context.WithTimeout(ctx, cmdTimeout(c, 8*time.Second))
 	defer cancel()
 	fetchedOp, opErr := c.IndexOperationalStates(opCtx, flavor)
 	if opErr == nil || isIgnorableBreakerErr(opErr) || isUnsupportedOrForbiddenEndpointErr(opErr) {
@@ -481,7 +517,9 @@ func isNodeResourceFinding(code string) bool {
 	switch code {
 	case "DISK_FLOOD_WATERMARK", "DISK_HIGH_WATERMARK", "DISK_LOW_WATERMARK",
 		"DISK_FLOOD_STAGE", "DISK_WATERMARK_HIGH", "DISK_WATERMARK_LOW", "GREEN_HIGH_DISK",
-		"JVM_HEAP_CRITICAL", "JVM_HEAP_HIGH", "CIRCUIT_BREAKER_TRIPPED",
+		"JVM_HEAP_CRITICAL", "JVM_HEAP_HIGH", "JVM_COMPRESSED_OOPS_EXCEEDED",
+		"CIRCUIT_BREAKER_TRIPPED", "CIRCUIT_BREAKER_PRESSURE",
+		"CLUSTER_PENDING_TASKS_BACKLOG",
 		"CLUSTER_RED_UNASSIGNED_PRIMARIES", "CLUSTER_YELLOW_RECOVERING":
 		return true
 	default:
@@ -493,7 +531,8 @@ func isLifecycleFinding(code string) bool {
 	switch code {
 	case "ILM_POLICY_ERROR", "ISM_POLICY_ERROR",
 		"CLOSED_INDEX", "INDEX_WRITE_BLOCK",
-		"ROLLOVER_MISCONFIGURED", "MULTI_WRITE_ALIAS":
+		"ROLLOVER_MISCONFIGURED", "MULTI_WRITE_ALIAS",
+		"SHARD_OVERSHARDING":
 		return true
 	default:
 		return false

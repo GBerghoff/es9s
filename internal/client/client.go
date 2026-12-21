@@ -24,7 +24,10 @@ import (
 	"github.com/GBerghoff/es9s/internal/redact"
 )
 
-const maxResponseBytes = 32 << 20 // 32 MiB safety cap per API call
+const (
+	maxResponseBytes         = 32 << 20   // 32 MiB safety cap per API call
+	maxResponsePreallocBytes = 256 * 1024 // cap untrusted Content-Length pre-allocation
+)
 
 // Client communicates with Elasticsearch and OpenSearch clusters via raw JSON HTTP.
 type Client struct {
@@ -35,6 +38,7 @@ type Client struct {
 	nowFunc           func() time.Time
 	httpClient        *http.Client
 	secretReplacer    *strings.Replacer
+	secretValues      []string
 	scrubReady        bool
 	useClusterManager atomic.Bool
 }
@@ -96,13 +100,15 @@ func NewWithEnv(cfg config.Resolved, env func(string) string) (*Client, error) {
 		},
 	}
 
+	secretRepl, secretVals := buildClientSecretReplacer(cfg, awsCreds)
 	return &Client{
 		baseURL:        u,
 		basePath:       basePath,
 		cfg:            cfg,
 		awsCreds:       awsCreds,
 		httpClient:     httpClient,
-		secretReplacer: buildClientSecretReplacer(cfg, awsCreds),
+		secretReplacer: secretRepl,
+		secretValues:   secretVals,
 		scrubReady:     true,
 	}, nil
 }
@@ -311,7 +317,7 @@ func (c *Client) Scrub(s string) string {
 	return c.scrub(s)
 }
 
-func buildClientSecretReplacer(cfg config.Resolved, awsCreds *AWSCredentials) *strings.Replacer {
+func buildClientSecretReplacer(cfg config.Resolved, awsCreds *AWSCredentials) (*strings.Replacer, []string) {
 	candidates := make([]string, 0, 9+len(cfg.Headers)*2)
 	candidates = append(candidates, cfg.Password, cfg.APIKey, cfg.Bearer)
 	if trimmedKey := strings.TrimSpace(cfg.APIKey); trimmedKey != "" {
@@ -348,7 +354,7 @@ func buildClientSecretReplacer(cfg config.Resolved, awsCreds *AWSCredentials) *s
 		unique = append(unique, sec)
 	}
 	if len(unique) == 0 {
-		return nil
+		return nil, nil
 	}
 	sort.Slice(unique, func(i, j int) bool {
 		if len(unique[i]) != len(unique[j]) {
@@ -360,7 +366,43 @@ func buildClientSecretReplacer(cfg config.Resolved, awsCreds *AWSCredentials) *s
 	for _, sec := range unique {
 		pairs = append(pairs, sec, redact.RedactedValue)
 	}
-	return strings.NewReplacer(pairs...)
+	return strings.NewReplacer(pairs...), unique
+}
+
+func (c *Client) clientSecretReplacerAndValues() (*strings.Replacer, []string) {
+	if c == nil {
+		return nil, nil
+	}
+	if c.scrubReady {
+		return c.secretReplacer, c.secretValues
+	}
+	return buildClientSecretReplacer(c.cfg, c.awsCreds)
+}
+
+func (c *Client) containsAnyClientSecret(s string) bool {
+	_, vals := c.clientSecretReplacerAndValues()
+	for _, sec := range vals {
+		if strings.Contains(s, sec) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) scrubClientSecretsOnly(s string) string {
+	if s == "" {
+		return ""
+	}
+	repl, vals := c.clientSecretReplacerAndValues()
+	if repl == nil {
+		return s
+	}
+	for _, sec := range vals {
+		if strings.Contains(s, sec) {
+			return repl.Replace(s)
+		}
+	}
+	return s
 }
 
 func (c *Client) scrub(s string) string {
@@ -368,24 +410,28 @@ func (c *Client) scrub(s string) string {
 		return ""
 	}
 	out := redact.ScrubSecrets(s)
-	if c == nil {
+	return c.scrubClientSecretsOnly(out)
+}
+
+func (c *Client) scrubResponseJSONValues(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	if !redact.MightContainSecret(string(raw)) && !c.containsAnyClientSecret(string(raw)) {
+		return raw
+	}
+	if out, ok := redact.ScrubJSONValues(raw, c.scrub); ok {
 		return out
 	}
-	repl := c.secretReplacer
-	if !c.scrubReady {
-		repl = buildClientSecretReplacer(c.cfg, c.awsCreds)
-	}
-	if repl != nil {
-		out = repl.Replace(out)
-	}
-	return out
+	return raw
 }
 
 func readBoundedResponseBody(body io.Reader, contentLength int64) ([]byte, error) {
 	limited := io.LimitReader(body, maxResponseBytes+1)
-	if contentLength > 0 && contentLength <= maxResponseBytes {
+	if contentLength > 0 {
+		prealloc := min(contentLength, maxResponsePreallocBytes)
 		var buf bytes.Buffer
-		buf.Grow(int(contentLength) + bytes.MinRead)
+		buf.Grow(int(prealloc) + bytes.MinRead)
 		if _, err := buf.ReadFrom(limited); err != nil {
 			return nil, err
 		}

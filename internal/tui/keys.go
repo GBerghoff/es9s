@@ -120,7 +120,7 @@ var helpSections = []helpSection{
 			{"/", "Multi-token filter (e.g. '/yellow logs !kibana'); inside Inspector or Query searches text (n/N next/prev)"},
 			{"Esc / Backspace", "Close popup, cancel input edit, or pop back through cross-view pivot trail"},
 			{"X", "Clear active filter on current view"},
-			{"j / k · g / G · PgUp/Dn", "Move row selection or scroll active pane"},
+			{"j/k · 0/g/Home · G/End", "Move row selection, jump top/bottom, or scroll active pane (PgUp/Dn)"},
 			{"Tab", "Switch focus between Table and open Inspector (or cycle Query Workbench panes)"},
 			{"c", "Switch saved cluster profile / context (resets session to read-only [RO])"},
 			{"r · P", "Refresh cluster snapshot (r), or pause/resume 5s background polling (P)"},

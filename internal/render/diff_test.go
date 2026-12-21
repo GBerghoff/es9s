@@ -257,4 +257,7 @@ func TestDiffSettingsOnlyOmitsZeroFieldCount(t *testing.T) {
 	if txt := DiffText(driftedSettingsOnly, st); strings.Contains(txt, "Fields:") || !strings.Contains(txt, "Summary:") {
 		t.Fatalf("expected drifted settings-only DiffText to omit Fields: 0 -> 0:\n%s", txt)
 	}
+	if strings.ContainsAny(DiffText(identicalSettingsOnly, st), "●▲✖✓") || strings.ContainsAny(DiffText(driftedSettingsOnly, st), "●▲✖✓") {
+		t.Fatal("NO_COLOR DiffText emitted Unicode status glyph")
+	}
 }

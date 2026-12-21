@@ -20,7 +20,9 @@ Use GitHub's private vulnerability reporting on the [Security tab](https://githu
 
 ## Verifying Release Artifacts
 
-Release `checksums.txt` manifests are signed keylessly in GitHub Actions with [Sigstore Cosign](https://docs.sigstore.dev/cosign/verifying/verify/) using the `.sigstore.json` bundle format, and each archive includes a Syft SBOM (`.sbom.json`):
+Release `checksums.txt` manifests are signed keylessly in GitHub Actions with [Sigstore Cosign](https://docs.sigstore.dev/cosign/verifying/verify/) using the `.sigstore.json` bundle format (`checksums.txt.sigstore.json`), and each archive includes a Syft SBOM (`.sbom.json`). Both `install.sh` and `install.ps1` automatically download `checksums.txt.sigstore.json` and run keyless Cosign verification when `cosign` is available on `PATH`, in addition to mandatory SHA-256 verification.
+
+To verify manually:
 
 ```bash
 cosign verify-blob \

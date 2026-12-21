@@ -877,3 +877,183 @@ func TestIndexOperationalStatesLightweightScopedAndLegacyFallbacks(t *testing.T)
 		t.Fatalf("expected write block recorded on payments-000001 and skipped on top_queries-*, got %+v", roleASnap.WriteBlocks)
 	}
 }
+
+func TestNodeBreakersElasticsearchAndOpenSearchVariants(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"nodes": {
+				"es-1": {
+					"name": "es-node-1",
+					"breakers": {
+						"parent": {"limit_size_in_bytes": 4000000000, "estimated_size_in_bytes": 1000000000, "overhead": 1.0, "tripped": 0},
+						"inflight_requests": {"limit_size_in_bytes": 2000000000, "estimated_size_in_bytes": 500000, "overhead": 2.0, "tripped": 3},
+						"eql_sequence": {"limit_size_in_bytes": 500000000, "estimated_size_in_bytes": 100000, "overhead": 1.0, "tripped": 1},
+						"model_inference": {"limit_size_in_bytes": 1000000000, "estimated_size_in_bytes": 250000, "overhead": 1.0, "tripped": 2},
+						"custom_plugin": {"limit_size_in_bytes": 0, "estimated_size_in_bytes": 100, "overhead": 1.0, "tripped": 5},
+						"unused_zero": {"limit_size_in_bytes": 0, "estimated_size_in_bytes": 0, "overhead": 1.0, "tripped": 0}
+					}
+				},
+				"os-1": {
+					"name": "os-node-1",
+					"breakers": {
+						"in_flight_requests": {"limit_size_in_bytes": 2000000000, "estimated_size_in_bytes": 4096, "overhead": 2.0, "tripped": 1},
+						"knn": {"limit_size_in_bytes": 1500000000, "estimated_size_in_bytes": 750000000, "overhead": 1.0, "tripped": 4}
+					}
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	stats, err := c.NodeBreakers(context.Background())
+	if err != nil {
+		t.Fatalf("NodeBreakers failed: %v", err)
+	}
+	got := make(map[string]CircuitBreakerStat, len(stats))
+	for _, st := range stats {
+		got[st.NodeName+"/"+st.Name] = st
+	}
+	for _, wantKey := range []string{
+		"es-node-1/parent",
+		"es-node-1/inflight_requests",
+		"es-node-1/eql_sequence",
+		"es-node-1/model_inference",
+		"es-node-1/custom_plugin",
+		"os-node-1/in_flight_requests",
+		"os-node-1/knn",
+	} {
+		if _, ok := got[wantKey]; !ok {
+			t.Fatalf("expected breaker %q captured, got %+v", wantKey, stats)
+		}
+	}
+	if _, ok := got["es-node-1/unused_zero"]; ok {
+		t.Fatalf("expected zero-limit untripped custom breaker skipped, got %+v", got["es-node-1/unused_zero"])
+	}
+	if got["es-node-1/inflight_requests"].Tripped != 3 || got["os-node-1/knn"].Tripped != 4 || got["es-node-1/custom_plugin"].Tripped != 5 {
+		t.Fatalf("unexpected breaker trip counts: %+v", got)
+	}
+}
+
+func TestOpenSearchSnapshotManagementPoliciesAndUncoveredIndices(t *testing.T) {
+	ctx := context.Background()
+
+	smSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_slm/status", "/_slm/policy":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"no handler found"}`))
+		case "/_plugins/_sm/policies":
+			_, _ = w.Write([]byte(`{
+				"policies": [
+					{
+						"_id": "daily-logs",
+						"policy_id": "daily-logs",
+						"sm_policy": {
+							"name": "daily-logs",
+							"enabled": true,
+							"creation": {
+								"schedule": {"cron": {"expression": "0 8 * * *", "timezone": "UTC"}},
+								"latest_execution": {"status": "SUCCESS", "end_time": 1700000900000}
+							},
+							"snapshot_config": {
+								"indices": "logs-*,-logs-debug-*",
+								"repository": "s3-prod"
+							}
+						}
+					},
+					{
+						"_id": "paused-orders",
+						"policy_id": "paused-orders",
+						"sm_policy": {
+							"name": "paused-orders",
+							"enabled": false,
+							"creation": {
+								"schedule": {"interval": {"period": 1, "unit": "DAYS"}}
+							},
+							"snapshot_config": {
+								"indices": ["orders-*"],
+								"repository": "s3-prod"
+							}
+						}
+					}
+				],
+				"total_policies": 2
+			}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer smSrv.Close()
+
+	c, err := New(config.Resolved{URL: smSrv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	info, err := c.SLMDetails(ctx)
+	if err != nil || info == nil {
+		t.Fatalf("SLMDetails fallback to /_plugins/_sm/policies failed: info=%+v err=%v", info, err)
+	}
+	if info.Source != "sm" || info.OperationMode != "RUNNING" || info.PolicyCount == nil || *info.PolicyCount != 2 {
+		t.Fatalf("unexpected SM info summary: %+v", info)
+	}
+	if info.Policies[0].Name != "daily-logs" || info.Policies[0].Repository != "s3-prod" || info.Policies[0].Schedule != "0 8 * * * (UTC)" ||
+		info.Policies[0].LastExecutionStatus != "SUCCESS" || info.Policies[0].LastExecutionTime != 1700000900000 {
+		t.Fatalf("unexpected daily-logs SM policy: %+v", info.Policies[0])
+	}
+	if info.Policies[1].Name != "paused-orders" || info.Policies[1].Enabled == nil || *info.Policies[1].Enabled {
+		t.Fatalf("unexpected paused-orders SM policy: %+v", info.Policies[1])
+	}
+
+	indices := []IndexInfo{
+		{Index: "logs-app-0001"},
+		{Index: "logs-debug-0001"},
+		{Index: "orders-2026"},
+		{Index: "billing-2026"},
+		{Index: ".kibana"},
+	}
+	snaps := []SnapshotInfo{
+		{ID: "snap-1", Status: "SUCCESS", IndexNames: []string{"billing-2026"}},
+	}
+	uncovered := UncoveredUserIndices(indices, snaps, info.Policies)
+	wantUncovered := []string{"logs-debug-0001", "orders-2026"}
+	if strings.Join(uncovered, ",") != strings.Join(wantUncovered, ",") {
+		t.Fatalf("UncoveredUserIndices = %v, want %v", uncovered, wantUncovered)
+	}
+
+	// Missing plugin (404/400/405/501) returns benign (nil, nil), while 401/403 returns benign RBAC warning.
+	for _, code := range []int{http.StatusNotFound, http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+		missSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+		}))
+		cMiss, _ := New(config.Resolved{URL: missSrv.URL, Timeout: 5 * time.Second})
+		gotMiss, merr := cMiss.SLMDetailsForFlavor(ctx, FlavorOpenSearch)
+		cMiss.Close()
+		missSrv.Close()
+		if merr != nil || gotMiss != nil {
+			t.Fatalf("expected HTTP %d on /_plugins/_sm/policies to return (nil, nil), got info=%+v err=%v", code, gotMiss, merr)
+		}
+	}
+
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		rbacSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+		}))
+		cRBAC, _ := New(config.Resolved{URL: rbacSrv.URL, Timeout: 5 * time.Second})
+		gotRBAC, rerr := cRBAC.SLMDetailsForFlavor(ctx, FlavorOpenSearch)
+		cRBAC.Close()
+		rbacSrv.Close()
+		if rerr != nil || gotRBAC == nil || gotRBAC.Warning == "" {
+			t.Fatalf("expected HTTP %d on /_plugins/_sm/policies to return benign RBAC warning, got info=%+v err=%v", code, gotRBAC, rerr)
+		}
+	}
+}

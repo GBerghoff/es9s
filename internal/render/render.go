@@ -319,33 +319,427 @@ func compactJSONBytes(raw []byte, minified bool) []byte {
 	if len(trimmed) == 0 {
 		return nil
 	}
-	if !json.Valid(trimmed) {
+	if !hasLongArrayCandidate(trimmed) {
+		var buf bytes.Buffer
+		var err error
+		if minified {
+			buf.Grow(len(trimmed))
+			err = json.Compact(&buf, trimmed)
+		} else {
+			buf.Grow(len(trimmed) + len(trimmed)/4)
+			err = json.Indent(&buf, trimmed, "", "  ")
+		}
+		if err != nil {
+			return raw
+		}
+		return redact.EscapeJSONControls(buf.Bytes())
+	}
+
+	out, ok := compactJSONStream(trimmed, minified)
+	if !ok {
 		return raw
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var root any
-	if err := dec.Decode(&root); err != nil {
-		if minified {
-			var cbuf bytes.Buffer
-			if json.Compact(&cbuf, trimmed) == nil {
-				return redact.EscapeJSONControls(cbuf.Bytes())
+	return redact.EscapeJSONControls(out)
+}
+
+const (
+	vectorCompactMinLen = 32
+	maxStreamJSONDepth  = 1000
+	streamIndentChunk   = "                                                                "
+)
+
+// hasLongArrayCandidate scans raw JSON bytes once without allocations to report
+// whether any JSON array contains at least vectorCompactMinLen commas (> 32 elements).
+func hasLongArrayCandidate(src []byte) bool {
+	var fixedStack [64]int
+	stack := fixedStack[:0]
+	inStr := false
+	escaped := false
+
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			stack = append(stack, -1)
+		case '[':
+			stack = append(stack, 0)
+		case ',':
+			if n := len(stack); n > 0 && stack[n-1] >= 0 {
+				stack[n-1]++
+				if stack[n-1] >= vectorCompactMinLen {
+					return true
+				}
+			}
+		case ']', '}':
+			if n := len(stack); n > 0 {
+				stack = stack[:n-1]
 			}
 		}
-		return raw
 	}
-	compacted, _ := compactValue(root)
-	var buf bytes.Buffer
-	var err error
-	if minified {
-		err = WriteJSONCompact(&buf, compacted)
+	return false
+}
+
+type jsonStreamCompactor struct {
+	src      []byte
+	pos      int
+	out      bytes.Buffer
+	minified bool
+	depth    int
+}
+
+func compactJSONStream(src []byte, minified bool) ([]byte, bool) {
+	c := jsonStreamCompactor{
+		src:      src,
+		minified: minified,
+	}
+	initCap := min(len(src), 64*1024)
+	c.out.Grow(initCap)
+	if !c.writeValue() {
+		return nil, false
+	}
+	c.skipWS()
+	if c.pos != len(c.src) {
+		return nil, false
+	}
+	return c.out.Bytes(), true
+}
+
+func (c *jsonStreamCompactor) skipWS() {
+	for c.pos < len(c.src) {
+		switch c.src[c.pos] {
+		case ' ', '\t', '\r', '\n':
+			c.pos++
+		default:
+			return
+		}
+	}
+}
+
+func (c *jsonStreamCompactor) writeIndent(depth int) {
+	c.out.WriteByte('\n')
+	spaces := depth * 2
+	for spaces > 0 {
+		n := min(spaces, len(streamIndentChunk))
+		c.out.WriteString(streamIndentChunk[:n])
+		spaces -= n
+	}
+}
+
+func (c *jsonStreamCompactor) writeValue() bool {
+	c.skipWS()
+	if c.pos >= len(c.src) {
+		return false
+	}
+	switch c.src[c.pos] {
+	case '{':
+		return c.writeObject()
+	case '[':
+		return c.writeArray()
+	case '"':
+		return c.writeString()
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return c.writeNumber()
+	case 't':
+		if c.pos+4 <= len(c.src) && string(c.src[c.pos:c.pos+4]) == "true" {
+			c.out.WriteString("true")
+			c.pos += 4
+			return true
+		}
+		return false
+	case 'f':
+		if c.pos+5 <= len(c.src) && string(c.src[c.pos:c.pos+5]) == "false" {
+			c.out.WriteString("false")
+			c.pos += 5
+			return true
+		}
+		return false
+	case 'n':
+		if c.pos+4 <= len(c.src) && string(c.src[c.pos:c.pos+4]) == "null" {
+			c.out.WriteString("null")
+			c.pos += 4
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (c *jsonStreamCompactor) writeObject() bool {
+	if c.depth >= maxStreamJSONDepth {
+		return false
+	}
+	c.depth++
+	defer func() { c.depth-- }()
+
+	c.pos++ // '{'
+	c.skipWS()
+	if c.pos < len(c.src) && c.src[c.pos] == '}' {
+		c.out.WriteString("{}")
+		c.pos++
+		return true
+	}
+
+	c.out.WriteByte('{')
+	for {
+		if !c.minified {
+			c.writeIndent(c.depth)
+		}
+		c.skipWS()
+		if c.pos >= len(c.src) || c.src[c.pos] != '"' {
+			return false
+		}
+		if !c.writeString() {
+			return false
+		}
+		c.skipWS()
+		if c.pos >= len(c.src) || c.src[c.pos] != ':' {
+			return false
+		}
+		c.pos++
+		if c.minified {
+			c.out.WriteByte(':')
+		} else {
+			c.out.WriteString(": ")
+		}
+		if !c.writeValue() {
+			return false
+		}
+		c.skipWS()
+		if c.pos >= len(c.src) {
+			return false
+		}
+		if c.src[c.pos] == ',' {
+			c.out.WriteByte(',')
+			c.pos++
+			continue
+		}
+		if c.src[c.pos] == '}' {
+			if !c.minified {
+				c.writeIndent(c.depth - 1)
+			}
+			c.out.WriteByte('}')
+			c.pos++
+			return true
+		}
+		return false
+	}
+}
+
+func (c *jsonStreamCompactor) writeArray() bool {
+	if count, ok, endPos := tryScanLongNumericArray(c.src, c.pos); ok {
+		var numBuf [24]byte
+		c.out.WriteString(`"[<numeric_array len=`)
+		c.out.Write(strconv.AppendInt(numBuf[:0], int64(count), 10))
+		c.out.WriteString(`>]"`)
+		c.pos = endPos
+		return true
+	}
+
+	if c.depth >= maxStreamJSONDepth {
+		return false
+	}
+	c.depth++
+	defer func() { c.depth-- }()
+
+	c.pos++ // '['
+	c.skipWS()
+	if c.pos < len(c.src) && c.src[c.pos] == ']' {
+		c.out.WriteString("[]")
+		c.pos++
+		return true
+	}
+
+	c.out.WriteByte('[')
+	for {
+		if !c.minified {
+			c.writeIndent(c.depth)
+		}
+		if !c.writeValue() {
+			return false
+		}
+		c.skipWS()
+		if c.pos >= len(c.src) {
+			return false
+		}
+		if c.src[c.pos] == ',' {
+			c.out.WriteByte(',')
+			c.pos++
+			continue
+		}
+		if c.src[c.pos] == ']' {
+			if !c.minified {
+				c.writeIndent(c.depth - 1)
+			}
+			c.out.WriteByte(']')
+			c.pos++
+			return true
+		}
+		return false
+	}
+}
+
+func (c *jsonStreamCompactor) writeString() bool {
+	end, ok := scanJSONBytesStringEnd(c.src, c.pos)
+	if !ok {
+		return false
+	}
+	c.out.Write(c.src[c.pos:end])
+	c.pos = end
+	return true
+}
+
+func (c *jsonStreamCompactor) writeNumber() bool {
+	end, ok := scanJSONBytesNumberEnd(c.src, c.pos)
+	if !ok {
+		return false
+	}
+	c.out.Write(c.src[c.pos:end])
+	c.pos = end
+	return true
+}
+
+func skipJSONBytesWS(src []byte, pos int) int {
+	for pos < len(src) {
+		switch src[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+// tryScanLongNumericArray performs a zero-allocation lookahead starting at '[' to detect
+// arrays containing strictly > vectorCompactMinLen valid JSON numbers.
+func tryScanLongNumericArray(src []byte, start int) (count int, isLongNumeric bool, endPos int) {
+	i := skipJSONBytesWS(src, start+1)
+	if i >= len(src) || src[i] == ']' {
+		return 0, false, 0
+	}
+	for {
+		next, ok := scanJSONBytesNumberEnd(src, i)
+		if !ok {
+			return 0, false, 0
+		}
+		count++
+		i = skipJSONBytesWS(src, next)
+		if i >= len(src) {
+			return 0, false, 0
+		}
+		if src[i] == ',' {
+			i = skipJSONBytesWS(src, i+1)
+			continue
+		}
+		if src[i] == ']' {
+			if count > vectorCompactMinLen {
+				return count, true, i + 1
+			}
+			return count, false, 0
+		}
+		return 0, false, 0
+	}
+}
+
+func scanJSONBytesStringEnd(src []byte, start int) (int, bool) {
+	i := start + 1
+	for i < len(src) {
+		c := src[i]
+		if c == '"' {
+			return i + 1, true
+		}
+		if c < 0x20 {
+			return 0, false
+		}
+		if c == '\\' {
+			i++
+			if i >= len(src) {
+				return 0, false
+			}
+			switch src[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= len(src) {
+					return 0, false
+				}
+				for j := 1; j <= 4; j++ {
+					if !isHexDigitByte(src[i+j]) {
+						return 0, false
+					}
+				}
+				i += 5
+			default:
+				return 0, false
+			}
+			continue
+		}
+		i++
+	}
+	return 0, false
+}
+
+func isHexDigitByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func scanJSONBytesNumberEnd(src []byte, start int) (int, bool) {
+	i := start
+	n := len(src)
+	if i < n && src[i] == '-' {
+		i++
+	}
+	if i >= n {
+		return 0, false
+	}
+	if src[i] == '0' {
+		i++
+	} else if src[i] >= '1' && src[i] <= '9' {
+		i++
+		for i < n && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
 	} else {
-		err = WriteJSON(&buf, compacted)
+		return 0, false
 	}
-	if err != nil {
-		return raw
+	if i < n && src[i] == '.' {
+		i++
+		if i >= n || src[i] < '0' || src[i] > '9' {
+			return 0, false
+		}
+		for i < n && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
 	}
-	return bytes.TrimRight(buf.Bytes(), "\n")
+	if i < n && (src[i] == 'e' || src[i] == 'E') {
+		i++
+		if i < n && (src[i] == '+' || src[i] == '-') {
+			i++
+		}
+		if i >= n || src[i] < '0' || src[i] > '9' {
+			return 0, false
+		}
+		for i < n && src[i] >= '0' && src[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
 }
 
 // ExtractRawHits decodes hits.hits from a raw _search JSON payload as unstripped maps

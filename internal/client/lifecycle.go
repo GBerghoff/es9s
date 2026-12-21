@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path"
@@ -19,8 +20,12 @@ var canonicalBreakers = []string{
 	"parent",
 	"fielddata",
 	"request",
+	"inflight_requests",
 	"in_flight_requests",
 	"accounting",
+	"eql_sequence",
+	"model_inference",
+	"knn",
 }
 
 // LifecycleError captures a single index stuck in an ILM (Elasticsearch) or ISM (OpenSearch) error state.
@@ -79,17 +84,27 @@ type SnapshotInfo struct {
 	Failures           []SnapshotShardFailure `json:"failures,omitempty"`
 }
 
-// SLMPolicyInfo summarizes a single Elasticsearch Snapshot Lifecycle Management policy.
+// SLMPolicyInfo summarizes a single Elasticsearch SLM or OpenSearch Snapshot Management policy.
 type SLMPolicyInfo struct {
-	Name       string   `json:"name"`
-	Schedule   string   `json:"schedule,omitempty"`
-	Repository string   `json:"repository,omitempty"`
-	Indices    []string `json:"indices,omitempty"`
+	Name                string   `json:"name"`
+	Schedule            string   `json:"schedule,omitempty"`
+	Repository          string   `json:"repository,omitempty"`
+	Indices             []string `json:"indices,omitempty"`
+	Enabled             *bool    `json:"enabled,omitempty"`
+	Source              string   `json:"source,omitempty"`
+	LastExecutionStatus string   `json:"last_execution_status,omitempty"`
+	LastExecutionTime   int64    `json:"last_execution_time,omitempty"`
 }
 
-// SLMInfo describes Elasticsearch Snapshot Lifecycle Management operational status and policies.
+// SnapshotPolicyInfo is an alias for SLMPolicyInfo covering Elasticsearch SLM
+// and OpenSearch Snapshot Management policies.
+type SnapshotPolicyInfo = SLMPolicyInfo
+
+// SLMInfo describes Elasticsearch SLM or OpenSearch Snapshot Management operational status and policies.
 type SLMInfo struct {
 	OperationMode string          `json:"operation_mode"`
+	Source        string          `json:"source,omitempty"`
+	Warning       string          `json:"warning,omitempty"`
 	PolicyCount   *int            `json:"policy_count,omitempty"`
 	Policies      []SLMPolicyInfo `json:"policies,omitempty"`
 }
@@ -542,6 +557,10 @@ func (c *Client) NodeBreakers(ctx context.Context) ([]CircuitBreakerStat, error)
 	})
 
 	out := make([]CircuitBreakerStat, 0, len(nodeIDs)*len(canonicalBreakers))
+	canonicalSet := make(map[string]struct{}, len(canonicalBreakers))
+	for _, bName := range canonicalBreakers {
+		canonicalSet[bName] = struct{}{}
+	}
 	for _, id := range nodeIDs {
 		n := raw.Nodes[id]
 		nodeName := redact.SanitizeInline(c.scrub(firstNonEmptyTrimmed(n.Name, id)))
@@ -553,6 +572,27 @@ func (c *Client) NodeBreakers(ctx context.Context) ([]CircuitBreakerStat, error)
 			out = append(out, CircuitBreakerStat{
 				NodeName:       nodeName,
 				Name:           bName,
+				LimitBytes:     parseInt64(b.LimitBytes),
+				EstimatedBytes: parseInt64(b.EstimatedBytes),
+				Overhead:       parseFloat64(b.Overhead),
+				Tripped:        parseInt64(b.Tripped),
+			})
+		}
+		var extraNames []string
+		for bName, b := range n.Breakers {
+			if _, isCanon := canonicalSet[bName]; isCanon {
+				continue
+			}
+			if parseInt64(b.Tripped) > 0 || parseInt64(b.LimitBytes) > 0 {
+				extraNames = append(extraNames, bName)
+			}
+		}
+		sort.Strings(extraNames)
+		for _, bName := range extraNames {
+			b := n.Breakers[bName]
+			out = append(out, CircuitBreakerStat{
+				NodeName:       nodeName,
+				Name:           redact.SanitizeInline(c.scrub(strings.TrimSpace(bName))),
 				LimitBytes:     parseInt64(b.LimitBytes),
 				EstimatedBytes: parseInt64(b.EstimatedBytes),
 				Overhead:       parseFloat64(b.Overhead),
@@ -1107,9 +1147,19 @@ func (c *Client) SLMStatus(ctx context.Context) (*SLMInfo, error) {
 	return &SLMInfo{OperationMode: mode}, nil
 }
 
-// SLMDetails queries `GET /_slm/status` and `GET /_slm/policy` concurrently.
-// Clusters without SLM (OpenSearch or OSS distributions) return (nil, nil).
+// SLMDetails queries Elasticsearch SLM (`/_slm/status` and `/_slm/policy`), falling back
+// to OpenSearch Snapshot Management (`/_plugins/_sm/policies`) when SLM is unavailable.
 func (c *Client) SLMDetails(ctx context.Context) (*SLMInfo, error) {
+	return c.SLMDetailsForFlavor(ctx, FlavorUnknown)
+}
+
+// SLMDetailsForFlavor queries Elasticsearch SLM or OpenSearch Snapshot Management policies
+// tailored to the known cluster flavor.
+func (c *Client) SLMDetailsForFlavor(ctx context.Context, flavor Flavor) (*SLMInfo, error) {
+	if flavor == FlavorOpenSearch {
+		return c.fetchOpenSearchSMDetails(ctx)
+	}
+
 	var (
 		info     *SLMInfo
 		infoErr  error
@@ -1129,17 +1179,27 @@ func (c *Client) SLMDetails(ctx context.Context) (*SLMInfo, error) {
 	wg.Wait()
 
 	if infoErr != nil {
+		if flavor == FlavorUnknown && (IsHTTPForbidden(infoErr) || exitcode.CodeOf(infoErr) == exitcode.Auth) {
+			smInfo, smErr := c.fetchOpenSearchSMDetails(ctx)
+			if smErr != nil || smInfo != nil {
+				return smInfo, smErr
+			}
+		}
 		if IsHTTPForbidden(infoErr) {
 			return nil, nil
 		}
 		return nil, infoErr
 	}
 	if info == nil && !hasPol {
-		return nil, nil
+		if flavor == FlavorElasticsearch {
+			return nil, nil
+		}
+		return c.fetchOpenSearchSMDetails(ctx)
 	}
 	if info == nil {
 		info = &SLMInfo{OperationMode: "UNKNOWN"}
 	}
+	info.Source = "slm"
 	if hasPol {
 		cnt := len(policies)
 		info.PolicyCount = &cnt
@@ -1193,9 +1253,359 @@ func (c *Client) fetchSLMPolicies(ctx context.Context) ([]SLMPolicyInfo, bool) {
 			Schedule:   redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Schedule))),
 			Repository: redact.SanitizeInline(c.scrub(strings.TrimSpace(entry.Repository))),
 			Indices:    idxs,
+			Source:     "slm",
 		})
 	}
 	return out, true
+}
+
+func (c *Client) fetchOpenSearchSMDetails(ctx context.Context) (*SLMInfo, error) {
+	const reqPath = "/_plugins/_sm/policies"
+	status, _, respBytes, _, err := c.doHTTP(ctx, "GET", reqPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	if isUnsupportedStatus(status) {
+		return nil, nil
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return &SLMInfo{
+			OperationMode: "UNKNOWN",
+			Source:        "sm",
+			Warning:       fmt.Sprintf("insufficient permissions for %s (HTTP %d)", reqPath, status),
+		}, nil
+	}
+	if err := c.mapHTTPError(status, respBytes, reqPath); err != nil {
+		return nil, err
+	}
+	if isEmptyJSONPayload(respBytes) {
+		zero := 0
+		return &SLMInfo{OperationMode: "RUNNING", Source: "sm", PolicyCount: &zero, Policies: []SLMPolicyInfo{}}, nil
+	}
+
+	policies, ok := c.parseOpenSearchSMPolicies(respBytes)
+	if !ok {
+		return nil, nil
+	}
+	mode := "RUNNING"
+	if len(policies) > 0 {
+		anyEnabled := false
+		for _, p := range policies {
+			if p.Enabled == nil || *p.Enabled {
+				anyEnabled = true
+				break
+			}
+		}
+		if !anyEnabled {
+			mode = "STOPPED"
+		}
+	}
+	cnt := len(policies)
+	return &SLMInfo{
+		OperationMode: mode,
+		Source:        "sm",
+		PolicyCount:   &cnt,
+		Policies:      policies,
+	}, nil
+}
+
+type smExecutionMeta struct {
+	Status    string     `json:"status"`
+	StartTime FlexString `json:"start_time"`
+	EndTime   FlexString `json:"end_time"`
+}
+
+func (c *Client) parseOpenSearchSMPolicies(respBytes []byte) ([]SLMPolicyInfo, bool) {
+	var raw struct {
+		Policies []struct {
+			ID              string           `json:"_id"`
+			PolicyID        string           `json:"policy_id"`
+			LatestExecution *smExecutionMeta `json:"latest_execution"`
+			LastExecution   *smExecutionMeta `json:"last_execution"`
+			SMPolicy        *struct {
+				Name            string     `json:"name"`
+				Enabled         *bool      `json:"enabled"`
+				LastUpdatedTime FlexString `json:"last_updated_time"`
+				Creation        struct {
+					Schedule        json.RawMessage  `json:"schedule"`
+					LatestExecution *smExecutionMeta `json:"latest_execution"`
+					LastExecution   *smExecutionMeta `json:"last_execution"`
+				} `json:"creation"`
+				SnapshotConfig struct {
+					Indices    json.RawMessage `json:"indices"`
+					Repository string          `json:"repository"`
+				} `json:"snapshot_config"`
+				LatestExecution *smExecutionMeta `json:"latest_execution"`
+				LastExecution   *smExecutionMeta `json:"last_execution"`
+			} `json:"sm_policy"`
+		} `json:"policies"`
+	}
+	if err := json.Unmarshal(respBytes, &raw); err != nil || raw.Policies == nil {
+		return nil, false
+	}
+
+	out := make([]SLMPolicyInfo, 0, len(raw.Policies))
+	for _, item := range raw.Policies {
+		name := strings.TrimSpace(item.PolicyID)
+		if name == "" {
+			name = strings.TrimSpace(item.ID)
+		}
+		var (
+			enabled    *bool
+			schedule   string
+			repository string
+			indices    []string
+			execMeta   = firstNonNilSMExec(item.LatestExecution, item.LastExecution)
+		)
+		if item.SMPolicy != nil {
+			if n := strings.TrimSpace(item.SMPolicy.Name); n != "" {
+				name = n
+			}
+			if item.SMPolicy.Enabled != nil {
+				v := *item.SMPolicy.Enabled
+				enabled = &v
+			}
+			schedule = parseSMSchedule(item.SMPolicy.Creation.Schedule)
+			repository = strings.TrimSpace(item.SMPolicy.SnapshotConfig.Repository)
+			indices = c.parseSMIndices(item.SMPolicy.SnapshotConfig.Indices)
+			execMeta = firstNonNilSMExec(
+				item.SMPolicy.Creation.LatestExecution,
+				item.SMPolicy.Creation.LastExecution,
+				item.SMPolicy.LatestExecution,
+				item.SMPolicy.LastExecution,
+				execMeta,
+			)
+		}
+		if name == "" {
+			continue
+		}
+		var lastStatus string
+		var lastTime int64
+		if execMeta != nil {
+			lastStatus = strings.ToUpper(redact.SanitizeInline(c.scrub(strings.TrimSpace(execMeta.Status))))
+			lastTime = parseInt64(execMeta.EndTime)
+			if lastTime == 0 {
+				lastTime = parseInt64(execMeta.StartTime)
+			}
+		}
+		out = append(out, SLMPolicyInfo{
+			Name:                redact.SanitizeInline(c.scrub(name)),
+			Schedule:            redact.SanitizeInline(c.scrub(schedule)),
+			Repository:          redact.SanitizeInline(c.scrub(repository)),
+			Indices:             indices,
+			Enabled:             enabled,
+			Source:              "sm",
+			LastExecutionStatus: lastStatus,
+			LastExecutionTime:   lastTime,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out, true
+}
+
+func firstNonNilSMExec(items ...*smExecutionMeta) *smExecutionMeta {
+	for _, it := range items {
+		if it != nil {
+			return it
+		}
+	}
+	return nil
+}
+
+func parseSMSchedule(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	var sched struct {
+		Cron *struct {
+			Expression string `json:"expression"`
+			Timezone   string `json:"timezone"`
+		} `json:"cron"`
+		Interval *struct {
+			Period FlexString `json:"period"`
+			Unit   string     `json:"unit"`
+		} `json:"interval"`
+	}
+	if json.Unmarshal(trimmed, &sched) != nil {
+		return ""
+	}
+	if sched.Cron != nil && strings.TrimSpace(sched.Cron.Expression) != "" {
+		expr := strings.TrimSpace(sched.Cron.Expression)
+		if tz := strings.TrimSpace(sched.Cron.Timezone); tz != "" {
+			return expr + " (" + tz + ")"
+		}
+		return expr
+	}
+	if sched.Interval != nil && strings.TrimSpace(string(sched.Interval.Period)) != "" {
+		return strings.TrimSpace("every " + string(sched.Interval.Period) + " " + sched.Interval.Unit)
+	}
+	return ""
+}
+
+func (c *Client) parseSMIndices(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var patterns []string
+	switch trimmed[0] {
+	case '"':
+		var csv string
+		if json.Unmarshal(trimmed, &csv) == nil {
+			for _, part := range strings.Split(csv, ",") {
+				if clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(part))); clean != "" {
+					patterns = append(patterns, clean)
+				}
+			}
+		}
+	case '[':
+		var arr []string
+		if json.Unmarshal(trimmed, &arr) == nil {
+			for _, item := range arr {
+				for _, part := range strings.Split(item, ",") {
+					if clean := redact.SanitizeInline(c.scrub(strings.TrimSpace(part))); clean != "" {
+						patterns = append(patterns, clean)
+					}
+				}
+			}
+		}
+	}
+	return patterns
+}
+
+// MatchSnapshotIndexPatterns reports whether indexName is covered by an Elasticsearch SLM
+// or OpenSearch SM index pattern list (supporting wildcards and leading '-' exclusions).
+func MatchSnapshotIndexPatterns(indexName string, patterns []string) bool {
+	if indexName == "" || len(patterns) == 0 {
+		return false
+	}
+	matched := false
+	for _, rawPat := range patterns {
+		pat := strings.TrimSpace(rawPat)
+		if pat == "" {
+			continue
+		}
+		if strings.HasPrefix(pat, "-") {
+			excl := strings.TrimSpace(pat[1:])
+			if excl != "" && matchSnapshotGlob(indexName, excl) {
+				matched = false
+			}
+			continue
+		}
+		if pat == "*" || pat == "_all" || matchSnapshotGlob(indexName, pat) {
+			matched = true
+		}
+	}
+	return matched
+}
+
+func matchSnapshotGlob(name, pattern string) bool {
+	if pattern == "*" || pattern == "_all" || name == pattern {
+		return true
+	}
+	ok, err := path.Match(pattern, name)
+	return err == nil && ok
+}
+
+// UncoveredUserIndices returns sorted user indices that are neither backed by a successful/partial
+// snapshot nor matched by any enabled SLM or OpenSearch Snapshot Management policy.
+func UncoveredUserIndices(indices []IndexInfo, snaps []SnapshotInfo, policies []SnapshotPolicyInfo) []string {
+	if len(indices) == 0 {
+		return nil
+	}
+	var userIndices []string
+	for _, idx := range indices {
+		name := strings.TrimSpace(idx.Index)
+		if name == "" || IsSystemIndex(name) {
+			continue
+		}
+		userIndices = append(userIndices, name)
+	}
+	if len(userIndices) == 0 {
+		return nil
+	}
+
+	var enabledPolicies []SnapshotPolicyInfo
+	for _, p := range policies {
+		if (p.Enabled == nil || *p.Enabled) && len(p.Indices) > 0 {
+			enabledPolicies = append(enabledPolicies, p)
+		}
+	}
+
+	hasAnySnapDetail := false
+	covered := make(map[string]bool)
+	coveredStreams := make(map[string]bool)
+	for _, s := range snaps {
+		if len(s.IndexNames) > 0 || len(s.DataStreams) > 0 {
+			hasAnySnapDetail = true
+		}
+		upper := strings.ToUpper(strings.TrimSpace(s.Status))
+		if upper != "SUCCESS" && upper != "PARTIAL" {
+			continue
+		}
+		failedInSnap := make(map[string]bool, len(s.Failures)+len(s.FailedIndices))
+		for _, f := range s.Failures {
+			failedInSnap[strings.TrimSpace(f.Index)] = true
+		}
+		for _, fi := range s.FailedIndices {
+			failedInSnap[strings.TrimSpace(fi)] = true
+		}
+		for _, idxName := range s.IndexNames {
+			if !failedInSnap[idxName] {
+				covered[idxName] = true
+			}
+		}
+		for _, ds := range s.DataStreams {
+			if cleanDS := strings.TrimSpace(ds); cleanDS != "" {
+				coveredStreams[cleanDS] = true
+			}
+		}
+	}
+
+	if len(snaps) > 0 && !hasAnySnapDetail && len(enabledPolicies) == 0 {
+		return nil
+	}
+
+	var uncovered []string
+	for _, name := range userIndices {
+		if covered[name] || isBackedByCoveredDataStreamName(name, coveredStreams) {
+			continue
+		}
+		policyCovered := false
+		for _, p := range enabledPolicies {
+			if MatchSnapshotIndexPatterns(name, p.Indices) {
+				policyCovered = true
+				break
+			}
+		}
+		if !policyCovered {
+			uncovered = append(uncovered, name)
+		}
+	}
+	sort.Strings(uncovered)
+	return uncovered
+}
+
+func isBackedByCoveredDataStreamName(indexName string, coveredStreams map[string]bool) bool {
+	if len(coveredStreams) == 0 || !strings.HasPrefix(indexName, ".ds-") {
+		return false
+	}
+	for ds := range coveredStreams {
+		if strings.HasPrefix(indexName, ".ds-"+ds+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 const (

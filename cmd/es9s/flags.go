@@ -105,7 +105,7 @@ func (rt *cliRuntime) registerFlags(cmd *cobra.Command) {
 	pf.BoolVar(&rt.jsonFlag, "json", false, "Emit machine-readable JSON output (default when piped)")
 	pf.BoolVar(&rt.textFlag, "text", false, "Force human-readable text output even when piped")
 	pf.BoolVarP(&rt.shortFlag, "short", "s", false, "Print a compact summary (overrides piped JSON auto-switch)")
-	pf.BoolVarP(&rt.compactFlag, "compact", "c", false, "Emit compact single-line JSON (and collapse >32-element numeric arrays in req)")
+	pf.BoolVarP(&rt.compactFlag, "compact", "c", false, "Emit compact single-line JSON")
 	pf.BoolVar(&rt.allowWrite, "allow-write", false, "Allow mutating PUT/POST/DELETE/PATCH requests")
 	pf.BoolVar(&rt.noColor, "no-color", false, "Disable ANSI terminal colors")
 }
@@ -450,4 +450,26 @@ func appendPowerShellJSONHint(err error, body []byte) error {
 		return err
 	}
 	return exitcode.New(exitcode.CodeOf(err), err.Error()+" "+powershellQuoteHint, nil)
+}
+
+const (
+	authErrorHint    = "(hint: pass -u/--user and -p/--password, set ES_API_KEY / ES_PASSWORD, or select a configured --profile)"
+	clientNoAuthHint = " (hint: pass -u/-p, --api-key, --bearer, --aws-sigv4, or -P <profile>)"
+)
+
+func appendAuthErrorHint(err error) error {
+	if err == nil || exitcode.CodeOf(err) != exitcode.Auth {
+		return err
+	}
+	msg := err.Error()
+	if msg == "" || strings.Contains(msg, authErrorHint) {
+		return err
+	}
+	if strings.Contains(msg, clientNoAuthHint) {
+		return exitcode.New(exitcode.Auth, strings.Replace(msg, clientNoAuthHint, " "+authErrorHint, 1), nil)
+	}
+	if strings.Contains(msg, "(hint:") {
+		return err
+	}
+	return exitcode.New(exitcode.Auth, msg+" "+authErrorHint, nil)
 }

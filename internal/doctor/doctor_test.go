@@ -594,8 +594,8 @@ func TestDiagnoseLifecycleGroupingAndISM(t *testing.T) {
 func TestDiagnoseCircuitBreakersAndOptionalStatusNoops(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Parent breaker >= 92% and tripped > 0 -> SeverityCritical; fielddata tripped -> SeverityWarning;
-	// in_flight_requests tripped at < 75% -> ignored.
+	// Parent breaker >= 90% or tripped >= 85% -> SeverityCritical; fielddata and in_flight_requests
+	// tripped at low live occupancy (< 75%) -> SeverityWarning.
 	rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
 		Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
 		Health: &client.ClusterHealth{ClusterName: "es-cb", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
@@ -609,8 +609,8 @@ func TestDiagnoseCircuitBreakersAndOptionalStatusNoops(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiagnoseSnapshot failed: %v", err)
 	}
-	if rep.ExitCode != exitcode.Critical || len(rep.Findings) != 2 {
-		t.Fatalf("expected 2 breaker findings (parent critical + fielddata warning), got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+	if rep.ExitCode != exitcode.Critical || len(rep.Findings) != 3 {
+		t.Fatalf("expected 3 breaker findings (parent critical + fielddata warning + in_flight_requests warning), got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
 	}
 	parentF := rep.Findings[0]
 	if parentF.Code != "CIRCUIT_BREAKER_TRIPPED" || parentF.Severity != SeverityCritical || parentF.Nodes[0] != "es-data-02" {
@@ -622,6 +622,10 @@ func TestDiagnoseCircuitBreakersAndOptionalStatusNoops(t *testing.T) {
 	fieldF := rep.Findings[1]
 	if fieldF.Code != "CIRCUIT_BREAKER_TRIPPED" || fieldF.Severity != SeverityWarning || !strings.Contains(fieldF.Explanation, `"fielddata"`) {
 		t.Fatalf("unexpected fielddata finding: %+v", fieldF)
+	}
+	inflightF := rep.Findings[2]
+	if inflightF.Code != "CIRCUIT_BREAKER_TRIPPED" || inflightF.Severity != SeverityWarning || !strings.Contains(inflightF.Explanation, `"in_flight_requests"`) {
+		t.Fatalf("unexpected in_flight_requests finding: %+v", inflightF)
 	}
 
 	// 2. Verify 400, 401, 403, 404, 405, 501 on lifecycle/breaker endpoints produce 0 findings and 0 warnings.
@@ -1231,18 +1235,28 @@ func TestWriteBlocksClosedAliasedFixAndTargetCapping(t *testing.T) {
 }
 
 func TestDedicatedCacheTierDiskExemptionAndCircuitBreakerPressure(t *testing.T) {
-	for _, role := range []string{"f", "fr", "frozen", "data_frozen", "s", "search", "data_frozen,remote_cluster_client"} {
-		if !isDedicatedCacheTierRole(role) {
-			t.Fatalf("expected isDedicatedCacheTierRole(%q) == true", role)
+	for _, role := range []string{"f", "fr", "frozen", "data_frozen", "data_frozen,remote_cluster_client"} {
+		if !isDedicatedCacheTierRole(role, client.FlavorElasticsearch) {
+			t.Fatalf("expected ES isDedicatedCacheTierRole(%q) == true", role)
 		}
 	}
-	for _, role := range []string{"", "-", "m", "d", "df", "cf", "cdfhilmrstw", "data_hot", "data_cold", "data_content", "data_cold,data_frozen"} {
-		if isDedicatedCacheTierRole(role) {
-			t.Fatalf("expected isDedicatedCacheTierRole(%q) == false", role)
+	for _, role := range []string{"", "-", "m", "d", "s", "is", "ms", "hs", "df", "sf", "cf", "cdfhilmrstw", "data_hot", "data_cold", "data_content", "data_cold,data_frozen"} {
+		if isDedicatedCacheTierRole(role, client.FlavorElasticsearch) {
+			t.Fatalf("expected ES isDedicatedCacheTierRole(%q) == false", role)
+		}
+	}
+	for _, role := range []string{"s", "sr", "search", "data_search", "f", "frozen", "data_frozen"} {
+		if !isDedicatedCacheTierRole(role, client.FlavorOpenSearch) {
+			t.Fatalf("expected OpenSearch isDedicatedCacheTierRole(%q) == true", role)
+		}
+	}
+	for _, role := range []string{"d", "ds", "dimr", "data"} {
+		if isDedicatedCacheTierRole(role, client.FlavorOpenSearch) {
+			t.Fatalf("expected OpenSearch isDedicatedCacheTierRole(%q) == false", role)
 		}
 	}
 
-	// Dedicated data_frozen at 97% disk plus old low-pressure breaker trips exits OK (0).
+	// Dedicated data_frozen at 97% disk is exempted from watermarks; low-occupancy tripped breakers warn.
 	rep, err := DiagnoseSnapshot(context.Background(), nil, Snapshot{
 		Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
 		Health: &client.ClusterHealth{ClusterName: "es-frozen", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
@@ -1262,16 +1276,16 @@ func TestDedicatedCacheTierDiskExemptionAndCircuitBreakerPressure(t *testing.T) 
 	if rep.Summary.MaxDiskUsedPercent != 45.0 || rep.Summary.MaxHeapPercent != 62 {
 		t.Fatalf("expected frozen disk exempted from MaxDiskUsedPercent while tracking MaxHeapPercent, got %+v", rep.Summary)
 	}
-	if rep.ExitCode != exitcode.OK || len(rep.Findings) != 3 {
-		t.Fatalf("expected ExitCode=0 with 3 SeverityInfo historical breaker findings, got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+	if rep.ExitCode != exitcode.Warning || len(rep.Findings) != 3 {
+		t.Fatalf("expected ExitCode=1 with 3 SeverityWarning tripped breaker findings, got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
 	}
 	for _, f := range rep.Findings {
-		if f.Severity != SeverityInfo || !strings.Contains(f.Explanation, "since JVM start (current estimated") {
-			t.Fatalf("expected SeverityInfo and cumulative-counter explanation, got %+v", f)
+		if f.Severity != SeverityWarning || !strings.Contains(f.Explanation, "since JVM start (current estimated") {
+			t.Fatalf("expected SeverityWarning and cumulative-counter explanation, got %+v", f)
 		}
 	}
 
-	// Imminent >=90% breaker pressure with Tripped==0 -> SeverityWarning (ExitCode 1).
+	// Imminent >=90% fielddata pressure with Tripped==0 -> SeverityWarning (ExitCode 1).
 	imminentRep, err := DiagnoseSnapshot(context.Background(), nil, Snapshot{
 		Health: &client.ClusterHealth{ClusterName: "es-imminent", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
 		Breakers: []client.CircuitBreakerStat{
@@ -1287,6 +1301,277 @@ func TestDedicatedCacheTierDiskExemptionAndCircuitBreakerPressure(t *testing.T) 
 	if !strings.Contains(imminentRep.Findings[0].Explanation, `at 91.5% of "fielddata" circuit breaker limit (0 trips so far, imminent trip risk)`) {
 		t.Fatalf("unexpected imminent breaker explanation: %q", imminentRep.Findings[0].Explanation)
 	}
+}
+
+func TestElasticsearchDataContentRoleDiskWatermarksVsOpenSearchSearchCache(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ES role s and combined content roles fire high and flood watermarks", func(t *testing.T) {
+		for _, role := range []string{"s", "is", "ms", "hs"} {
+			highRep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+				Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+				Health: &client.ClusterHealth{ClusterName: "es-content", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+				Nodes: []client.NodeInfo{
+					{Name: "content-01", Role: role, HeapPercent: 50, DiskUsedPercent: 91.0, DiskAvailBytes: 80 << 30},
+				},
+			})
+			if err != nil {
+				t.Fatalf("role %q high watermark DiagnoseSnapshot failed: %v", role, err)
+			}
+			if len(highRep.Findings) != 1 || highRep.Findings[0].Code != "DISK_HIGH_WATERMARK" || highRep.Summary.MaxDiskUsedPercent != 91.0 {
+				t.Fatalf("role %q at 91%% expected DISK_HIGH_WATERMARK, got summary=%+v findings=%+v", role, highRep.Summary, highRep.Findings)
+			}
+
+			floodRep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+				Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+				Health: &client.ClusterHealth{ClusterName: "es-content", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+				Nodes: []client.NodeInfo{
+					{Name: "content-01", Role: role, HeapPercent: 50, DiskUsedPercent: 96.0, DiskAvailBytes: 30 << 30},
+				},
+			})
+			if err != nil {
+				t.Fatalf("role %q flood watermark DiagnoseSnapshot failed: %v", role, err)
+			}
+			if len(floodRep.Findings) != 1 || floodRep.Findings[0].Code != "DISK_FLOOD_WATERMARK" || floodRep.ExitCode != exitcode.Critical {
+				t.Fatalf("role %q at 96%% expected critical DISK_FLOOD_WATERMARK, got exit=%d findings=%+v", role, floodRep.ExitCode, floodRep.Findings)
+			}
+		}
+	})
+
+	t.Run("ES role f and OpenSearch role s remain exempted from local disk watermarks", func(t *testing.T) {
+		esFrozen, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+			Health: &client.ClusterHealth{ClusterName: "es-frozen", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+			Nodes: []client.NodeInfo{
+				{Name: "frozen-01", Role: "f", HeapPercent: 50, DiskUsedPercent: 96.5, DiskAvailBytes: 20 << 30},
+			},
+		})
+		if err != nil {
+			t.Fatalf("ES frozen DiagnoseSnapshot failed: %v", err)
+		}
+		if esFrozen.ExitCode != exitcode.OK || len(esFrozen.Findings) != 0 {
+			t.Fatalf("expected ES role=f exempted, got exit=%d findings=%+v", esFrozen.ExitCode, esFrozen.Findings)
+		}
+
+		osSearchCache, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Info:   &client.ClusterInfo{Flavor: client.FlavorOpenSearch, Version: "2.18.0"},
+			Health: &client.ClusterHealth{ClusterName: "os-search", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+			Nodes: []client.NodeInfo{
+				{Name: "search-01", Role: "s", HeapPercent: 50, DiskUsedPercent: 96.5, DiskAvailBytes: 20 << 30},
+			},
+		})
+		if err != nil {
+			t.Fatalf("OpenSearch role=s DiagnoseSnapshot failed: %v", err)
+		}
+		if osSearchCache.ExitCode != exitcode.OK || len(osSearchCache.Findings) != 0 {
+			t.Fatalf("expected OpenSearch role=s exempted, got exit=%d findings=%+v", osSearchCache.ExitCode, osSearchCache.Findings)
+		}
+	})
+}
+
+func TestCircuitBreakerVariantsEscalationAndJVMHeapCorrelation(t *testing.T) {
+	ctx := context.Background()
+
+	// All breaker variants tripped with low live occupancy (<75%) warn; ratio >= 85% or parent >= 90% escalates to CRIT.
+	rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+		Info:   &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+		Health: &client.ClusterHealth{ClusterName: "es-breakers", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
+		Breakers: []client.CircuitBreakerStat{
+			{NodeName: "n1", Name: "inflight_requests", LimitBytes: 1000, EstimatedBytes: 50, Tripped: 4},
+			{NodeName: "n1", Name: "accounting", LimitBytes: 1000, EstimatedBytes: 120, Tripped: 1},
+			{NodeName: "n1", Name: "eql_sequence", LimitBytes: 1000, EstimatedBytes: 80, Tripped: 2},
+			{NodeName: "n1", Name: "model_inference", LimitBytes: 1000, EstimatedBytes: 90, Tripped: 3},
+			{NodeName: "n1", Name: "knn", LimitBytes: 1000, EstimatedBytes: 860, Tripped: 1},
+			{NodeName: "n2", Name: "parent", LimitBytes: 1000, EstimatedBytes: 910, Tripped: 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiagnoseSnapshot failed: %v", err)
+	}
+	if len(rep.Findings) != 6 {
+		t.Fatalf("expected 6 breaker findings, got %+v", rep.Findings)
+	}
+	byBreaker := make(map[string]Severity)
+	for _, f := range rep.Findings {
+		for _, name := range []string{"parent", "inflight_requests", "accounting", "eql_sequence", "model_inference", "knn"} {
+			if strings.Contains(f.Explanation, `"`+name+`"`) {
+				byBreaker[name] = f.Severity
+			}
+		}
+	}
+	if byBreaker["parent"] != SeverityCritical || byBreaker["knn"] != SeverityCritical {
+		t.Fatalf("expected parent >=90%% and knn tripped >=85%% as critical, got %+v", byBreaker)
+	}
+	for _, warnName := range []string{"inflight_requests", "accounting", "eql_sequence", "model_inference"} {
+		if byBreaker[warnName] != SeverityWarning {
+			t.Fatalf("expected %s tripped at low occupancy to warn, got %+v", warnName, byBreaker)
+		}
+	}
+
+	// G1GC sawtooth at 81% standalone does not alert; 81% with parent breaker trip or GC pressure fires JVM_HEAP_HIGH.
+	sawtoothRep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+		Health: &client.ClusterHealth{ClusterName: "es-gc", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+		Nodes:  []client.NodeInfo{{Name: "n1", Role: "d", HeapPercent: 81, DiskUsedPercent: 30}},
+	})
+	if err != nil || len(sawtoothRep.Findings) != 0 || sawtoothRep.ExitCode != exitcode.OK {
+		t.Fatalf("expected 81%% standalone heap to avoid G1GC false alarm, got err=%v rep=%+v", err, sawtoothRep)
+	}
+
+	corrRep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+		Health: &client.ClusterHealth{ClusterName: "es-gc", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+		Nodes:  []client.NodeInfo{{Name: "n1", Role: "d", HeapPercent: 79, DiskUsedPercent: 30}},
+		Breakers: []client.CircuitBreakerStat{
+			{NodeName: "n1", Name: "parent", LimitBytes: 1000, EstimatedBytes: 600, Tripped: 1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("correlated heap DiagnoseSnapshot failed: %v", err)
+	}
+	foundHeapHigh := false
+	for _, f := range corrRep.Findings {
+		if f.Code == "JVM_HEAP_HIGH" && f.Severity == SeverityWarning {
+			foundHeapHigh = true
+		}
+	}
+	if !foundHeapHigh {
+		t.Fatalf("expected JVM_HEAP_HIGH warning when 79%% heap is paired with parent breaker trip, got %+v", corrRep.Findings)
+	}
+}
+
+func TestCatNodesAuthRBACExitOKAndDomainRules(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("HTTP 401/403 NodesErr is benign on healthy GREEN cluster", func(t *testing.T) {
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Info:     &client.ClusterInfo{Flavor: client.FlavorElasticsearch, Version: "8.17.0"},
+			Health:   &client.ClusterHealth{ClusterName: "rbac-es", Status: "green", NumberOfNodes: 3, NumberOfDataNodes: 3},
+			NodesErr: exitcode.New(exitcode.Auth, "authorization failed on /_cat/nodes (HTTP 403)", nil),
+		})
+		if err != nil {
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
+		}
+		if rep.ExitCode != exitcode.OK || len(rep.Warnings) != 1 {
+			t.Fatalf("expected ExitCode=0 with 1 benign warning for 403 _cat/nodes on GREEN cluster, got exit=%d warnings=%v", rep.ExitCode, rep.Warnings)
+		}
+	})
+
+	t.Run("SHARD_OVERSHARDING flags tiny multi-shard indices and skips tiny 0-doc placeholders", func(t *testing.T) {
+		daily := make([]client.IndexInfo, 0, 24)
+		for i := 1; i <= 24; i++ {
+			daily = append(daily, client.IndexInfo{
+				Index:         "audit-2026-01-" + itoaTest(i),
+				Health:        "green",
+				Status:        "open",
+				Primary:       1,
+				Replica:       1,
+				DocsCount:     200,
+				PriStoreBytes: 2 << 20,
+				StoreBytes:    4 << 20,
+			})
+		}
+		rep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health:      &client.ClusterHealth{ClusterName: "es-shd", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
+			Operational: &client.IndexOperationalSnapshot{Indices: daily},
+		})
+		if err != nil {
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
+		}
+		if rep.ExitCode != exitcode.Warning || len(rep.Findings) != 1 || rep.Findings[0].Code != "SHARD_OVERSHARDING" {
+			t.Fatalf("expected SHARD_OVERSHARDING warning, got exit=%d findings=%+v", rep.ExitCode, rep.Findings)
+		}
+		if !strings.Contains(rep.Findings[0].Fix, "_shrink") {
+			t.Fatalf("expected _shrink guidance in SHARD_OVERSHARDING fix, got %q", rep.Findings[0].Fix)
+		}
+
+		// 25 empty 0-doc placeholder indices with pri <= 3 must not trigger SHARD_OVERSHARDING.
+		placeholders := make([]client.IndexInfo, 0, 25)
+		for i := 1; i <= 25; i++ {
+			placeholders = append(placeholders, client.IndexInfo{
+				Index:   "empty-" + itoaTest(i),
+				Health:  "green",
+				Status:  "open",
+				Primary: 1,
+			})
+		}
+		emptyRep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health:      &client.ClusterHealth{ClusterName: "es-empty", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+			Operational: &client.IndexOperationalSnapshot{Indices: placeholders},
+		})
+		if err != nil || len(emptyRep.Findings) != 0 {
+			t.Fatalf("expected 0-doc pri<=3 placeholders not to trigger SHARD_OVERSHARDING, got err=%v findings=%+v", err, emptyRep.Findings)
+		}
+	})
+
+	t.Run("JVM_COMPRESSED_OOPS_EXCEEDED flags heap strictly between 32 GiB and 48 GiB", func(t *testing.T) {
+		okRep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{ClusterName: "es-heap", Status: "green", NumberOfNodes: 2, NumberOfDataNodes: 2},
+			Nodes: []client.NodeInfo{
+				{Name: "n-31g", Role: "d", HeapPercent: 50, DiskUsedPercent: 30},
+				{Name: "n-48g", Role: "d", HeapPercent: 50, DiskUsedPercent: 30},
+			},
+			NodeHeapMaxBytes: map[string]int64{
+				"n-31g": 31 << 30,
+				"n-48g": 48 << 30,
+			},
+		})
+		if err != nil || len(okRep.Findings) != 0 {
+			t.Fatalf("expected 31 GiB and 48 GiB heaps to pass without OOPs warning, got err=%v findings=%+v", err, okRep.Findings)
+		}
+
+		cliffRep, err := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{ClusterName: "es-heap", Status: "green", NumberOfNodes: 1, NumberOfDataNodes: 1},
+			Nodes:  []client.NodeInfo{{Name: "n-36g", Role: "d", HeapPercent: 50, DiskUsedPercent: 30}},
+			NodeHeapMaxBytes: map[string]int64{
+				"n-36g": 36 << 30,
+			},
+		})
+		if err != nil {
+			t.Fatalf("DiagnoseSnapshot failed: %v", err)
+		}
+		if cliffRep.ExitCode != exitcode.Warning || len(cliffRep.Findings) != 1 || cliffRep.Findings[0].Code != "JVM_COMPRESSED_OOPS_EXCEEDED" {
+			t.Fatalf("expected JVM_COMPRESSED_OOPS_EXCEEDED warning, got exit=%d findings=%+v", cliffRep.ExitCode, cliffRep.Findings)
+		}
+	})
+
+	t.Run("CLUSTER_PENDING_TASKS_BACKLOG warns and escalates on count or queue wait", func(t *testing.T) {
+		okRep, _ := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health:                      &client.ClusterHealth{ClusterName: "es-pt", Status: "green", NumberOfPendingTasks: 9},
+			TaskMaxWaitingInQueueMillis: 4999,
+		})
+		if len(okRep.Findings) != 0 {
+			t.Fatalf("expected no pending-tasks finding below thresholds, got %+v", okRep.Findings)
+		}
+
+		warnCountRep, _ := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{ClusterName: "es-pt", Status: "green", NumberOfPendingTasks: 12},
+		})
+		if len(warnCountRep.Findings) != 1 || warnCountRep.Findings[0].Code != "CLUSTER_PENDING_TASKS_BACKLOG" || warnCountRep.Findings[0].Severity != SeverityWarning {
+			t.Fatalf("expected WARN CLUSTER_PENDING_TASKS_BACKLOG for 12 tasks, got %+v", warnCountRep.Findings)
+		}
+
+		warnWaitRep, _ := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health:                      &client.ClusterHealth{ClusterName: "es-pt", Status: "green", NumberOfPendingTasks: 2},
+			TaskMaxWaitingInQueueMillis: 6000,
+		})
+		if len(warnWaitRep.Findings) != 1 || warnWaitRep.Findings[0].Code != "CLUSTER_PENDING_TASKS_BACKLOG" || warnWaitRep.Findings[0].Severity != SeverityWarning {
+			t.Fatalf("expected WARN CLUSTER_PENDING_TASKS_BACKLOG for 6000ms wait, got %+v", warnWaitRep.Findings)
+		}
+
+		critCountRep, _ := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health: &client.ClusterHealth{ClusterName: "es-pt", Status: "green", NumberOfPendingTasks: 55},
+		})
+		if len(critCountRep.Findings) != 1 || critCountRep.Findings[0].Code != "CLUSTER_PENDING_TASKS_BACKLOG" || critCountRep.Findings[0].Severity != SeverityCritical || critCountRep.ExitCode != exitcode.Critical {
+			t.Fatalf("expected CRIT CLUSTER_PENDING_TASKS_BACKLOG for 55 tasks, got exit=%d findings=%+v", critCountRep.ExitCode, critCountRep.Findings)
+		}
+
+		critWaitRep, _ := DiagnoseSnapshot(ctx, nil, Snapshot{
+			Health:                      &client.ClusterHealth{ClusterName: "es-pt", Status: "green", NumberOfPendingTasks: 3},
+			TaskMaxWaitingInQueueMillis: 31000,
+		})
+		if len(critWaitRep.Findings) != 1 || critWaitRep.Findings[0].Code != "CLUSTER_PENDING_TASKS_BACKLOG" || critWaitRep.Findings[0].Severity != SeverityCritical {
+			t.Fatalf("expected CRIT CLUSTER_PENDING_TASKS_BACKLOG for 31000ms wait, got %+v", critWaitRep.Findings)
+		}
+	})
 }
 
 func TestFlavorCoordinatedDiagnoseESAndOpErrWarning(t *testing.T) {

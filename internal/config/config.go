@@ -292,50 +292,12 @@ func Save(path string, f *File) error {
 		f.Profiles = map[string]Profile{}
 	}
 
-	target, err := resolveWriteTarget(path)
-	if err != nil {
-		return fmt.Errorf("resolve config target %s: %w", path, err)
-	}
-
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create config directory %s: %w", dir, err)
-	}
-
 	data, err := yaml.Marshal(f)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-
-	tmp, err := os.CreateTemp(dir, ".es9s-config-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp config: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-	}
-
-	if err := tmp.Chmod(0o600); err != nil {
-		cleanup()
-		return fmt.Errorf("set config permissions: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return fmt.Errorf("write temp config: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return fmt.Errorf("sync temp config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("close temp config: %w", err)
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("replace config %s: %w", target, err)
+	if err := WriteAtomic0600(path, data); err != nil {
+		return fmt.Errorf("write config %s: %w", path, err)
 	}
 	return nil
 }
@@ -511,7 +473,17 @@ func ParseHeaders(lines []string) (map[string]string, error) {
 	return out, nil
 }
 
-// ValidateHeader checks that an HTTP header name and value are safe and do not override Host.
+var blockedOverrideHeaders = map[string]struct{}{
+	"x-http-method-override": {},
+	"x-http-method":          {},
+	"x-method-override":      {},
+	"x-original-url":         {},
+	"x-rewrite-url":          {},
+	"x-url-override":         {},
+}
+
+// ValidateHeader checks that an HTTP header name and value are safe and do not override
+// Host or HTTP method/URL routing headers.
 func ValidateHeader(name, val string) error {
 	if name == "" {
 		return exitcode.New(exitcode.BadRequest, "invalid HTTP header: header name cannot be empty", nil)
@@ -524,6 +496,9 @@ func ValidateHeader(name, val string) error {
 	}
 	if strings.EqualFold(name, "Host") {
 		return exitcode.New(exitcode.BadRequest, "custom HTTP header cannot override Host", nil)
+	}
+	if _, blocked := blockedOverrideHeaders[strings.ToLower(name)]; blocked {
+		return exitcode.New(exitcode.BadRequest, fmt.Sprintf("custom HTTP header %q is not allowed", redact.SanitizeInline(name)), nil)
 	}
 	return nil
 }
@@ -597,8 +572,10 @@ var maskedAmbientClusterEnvVars = map[string]struct{}{
 	"ES_INSECURE":                {},
 	"ES_KEY":                     {},
 	"ES_PASSWORD":                {},
+	"ES_TOKEN":                   {},
 	"ES_URL":                     {},
 	"ES_USER":                    {},
+	"ES_USERNAME":                {},
 	"OPENSEARCH_API_KEY":         {},
 	"OPENSEARCH_BEARER_TOKEN":    {},
 	"OPENSEARCH_CACERT":          {},
@@ -607,8 +584,10 @@ var maskedAmbientClusterEnvVars = map[string]struct{}{
 	"OPENSEARCH_INSECURE":        {},
 	"OPENSEARCH_KEY":             {},
 	"OPENSEARCH_PASSWORD":        {},
+	"OPENSEARCH_TOKEN":           {},
 	"OPENSEARCH_URL":             {},
 	"OPENSEARCH_USER":            {},
+	"OPENSEARCH_USERNAME":        {},
 }
 
 // MaskAmbientClusterEnv wraps baseEnv so ambient single-cluster ES9S_*, ES_*,
@@ -700,7 +679,11 @@ func Resolve(file *File, env func(string) string, ov Overrides) (Resolved, error
 	if err != nil {
 		return Resolved{}, err
 	}
-	if err := applyEnvOverrides(&res, env, &missingEnv); err != nil {
+	envForOverrides := env
+	if shouldIsolateAmbientEnv(env, ov) {
+		envForOverrides = MaskAmbientClusterEnv(env)
+	}
+	if err := applyEnvOverrides(&res, envForOverrides, &missingEnv); err != nil {
 		return Resolved{}, err
 	}
 	if err := applyFlagOverrides(&res, ov, &missingEnv); err != nil {
@@ -757,7 +740,24 @@ func shouldApplyImplicitProfile(file *File, activeName string, env func(string) 
 	return strings.EqualFold(profOrigin, ovOrigin)
 }
 
-func effectiveOverrideTargetURL(env func(string) string, ov Overrides) (string, bool) {
+func shouldIsolateAmbientEnv(env func(string) string, ov Overrides) bool {
+	cliURL, hasCLI := explicitCLITargetURL(ov)
+	if !hasCLI {
+		return false
+	}
+	envURL, hasEnv := ambientEnvTargetURL(env)
+	if !hasEnv {
+		return false
+	}
+	cliOrigin, ok1 := parseOrigin(cliURL)
+	envOrigin, ok2 := parseOrigin(envURL)
+	if !ok1 || !ok2 {
+		return true
+	}
+	return !strings.EqualFold(cliOrigin, envOrigin)
+}
+
+func explicitCLITargetURL(ov Overrides) (string, bool) {
 	if strings.TrimSpace(ov.URL) != "" {
 		return strings.TrimSpace(ov.URL), true
 	}
@@ -768,6 +768,10 @@ func effectiveOverrideTargetURL(env func(string) string, ov Overrides) (string, 
 		}
 		return parsed, true
 	}
+	return "", false
+}
+
+func ambientEnvTargetURL(env func(string) string) (string, bool) {
 	if envURL := firstNonEmpty(env("ES9S_URL"), env("ES_URL"), env("ELASTICSEARCH_URL"), env("OPENSEARCH_URL")); envURL != "" {
 		return envURL, true
 	}
@@ -781,12 +785,39 @@ func effectiveOverrideTargetURL(env func(string) string, ov Overrides) (string, 
 	return "", false
 }
 
+func effectiveOverrideTargetURL(env func(string) string, ov Overrides) (string, bool) {
+	if cliURL, ok := explicitCLITargetURL(ov); ok {
+		return cliURL, true
+	}
+	return ambientEnvTargetURL(env)
+}
+
 func parseOrigin(raw string) (string, bool) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "", false
 	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), true
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port, true
+	}
+	return scheme + "://" + host, true
 }
 
 func applyProfileConfig(res *Resolved, file *File, profileName string, env func(string) string) (missingProfileEnv, error) {

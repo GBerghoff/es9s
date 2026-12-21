@@ -346,3 +346,132 @@ func TestIsSensitiveHeaderAndScrubSensitiveJSON(t *testing.T) {
 		t.Fatalf("expected plain text untouched, got %q", got)
 	}
 }
+
+func TestScrubSecretsPreScreenAndTokenPatterns(t *testing.T) {
+	for key := range sensitiveQueryParams {
+		sample := "GET /_search?" + key + "=secretval123&ok=1"
+		if !MightContainSecret(sample) {
+			t.Fatalf("MightContainSecret(%q) = false, want true", sample)
+		}
+		got := ScrubSecrets(sample)
+		want := "GET /_search?" + key + "=[REDACTED]&ok=1"
+		if got != want {
+			t.Fatalf("ScrubSecrets(%q) = %q, want %q", sample, got, want)
+		}
+	}
+
+	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImFkbWluIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	cases := []struct {
+		name string
+		in   string
+		leak string
+	}{
+		{"stripe live key", `key=sk-live-secret9876543210`, "secret9876543210"},
+		{"stripe underscore key", `token=sk_live_51AbCdEfGhIjKlMnOpQr`, "51AbCdEfGhIjKlMnOpQr"},
+		{"stripe restricted key", `token=rk_live_9876543210abcdef`, "9876543210abcdef"},
+		{"stripe publishable live key", `token=pk_live_1234567890abcdef`, "1234567890abcdef"},
+		{"aws access key", `aws=AKIAIOSFODNN7EXAMPLE`, "AKIAIOSFODNN7EXAMPLE"},
+		{"aws sts key", `aws=ASIAIOSFODNN7EXAMPLE`, "ASIAIOSFODNN7EXAMPLE"},
+		{"github classic pat", `gh=ghp_1234567890abcdefghij1234567890`, "ghp_1234567890"},
+		{"github fine grained pat", `gh=github_pat_11ABCDEFG_1234567890abcdefghij`, "github_pat_11ABCDEFG"},
+		{"gitlab pat", `gl=glpat-AbCdEfGhIjKlMnOpQrSt`, "glpat-AbCdEfGhIjKlMnOpQrSt"},
+		{"slack bot token", `sl=xoxb-1234567890-abcdef123456`, "xoxb-1234567890"},
+		{"standalone bearer jwt", `Bearer ` + jwt, "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"},
+		{"standalone jwt", `jwt=` + jwt, "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"},
+		{"schemeless slack webhook", `notify hooks.slack.com/services/T111/B222/SecretTail999 done`, "SecretTail999"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !MightContainSecret(tc.in) {
+				t.Fatalf("MightContainSecret(%q) = false, want true", tc.in)
+			}
+			got := ScrubSecrets(tc.in)
+			if strings.Contains(got, tc.leak) {
+				t.Fatalf("ScrubSecrets(%q) leaked %q in %q", tc.in, tc.leak, got)
+			}
+			if ScrubSecrets(got) != got {
+				t.Fatalf("ScrubSecrets not idempotent: %q -> %q", got, ScrubSecrets(got))
+			}
+		})
+	}
+
+	clean := `{"took":4,"hits":{"total":{"value":42,"relation":"eq"},"hits":[{"_index":"logs-2026","_id":"1","_source":{"service":"checkout","status":200,"latency_ms":12.5,"message":"order completed"}}]}}`
+	if MightContainSecret(clean) {
+		t.Fatalf("expected MightContainSecret false on clean JSON")
+	}
+	allocs := testing.AllocsPerRun(200, func() {
+		if got := ScrubSecrets(clean); got != clean {
+			t.Fatalf("clean JSON altered: %q", got)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs on clean ScrubSecrets fast path, got %.1f", allocs)
+	}
+}
+
+func TestScrubJSONValuesAndSensitiveYAML(t *testing.T) {
+	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePayload12345"
+	rawJSON := []byte(`{"id":1734468010123456789,"msg":"Authorization: Digest username=\"admin\", response=\"deadbeef\"","key":"sk-live-secret123456","aws":"AKIAIOSFODNN7EXAMPLE","auth":"Bearer ` + jwt + `","url":"https://user:pass@db.internal:5432/app","hook":"https://hooks.slack.com/services/T1/B2/SlackTok999"}`)
+	scrubbed, ok := ScrubJSONValues(rawJSON, func(s string) string { return ScrubSecrets(s) })
+	if !ok {
+		t.Fatal("expected ScrubJSONValues to recognize valid JSON")
+	}
+	var parsed map[string]any
+	dec := json.NewDecoder(bytes.NewReader(scrubbed))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err != nil {
+		t.Fatalf("ScrubJSONValues produced invalid JSON: %v (%s)", err, scrubbed)
+	}
+	outStr := string(scrubbed)
+	for _, leaked := range []string{"deadbeef", "secret123456", "AKIAIOSFODNN7EXAMPLE", "signaturePayload12345", "user:pass", "SlackTok999"} {
+		if strings.Contains(outStr, leaked) {
+			t.Fatalf("ScrubJSONValues leaked %q in %s", leaked, outStr)
+		}
+	}
+	if !strings.Contains(outStr, "1734468010123456789") {
+		t.Fatalf("ScrubJSONValues lost 64-bit integer precision: %s", outStr)
+	}
+
+	ndjson := []byte("{\"msg\":\"ok\"}\n{\"msg\":\"sk-live-ndjsonsecret123\"}\n")
+	scrubbedND, okND := ScrubJSONValues(ndjson, func(s string) string { return ScrubSecrets(s) })
+	if !okND || strings.Contains(string(scrubbedND), "ndjsonsecret123") {
+		t.Fatalf("ScrubJSONValues failed on NDJSON: ok=%v out=%q", okND, scrubbedND)
+	}
+
+	yamlIn := []byte("persistent:\n  cluster.name: prod\n  s3.client.default.secret_key: TopSecretYamlKey\n  xpack.security.authc.realms.ldap.l1.secure_bind_password: LdapYamlPass\n")
+	yamlOut := string(ScrubSensitiveYAML(yamlIn))
+	if strings.Contains(yamlOut, "TopSecretYamlKey") || strings.Contains(yamlOut, "LdapYamlPass") {
+		t.Fatalf("ScrubSensitiveYAML leaked secret: %s", yamlOut)
+	}
+	if !strings.Contains(yamlOut, "cluster.name: prod") {
+		t.Fatalf("ScrubSensitiveYAML altered non-secret field: %s", yamlOut)
+	}
+}
+
+func BenchmarkScrubSecretsCleanJSON(b *testing.B) {
+	chunk := `{"_index":"logs-app-2026.12.20","_id":"doc-0001","_score":1.0,"_source":{"timestamp":"2026-12-20T12:00:00Z","service":"payments","status":200,"latency_ms":14.2,"region":"us-east-1","message":"processed checkout request cleanly"}},`
+	clean := `{"took":5,"timed_out":false,"hits":{"total":{"value":100,"relation":"eq"},"hits":[` + strings.Repeat(chunk, 64) + `{}]}}`
+	b.SetBytes(int64(len(clean)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := ScrubSecrets(clean); len(got) != len(clean) {
+			b.Fatal("unexpected length change")
+		}
+	}
+}
+
+func BenchmarkScrubSecretsClean25MB(b *testing.B) {
+	chunk := `{"_index":"logs-app-2026.12.20","_id":"doc-0001","_score":1.0,"_source":{"timestamp":"2026-12-20T12:00:00Z","service":"payments","status":200,"latency_ms":14.2,"region":"us-east-1","message":"processed checkout request cleanly"}},`
+	reps := (25 << 20) / len(chunk)
+	clean := `{"hits":[` + strings.Repeat(chunk, reps) + `{}]}`
+	b.SetBytes(int64(len(clean)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := ScrubSecrets(clean); len(got) != len(clean) {
+			b.Fatal("unexpected length change")
+		}
+	}
+}

@@ -164,6 +164,7 @@ func executeCLI(rt *cliRuntime, args []string) error {
 	if !errors.As(err, &ce) {
 		err = exitcode.New(exitcode.BadRequest, err.Error(), nil)
 	}
+	err = appendAuthErrorHint(err)
 
 	if rt.useJSON() && cw.n == 0 && err.Error() != "" {
 		_ = rt.writeJSON(map[string]any{

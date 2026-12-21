@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -15,19 +16,31 @@ import (
 const (
 	maxExplainGroups           = 5
 	minGreenHighDiskAvailBytes = int64(200) << 30
+	compressedOOPsMinBytes     = int64(32) << 30
+	compressedOOPsMaxBytes     = int64(48) << 30
+	overshardingMinPrimaries   = 20
+	overshardingMaxAvgBytes    = int64(10) << 20
+	overshardingMaxTotalBytes  = int64(200) << 20
+	pendingTasksWarnCount      = 10
+	pendingTasksCritCount      = 50
+	pendingTasksWarnWaitMs     = int64(5000)
+	pendingTasksCritWaitMs     = int64(30000)
 )
 
 // Snapshot holds pre-fetched cluster telemetry passed to DiagnoseSnapshot.
 type Snapshot struct {
-	Info            *client.ClusterInfo
-	Health          *client.ClusterHealth
-	Nodes           []client.NodeInfo
-	NodesErr        error
-	Shards          []client.ShardInfo
-	ShardsErr       error
-	LifecycleErrors []client.LifecycleError
-	Breakers        []client.CircuitBreakerStat
-	Operational     *client.IndexOperationalSnapshot
+	Info                        *client.ClusterInfo
+	Health                      *client.ClusterHealth
+	Nodes                       []client.NodeInfo
+	NodesErr                    error
+	Shards                      []client.ShardInfo
+	ShardsErr                   error
+	LifecycleErrors             []client.LifecycleError
+	Breakers                    []client.CircuitBreakerStat
+	Operational                 *client.IndexOperationalSnapshot
+	NodeHeapMaxBytes            map[string]int64
+	NodeGCPressure              map[string]bool
+	TaskMaxWaitingInQueueMillis int64
 }
 
 // ClusterSummary aggregates high-level cluster capacity and shard state.
@@ -270,14 +283,19 @@ func DiagnoseSnapshot(ctx context.Context, c *client.Client, snap Snapshot) (*Re
 			rep.benignWarnings++
 		} else {
 			rep.Warnings = append(rep.Warnings, fmt.Sprintf("could not query _cat/nodes: %v", snap.NodesErr))
+			if exitcode.CodeOf(snap.NodesErr) == exitcode.Auth {
+				rep.benignWarnings++
+			}
 		}
 	} else {
-		rep.Findings = append(rep.Findings, checkNodeResources(snap.Nodes, status, &rep.Summary)...)
+		rep.Findings = append(rep.Findings, checkNodeResources(snap.Nodes, flavor, status, snap.Breakers, snap.NodeHeapMaxBytes, snap.NodeGCPressure, &rep.Summary)...)
 	}
 
+	rep.Findings = append(rep.Findings, checkPendingTasksBacklog(snap.Health, snap.TaskMaxWaitingInQueueMillis)...)
 	rep.Findings = append(rep.Findings, checkCircuitBreakers(snap.Breakers)...)
 	rep.Findings = append(rep.Findings, checkLifecycleErrors(snap.LifecycleErrors, flavor)...)
 	rep.Findings = append(rep.Findings, checkIndexOperationalStates(snap.Operational, status)...)
+	rep.Findings = append(rep.Findings, checkShardOversharding(snap.Operational)...)
 
 	if snap.ShardsErr != nil {
 		if exitcode.CodeOf(snap.ShardsErr) == exitcode.Connection {
@@ -418,7 +436,7 @@ func isDataCapableRole(role string) bool {
 	return IsDataCapableRole(role)
 }
 
-func isDedicatedCacheTierRole(role string) bool {
+func isDedicatedCacheTierRole(role string, flavor client.Flavor) bool {
 	r := strings.ToLower(strings.TrimSpace(role))
 	if r == "" || r == "-" || !IsDataCapableRole(r) {
 		return false
@@ -429,9 +447,15 @@ func isDedicatedCacheTierRole(role string) bool {
 	sawCacheRole := false
 	for _, tok := range tokens {
 		switch tok {
-		case "frozen", "data_frozen", "search", "data_search":
+		case "frozen", "data_frozen":
 			sawCacheRole = true
 			continue
+		case "search", "data_search":
+			if flavor == client.FlavorOpenSearch || flavor == client.FlavorUnknown {
+				sawCacheRole = true
+				continue
+			}
+			return false
 		}
 		if dataCapable, isWord := classifyWordNodeRole(tok); isWord {
 			if dataCapable {
@@ -439,11 +463,22 @@ func isDedicatedCacheTierRole(role string) bool {
 			}
 			continue
 		}
-		if strings.ContainsAny(tok, "dhwc") {
-			return false
-		}
-		if strings.ContainsAny(tok, "fs") {
-			sawCacheRole = true
+		if flavor == client.FlavorOpenSearch {
+			if strings.ContainsAny(tok, "dhwc") {
+				return false
+			}
+			if strings.ContainsAny(tok, "fs") {
+				sawCacheRole = true
+			}
+		} else {
+			// In Elasticsearch _cat/nodes, 's' is data_content (primary hot/content data tier)
+			// and 'f' is data_frozen. Only 'f' without d/h/s/w/c is a dedicated cache tier.
+			if strings.ContainsAny(tok, "dhswc") {
+				return false
+			}
+			if strings.ContainsRune(tok, 'f') {
+				sawCacheRole = true
+			}
 		}
 	}
 	return sawCacheRole
@@ -473,18 +508,73 @@ func classifyWordNodeRole(tok string) (dataCapable bool, isWord bool) {
 	return false, false
 }
 
-func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *ClusterSummary) []Finding {
+func nodeHeapMaxBytes(n client.NodeInfo, overrides map[string]int64) int64 {
+	if overrides != nil {
+		if v := overrides[n.Name]; v > 0 {
+			return v
+		}
+	}
+	rv := reflect.ValueOf(n)
+	if f := rv.FieldByName("HeapMaxBytes"); f.IsValid() && f.CanInt() {
+		return f.Int()
+	}
+	return 0
+}
+
+func nodeHasGCPressure(n client.NodeInfo, overrides map[string]bool) bool {
+	if overrides != nil && overrides[n.Name] {
+		return true
+	}
+	rv := reflect.ValueOf(n)
+	if f := rv.FieldByName("OldGenGCPressure"); f.IsValid() && f.Kind() == reflect.Bool {
+		return f.Bool()
+	}
+	return false
+}
+
+func clusterTaskMaxWaitMillis(h *client.ClusterHealth, snapWaitMs int64) int64 {
+	if h != nil {
+		rv := reflect.ValueOf(*h)
+		if f := rv.FieldByName("TaskMaxWaitingInQueueMillis"); f.IsValid() && f.CanInt() {
+			if v := f.Int(); v > 0 {
+				return v
+			}
+		}
+	}
+	return snapWaitMs
+}
+
+func checkNodeResources(
+	nodes []client.NodeInfo,
+	flavor client.Flavor,
+	clusterStatus string,
+	breakers []client.CircuitBreakerStat,
+	heapMaxOverrides map[string]int64,
+	gcPressureOverrides map[string]bool,
+	summary *ClusterSummary,
+) []Finding {
 	var floodNodes, highNodes, lowNodes []string
 	var maxFloodDisk, maxHighDisk, maxLowDisk float64
-	var critHeapNodes, highHeapNodes []string
+	var critHeapNodes, highHeapNodes, correlatedHeapNodes []string
 	var maxCritHeap, maxHighHeap float64
+	var compressedOOPsNodes []string
+	var maxCliffHeapBytes int64
 	allHighNodesHaveHeadroom := true
+
+	parentTrippedNodes := make(map[string]bool)
+	for _, b := range breakers {
+		if strings.EqualFold(strings.TrimSpace(b.Name), "parent") && b.Tripped > 0 {
+			if node := strings.TrimSpace(b.NodeName); node != "" {
+				parentTrippedNodes[node] = true
+			}
+		}
+	}
 
 	for _, n := range nodes {
 		if n.HeapPercent > summary.MaxHeapPercent {
 			summary.MaxHeapPercent = n.HeapPercent
 		}
-		trackDisk := isDataCapableRole(n.Role) && !isDedicatedCacheTierRole(n.Role)
+		trackDisk := isDataCapableRole(n.Role) && !isDedicatedCacheTierRole(n.Role, flavor)
 		if trackDisk && n.DiskUsedPercent > summary.MaxDiskUsedPercent {
 			summary.MaxDiskUsedPercent = n.DiskUsedPercent
 		}
@@ -513,6 +603,15 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 		case n.HeapPercent >= 85:
 			highHeapNodes = append(highHeapNodes, n.Name)
 			maxHighHeap = max(maxHighHeap, n.HeapPercent)
+		case n.HeapPercent >= 78 && (parentTrippedNodes[n.Name] || nodeHasGCPressure(n, gcPressureOverrides)):
+			highHeapNodes = append(highHeapNodes, n.Name)
+			correlatedHeapNodes = append(correlatedHeapNodes, n.Name)
+			maxHighHeap = max(maxHighHeap, n.HeapPercent)
+		}
+
+		if heapMax := nodeHeapMaxBytes(n, heapMaxOverrides); heapMax > compressedOOPsMinBytes && heapMax < compressedOOPsMaxBytes {
+			compressedOOPsNodes = append(compressedOOPsNodes, n.Name)
+			maxCliffHeapBytes = max(maxCliffHeapBytes, heapMax)
 		}
 	}
 
@@ -567,16 +666,135 @@ func checkNodeResources(nodes []client.NodeInfo, clusterStatus string, summary *
 	}
 	if len(highHeapNodes) > 0 {
 		sort.Strings(highHeapNodes)
+		title := "Node JVM heap usage is elevated (>= 85%)"
+		expl := fmt.Sprintf("Nodes (%s) reached %.0f%% JVM heap, leaving narrow headroom before GC throttling.", strings.Join(highHeapNodes, ", "), maxHighHeap)
+		if maxHighHeap < 85 && len(correlatedHeapNodes) > 0 {
+			title = "Node JVM heap pressure correlated with breaker/GC activity (>= 78%)"
+			expl = fmt.Sprintf("Nodes (%s) reached %.0f%% JVM heap alongside parent circuit breaker trips or elevated old-gen GC pressure.", strings.Join(highHeapNodes, ", "), maxHighHeap)
+		}
 		out = append(out, Finding{
 			Code:        "JVM_HEAP_HIGH",
 			Severity:    SeverityWarning,
-			Title:       "Node JVM heap usage is elevated (>= 85%)",
-			Explanation: fmt.Sprintf("Nodes (%s) reached %.0f%% JVM heap, leaving narrow headroom before GC throttling.", strings.Join(highHeapNodes, ", "), maxHighHeap),
+			Title:       title,
+			Explanation: expl,
 			Fix:         "Inspect running search tasks ('es9s tasks') and shard counts.",
 			Nodes:       highHeapNodes,
 		})
 	}
+	if len(compressedOOPsNodes) > 0 {
+		sort.Strings(compressedOOPsNodes)
+		maxGiB := float64(maxCliffHeapBytes) / float64(int64(1)<<30)
+		out = append(out, Finding{
+			Code:        "JVM_COMPRESSED_OOPS_EXCEEDED",
+			Severity:    SeverityWarning,
+			Title:       "Node JVM heap exceeds ~32 GiB compressed OOPs threshold",
+			Explanation: fmt.Sprintf("Nodes (%s) report JVM heap max up to %.1f GiB (between 32 GiB and 48 GiB). Crossing ~31-32 GiB disables JVM compressed OOPs and inflates object pointers, reducing effective usable heap until ~48 GiB.", strings.Join(compressedOOPsNodes, ", "), maxGiB),
+			Fix:         "Configure JVM heap (-Xms/-Xmx) to <= 31g (keeping compressed OOPs enabled) or >= 48g if larger heap capacity is required.",
+			Nodes:       compressedOOPsNodes,
+		})
+	}
 	return out
+}
+
+func checkPendingTasksBacklog(health *client.ClusterHealth, snapWaitMs int64) []Finding {
+	if health == nil {
+		return nil
+	}
+	pending := health.NumberOfPendingTasks
+	waitMs := clusterTaskMaxWaitMillis(health, snapWaitMs)
+	if pending < pendingTasksWarnCount && waitMs < pendingTasksWarnWaitMs {
+		return nil
+	}
+
+	sev := SeverityWarning
+	title := "Cluster master/cluster-manager pending tasks backlog"
+	if pending >= pendingTasksCritCount || waitMs >= pendingTasksCritWaitMs {
+		sev = SeverityCritical
+		title = "Cluster master/cluster-manager pending tasks backlog is critical"
+	}
+
+	var detail string
+	switch {
+	case pending > 0 && waitMs > 0:
+		detail = fmt.Sprintf("Cluster reports %d pending cluster-state task(s) with max queue wait of %d ms.", pending, waitMs)
+	case waitMs > 0:
+		detail = fmt.Sprintf("Cluster reports pending cluster-state task queue wait of %d ms.", waitMs)
+	default:
+		detail = fmt.Sprintf("Cluster reports %d pending cluster-state task(s).", pending)
+	}
+
+	return []Finding{{
+		Code:        "CLUSTER_PENDING_TASKS_BACKLOG",
+		Severity:    sev,
+		Title:       title,
+		Explanation: detail + " Master/cluster-manager updates (mapping changes, shard routing, index creation) are queuing up.",
+		Fix:         "Inspect queued cluster-state updates with 'es9s req GET /_cluster/pending_tasks' and active tasks with 'es9s tasks'.",
+	}}
+}
+
+func effectivePrimaryStoreBytes(idx client.IndexInfo) int64 {
+	if idx.PriStoreBytes > 0 {
+		return idx.PriStoreBytes
+	}
+	if idx.StoreBytes > 0 {
+		return idx.StoreBytes / int64(max(1, 1+idx.Replica))
+	}
+	return 0
+}
+
+func checkShardOversharding(op *client.IndexOperationalSnapshot) []Finding {
+	if op == nil || len(op.Indices) == 0 {
+		return nil
+	}
+
+	var (
+		affected      []string
+		totalPri      int
+		totalPriStore int64
+	)
+	for _, idx := range op.Indices {
+		name := strings.TrimSpace(idx.Index)
+		if name == "" || strings.HasPrefix(name, ".") || client.IsSystemIndex(name) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(idx.Status), "close") {
+			continue
+		}
+		if idx.Primary <= 0 {
+			continue
+		}
+		if idx.DocsCount == 0 && idx.Primary <= 3 {
+			continue
+		}
+		priStore := effectivePrimaryStoreBytes(idx)
+		if priStore/int64(idx.Primary) >= overshardingMaxAvgBytes {
+			continue
+		}
+		affected = append(affected, name)
+		totalPri += idx.Primary
+		totalPriStore += priStore
+	}
+	if totalPri < overshardingMinPrimaries || totalPriStore >= overshardingMaxTotalBytes {
+		return nil
+	}
+	avgBytes := totalPriStore / int64(totalPri)
+	if avgBytes >= overshardingMaxAvgBytes {
+		return nil
+	}
+
+	affected = uniqueSorted(affected)
+	avgMiB := float64(avgBytes) / float64(int64(1)<<20)
+	totalMiB := float64(totalPriStore) / float64(int64(1)<<20)
+
+	return []Finding{{
+		Code:        "SHARD_OVERSHARDING",
+		Severity:    SeverityWarning,
+		Title:       fmt.Sprintf("Oversharding detected (%d small primary shards across %d indices)", totalPri, len(affected)),
+		Explanation: fmt.Sprintf("Open non-system indices hold %d primary shards with an average primary shard size of %.2f MiB (%.1f MiB total primary store). Excessive tiny shards waste JVM heap and slow cluster-state updates.", totalPri, avgMiB, totalMiB),
+		Fix:         "Reduce index.number_of_shards in index templates, run _shrink on read-only indices, or adjust ILM/ISM rollover targets (aim for ~10-50 GiB per shard).",
+		Indices:     affected,
+		ShardCount:  totalPri,
+	}}
 }
 
 func groupUnassignedShards(shards []client.ShardInfo) []unassignedGroup {

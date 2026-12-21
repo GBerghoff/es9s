@@ -20,14 +20,14 @@ BINARY="es9s"
 EXPLICIT_INSTALL_DIR="${ES9S_INSTALL_DIR:-${INSTALL_DIR:-}}"
 INSTALL_DIR="${EXPLICIT_INSTALL_DIR:-/usr/local/bin}"
 case "$INSTALL_DIR" in
-    "~/"*|"~")
+    \~/*|\~)
         if [ -z "${HOME:-}" ]; then
             echo "Cannot expand '~' in INSTALL_DIR (${INSTALL_DIR}): HOME is not set." >&2
             exit 1
         fi
         case "$INSTALL_DIR" in
-            "~/"*) INSTALL_DIR="${HOME%/}/${INSTALL_DIR#\~/}" ;;
-            "~")   INSTALL_DIR="${HOME}" ;;
+            \~/*) INSTALL_DIR="${HOME%/}/${INSTALL_DIR#\~/}" ;;
+            \~)   INSTALL_DIR="${HOME}" ;;
         esac
         ;;
 esac
@@ -85,7 +85,7 @@ json_extract() {
                 } else {
                     last_str = tok
                 }
-            } else if (match(s, /^[^"{}:,\[\]]+/)) {
+            } else if (match(s, /^[^]"{}:,[]+/)) {
                 s = substr(s, RLENGTH + 1)
             } else {
                 ch = substr(s, 1, 1)
@@ -170,6 +170,7 @@ DOWNLOAD_URL="${BASE_URL}/releases/download/${VERSION}"
 WORK_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t es9s.XXXXXX)"
 TMP_BIN=""
 USED_SUDO=0
+RELEASE_JSON=""
 
 cleanup() {
     rm -rf "$WORK_DIR"
@@ -210,6 +211,50 @@ if [ -n "$AUTH_TOKEN" ]; then
 else
     curl -fsSL "${DOWNLOAD_URL}/${ARCHIVE_NAME}" -o "${WORK_DIR}/${ARCHIVE_NAME}"
     curl -fsSL "${DOWNLOAD_URL}/checksums.txt" -o "${WORK_DIR}/checksums.txt"
+fi
+
+if command -v cosign >/dev/null 2>&1; then
+    BUNDLE_NAME="checksums.txt.sigstore.json"
+    BUNDLE_PATH="${WORK_DIR}/${BUNDLE_NAME}"
+    BUNDLE_FETCHED=0
+    if [ -n "$AUTH_TOKEN" ]; then
+        if curl -fsSL "${DOWNLOAD_URL}/${BUNDLE_NAME}" -o "$BUNDLE_PATH" 2>/dev/null; then
+            BUNDLE_FETCHED=1
+        else
+            if [ -z "$RELEASE_JSON" ]; then
+                RELEASE_JSON="$(curl -fsSL \
+                    -H "Accept: application/vnd.github+json" \
+                    -H "Authorization: Bearer ${AUTH_TOKEN}" \
+                    "${API_URL}/repos/${REPO}/releases/tags/${VERSION}" 2>/dev/null || true)"
+            fi
+            BUNDLE_ASSET_URL=""
+            if [ -n "$RELEASE_JSON" ]; then
+                BUNDLE_ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" | json_extract asset "$BUNDLE_NAME")"
+            fi
+            if [ -n "$BUNDLE_ASSET_URL" ]; then
+                curl -fsSL \
+                    -H "Accept: application/octet-stream" \
+                    -H "Authorization: Bearer ${AUTH_TOKEN}" \
+                    "$BUNDLE_ASSET_URL" -o "$BUNDLE_PATH"
+                BUNDLE_FETCHED=1
+            fi
+        fi
+    else
+        if curl -fsSL "${DOWNLOAD_URL}/${BUNDLE_NAME}" -o "$BUNDLE_PATH" 2>/dev/null; then
+            BUNDLE_FETCHED=1
+        fi
+    fi
+
+    if [ "$BUNDLE_FETCHED" = "1" ]; then
+        echo "Verifying checksums.txt signature with cosign..."
+        cosign verify-blob \
+            --bundle "$BUNDLE_PATH" \
+            --certificate-identity-regexp '^https://github\.com/GBerghoff/es9s/\.github/workflows/release\.yml@refs/tags/v.*$' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            "${WORK_DIR}/checksums.txt" >/dev/null
+    else
+        echo "Note: ${BUNDLE_NAME} not found; skipping Cosign signature verification." >&2
+    fi
 fi
 
 EXPECTED="$(awk -v f="${ARCHIVE_NAME}" '{

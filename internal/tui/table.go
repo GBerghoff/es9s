@@ -197,9 +197,17 @@ func renderVirtualStyledTable(
 		title := c.Title
 		if i == state.SortCol {
 			if state.SortDesc {
-				title += "▼"
+				if st.Color {
+					title += "▼"
+				} else {
+					title += "v"
+				}
 			} else {
-				title += "▲"
+				if st.Color {
+					title += "▲"
+				} else {
+					title += "^"
+				}
 			}
 		}
 		hdr.WriteString(padPlainCell(title, widths[i], c.RightAlign, false))

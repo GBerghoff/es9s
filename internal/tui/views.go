@@ -560,7 +560,7 @@ func (m Model) renderBodyLines(bodyHeight int) []string {
 		if len(rows) == 0 {
 			rows = []string{m.styles.Dim.Render(" (nothing selected to yank) ")}
 		}
-		base = m.overlayBottomRightCard(base, "y — Yank", rows)
+		base = m.overlayBottomRightCard(base, "y - Yank", rows)
 
 	case OverlaySort:
 		opts := m.buildSortOptions()
@@ -569,7 +569,7 @@ func (m Model) renderBodyLines(bodyHeight int) []string {
 			rows = append(rows, fmt.Sprintf(" %s  %s ", m.styles.Key.Render(string(o.Key)), m.styles.Value.Render(o.Label)))
 		}
 		rows = append(rows, fmt.Sprintf(" %s  %s ", m.styles.Key.Render("R"), m.styles.Value.Render("Reverse direction")))
-		base = m.overlayBottomRightCard(base, "s — Sort Column", rows)
+		base = m.overlayBottomRightCard(base, "s - Sort Column", rows)
 
 	case OverlayCommand:
 		base = m.overlayBottomDrawer(base, m.renderCommandDrawerLines(min(8, bodyHeight)))
@@ -632,7 +632,7 @@ func (m Model) renderNodesTable(width, height int) []string {
 		func(i int) TableRow {
 			n := rows[i]
 			np := m.nodePressure[n.Name]
-			marker, mTone := nodeStatusMarker(n, np)
+			marker, mTone := nodeStatusMarkerStyled(n, np, m.styles.Color)
 			rejCell := Cell{Text: "0/s", Tone: ToneDim}
 			switch {
 			case np.TotalRejDelta > 0:
@@ -669,17 +669,25 @@ func (m Model) renderNodesTable(width, height int) []string {
 }
 
 func nodeStatusMarker(n client.NodeInfo, np NodePressure) (string, CellTone) {
-	marker, mTone := "●", TonePass
+	return nodeStatusMarkerStyled(n, np, true)
+}
+
+func nodeStatusMarkerStyled(n client.NodeInfo, np NodePressure, hasColor bool) (string, CellTone) {
+	okGlyph, warnGlyph, failGlyph, masterGlyph := "●", "▲", "✖", "★"
+	if !hasColor {
+		okGlyph, warnGlyph, failGlyph, masterGlyph = "*", "!", "X", "*"
+	}
+	marker, mTone := okGlyph, TonePass
 	if n.Master {
-		marker, mTone = "★", ToneAccent
+		marker, mTone = masterGlyph, ToneAccent
 	}
 	isData := doctor.IsDataCapableRole(n.Role)
 	if np.TotalRejDelta > 0 || n.HeapPercent >= 92 || (isData && n.DiskUsedPercent >= 90) {
-		return "✖", ToneFail
+		return failGlyph, ToneFail
 	}
 	if n.HeapPercent >= 85 || (isData && n.DiskUsedPercent >= 85) || np.TotalQueue > 0 {
 		if !n.Master {
-			marker = "▲"
+			marker = warnGlyph
 		}
 		return marker, ToneWarn
 	}
@@ -713,7 +721,7 @@ func (m Model) renderIndicesTable(width, height int) []string {
 		},
 		func(i int) TableRow {
 			idx := rows[i]
-			glyph, gTone := indexStatusGlyph(idx.Health, idx.Status)
+			glyph, gTone := indexStatusGlyphStyled(idx.Health, idx.Status, m.styles.Color)
 			aliasSummary, aliasTone := m.formatIndexAliasesCell(idx.Index)
 			delPct := deletedDocsPercent(idx.DocsCount, idx.DocsDeleted)
 			delTone := ToneDim
@@ -783,12 +791,16 @@ func (m Model) renderAliasesTable(width, height int) []string {
 			wrText, wrTone := "read", ToneDim
 			if a.IsWriteIndex {
 				if writeCounts[a.Alias] > 1 {
-					wrText, wrTone = "✖ multi!", ToneFail
+					if m.styles.Color {
+						wrText, wrTone = "✖ multi!", ToneFail
+					} else {
+						wrText, wrTone = "X multi!", ToneFail
+					}
 				} else {
 					wrText, wrTone = "★ write", ToneAccent
 				}
 			}
-			fltText, fltTone := "—", ToneDim
+			fltText, fltTone := "-", ToneDim
 			if a.HasFilter {
 				fltText, fltTone = "filtered", ToneWarn
 			}
@@ -797,7 +809,7 @@ func (m Model) renderAliasesTable(width, height int) []string {
 				route = s(a.RoutingIndex) + "/" + route
 			}
 			if route == "" {
-				route = "—"
+				route = "-"
 			}
 			return TableRow{
 				Key: a.Alias + "->" + a.Index,
@@ -849,7 +861,7 @@ func (m Model) renderShardsTable(width, height int) []string {
 			stTone := shardStateTone(sh)
 			nodeStr := s(sh.Node)
 			if nodeStr == "" {
-				nodeStr = "—"
+				nodeStr = "-"
 			}
 			reason := s(sh.UnassignedReason)
 			rTone := ToneDim
@@ -942,10 +954,10 @@ func (m Model) emptyTableHint(v ViewID) string {
 			sysHidden = d.systemIndexCount
 		}
 		if f != "" {
-			return fmt.Sprintf("No indices match /%s (%d system hidden — press . for system, Esc/X to clear)", s(f), sysHidden)
+			return fmt.Sprintf("No indices match /%s (%d system hidden - press . for system, Esc/X to clear)", s(f), sysHidden)
 		}
 		if sysHidden > 0 {
-			return fmt.Sprintf("No user indices (%d system indices hidden — press . to show)", sysHidden)
+			return fmt.Sprintf("No user indices (%d system indices hidden - press . to show)", sysHidden)
 		}
 	case ViewShards:
 		if m.unassignedOnly && f == "" {
@@ -960,10 +972,10 @@ func (m Model) emptyTableHint(v ViewID) string {
 			monHidden = d.monitorTaskCount
 		}
 		if f != "" {
-			return fmt.Sprintf("No tasks match /%s (%d monitor tasks hidden — press ! to toggle)", s(f), monHidden)
+			return fmt.Sprintf("No tasks match /%s (%d monitor tasks hidden - press ! to toggle)", s(f), monHidden)
 		}
 		if monHidden > 0 {
-			return fmt.Sprintf("No active workload tasks (%d <2s monitor tasks hidden — press ! to show)", monHidden)
+			return fmt.Sprintf("No active workload tasks (%d <2s monitor tasks hidden - press ! to show)", monHidden)
 		}
 	}
 	if f != "" {
@@ -972,7 +984,22 @@ func (m Model) emptyTableHint(v ViewID) string {
 	return "(no items)"
 }
 
-func indexStatusGlyph(health, status string) (string, CellTone) {
+func indexStatusGlyphStyled(health, status string, hasColor bool) (string, CellTone) {
+	if !hasColor {
+		if strings.EqualFold(status, "close") || strings.EqualFold(status, "closed") {
+			return "-", ToneDim
+		}
+		switch strings.ToLower(strings.TrimSpace(health)) {
+		case "red":
+			return "X", ToneFail
+		case "yellow":
+			return "!", ToneWarn
+		case "green":
+			return "*", TonePass
+		default:
+			return ".", ToneDim
+		}
+	}
 	if strings.EqualFold(status, "close") || strings.EqualFold(status, "closed") {
 		return "◌", ToneDim
 	}
@@ -1023,7 +1050,7 @@ func (m Model) formatIndexAliasesCell(indexName string) (string, CellTone) {
 	if strings.HasPrefix(indexName, ".ds-") {
 		return "[DS] data stream", ToneDim
 	}
-	return "—", ToneDim
+	return "-", ToneDim
 }
 
 // writeAliasForIndex returns a non-colliding write alias pointing to indexName, or "" if none.
@@ -1051,7 +1078,7 @@ func (m Model) renderCommandDrawerLines(maxH int) []string {
 	hdr := renderBandBetween("COMMAND PALETTE", "Enter execute · Tab complete · Esc close", w, st)
 	lines := []string{hdr}
 	if len(items) == 0 {
-		lines = append(lines, renderSurfaceLine("  (custom command — press Enter to run)", w, st.Masthead2, st.Color))
+		lines = append(lines, renderSurfaceLine("  (custom command - press Enter to run)", w, st.Masthead2, st.Color))
 		return lines
 	}
 	sel := min(max(0, m.paletteSel), len(items)-1)
@@ -1094,8 +1121,12 @@ func (m Model) renderConfirmDrawerLines(maxH int) []string {
 	s := redact.SanitizeInline
 	w := max(1, m.width)
 	_ = maxH
+	confirmTitle := "▲ CONFIRM MUTATING CLUSTER REQUEST ([RW] UNLOCKED)"
+	if !st.Color {
+		confirmTitle = "! CONFIRM MUTATING CLUSTER REQUEST ([RW] UNLOCKED)"
+	}
 	lines := []string{
-		renderBandBetween("▲ CONFIRM MUTATING CLUSTER REQUEST ([RW] UNLOCKED)", "Press y to execute · n or Esc to cancel", w, st),
+		renderBandBetween(confirmTitle, "Press y to execute · n or Esc to cancel", w, st),
 		renderSurfaceLine(fmt.Sprintf("  Method: %s    Path: %s", s(m.pendingMethod), s(redact.URL(m.pendingPath))), w, st.Masthead1RW, st.Color),
 	}
 	if strings.TrimSpace(m.pendingBody) != "" {
@@ -1155,7 +1186,7 @@ func (m Model) helpLines() []string {
 	descW := max(20, m.width-32)
 	indent := strings.Repeat(" ", 31)
 	var out []string
-	out = append(out, " "+st.Title.Render("es9s — Keybindings & Workflow Reference"), "")
+	out = append(out, " "+st.Title.Render("es9s - Keybindings & Workflow Reference"), "")
 	for _, sec := range helpSections {
 		out = append(out, " "+st.Section.Render(sec.Title))
 		for _, r := range sec.Rows {

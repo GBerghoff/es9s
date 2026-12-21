@@ -108,7 +108,7 @@ func TestSigV4DeterministicVectors(t *testing.T) {
 		!strings.Contains(postAuth, "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token") {
 		t.Fatalf("unexpected STS Authorization header: %s", postAuth)
 	}
-	if canonicalSigV4URI(postReq.URL) != "/%3Clogs-%7Bnow%2Fd%7D%3E/_search" {
+	if canonicalSigV4URI(postReq.URL) != "/%253Clogs-%257Bnow%252Fd%257D%253E/_search" {
 		t.Fatalf("date-math CanonicalURI = %q", canonicalSigV4URI(postReq.URL))
 	}
 }
@@ -319,5 +319,94 @@ func TestSigV4OversizedCredentialsFile(t *testing.T) {
 	})
 	if exitcode.CodeOf(err) != exitcode.BadRequest || !strings.Contains(err.Error(), "4 MiB") {
 		t.Fatalf("expected BadRequest mentioning 4 MiB for oversized AWS credentials file, got %v", err)
+	}
+}
+
+func TestSigV4CanonicalHostLowercaseAndPathNormalization(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "https://Search-Logs.US-EAST-1.ES.AmazonAWS.COM:443/a//b/./c/../%3Clogs-%7Bnow%2Fd%7D%3E/_search/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHost := canonicalSigV4Host(req); gotHost != "search-logs.us-east-1.es.amazonaws.com" {
+		t.Fatalf("canonicalSigV4Host = %q, want lowercase host without :443", gotHost)
+	}
+	gotES := canonicalSigV4URIForService(req.URL, "es")
+	wantES := "/a/b/%253Clogs-%257Bnow%252Fd%257D%253E/_search/"
+	if gotES != wantES {
+		t.Fatalf("canonicalSigV4URIForService(es) = %q, want %q", gotES, wantES)
+	}
+	gotS3 := canonicalSigV4URIForService(req.URL, "s3")
+	wantS3 := "/a/b/%3Clogs-%7Bnow%2Fd%7D%3E/_search/"
+	if gotS3 != wantS3 {
+		t.Fatalf("canonicalSigV4URIForService(s3) = %q, want %q", gotS3, wantS3)
+	}
+}
+
+func TestSigV4ECSContainerCredentials(t *testing.T) {
+	var lastAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "http://127.0.0.1/v2/creds", http.StatusFound)
+			return
+		}
+		if r.URL.Path != "/v2/creds" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"AccessKeyId":"ASIA_ECS_KEY","SecretAccessKey":"ECS_SECRET_VAL","Token":"ECS_SESSION_TOK"}`))
+	}))
+	defer srv.Close()
+
+	// Relative URI resolves against ecsRelativeMetadataHost and honors env token.
+	prevBase := ecsRelativeMetadataHost
+	ecsRelativeMetadataHost = srv.URL
+	defer func() { ecsRelativeMetadataHost = prevBase }()
+
+	relEnv := map[string]string{
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/creds",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN":      "Basic ecs-env-tok",
+	}
+	creds, err := resolveAWSCredentials(config.Resolved{AWSSigV4: true, Timeout: 5 * time.Second}, func(k string) string { return relEnv[k] })
+	if err != nil {
+		t.Fatalf("ECS relative URI failed: %v", err)
+	}
+	if creds.AccessKeyID != "ASIA_ECS_KEY" || creds.SecretAccessKey != "ECS_SECRET_VAL" || creds.SessionToken != "ECS_SESSION_TOK" {
+		t.Fatalf("unexpected ECS relative creds: %+v", creds)
+	}
+	if lastAuth != "Basic ecs-env-tok" {
+		t.Fatalf("Authorization = %q, want %q", lastAuth, "Basic ecs-env-tok")
+	}
+
+	// Full URI on loopback honors AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE over env token.
+	tokFile := filepath.Join(t.TempDir(), "ecs-token")
+	if err := os.WriteFile(tokFile, []byte("Bearer file-token-value\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fullEnv := map[string]string{
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI":     srv.URL + "/v2/creds",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN":      "ignored-env-token",
+		"AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE": tokFile,
+	}
+	credsFull, err := resolveAWSCredentials(config.Resolved{AWSSigV4: true, Timeout: 5 * time.Second}, func(k string) string { return fullEnv[k] })
+	if err != nil || credsFull.AccessKeyID != "ASIA_ECS_KEY" {
+		t.Fatalf("ECS full URI failed: creds=%+v err=%v", credsFull, err)
+	}
+	if lastAuth != "Bearer file-token-value" {
+		t.Fatalf("expected token file precedence, got Authorization=%q", lastAuth)
+	}
+
+	// Reject disallowed external/IMDS hosts and redirects.
+	for _, badURI := range []string{
+		"http://169.254.169.254/latest/meta-data/iam/security-credentials",
+		"https://evil.example.com/creds",
+		"http://10.0.0.5/creds",
+		srv.URL + "/redirect",
+	} {
+		badEnv := map[string]string{"AWS_CONTAINER_CREDENTIALS_FULL_URI": badURI}
+		if _, err := resolveAWSCredentials(config.Resolved{AWSSigV4: true, Timeout: 5 * time.Second}, func(k string) string { return badEnv[k] }); err == nil {
+			t.Fatalf("expected error for disallowed ECS full URI %q", badURI)
+		}
 	}
 }

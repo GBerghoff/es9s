@@ -664,6 +664,11 @@ type clusterHealthShardSlot struct {
 	UnassignedShards   int    `json:"unassigned_shards"`
 }
 
+const (
+	maxSynthesizedShardsPerCluster = 65536
+	maxSynthesizedShardInitCap     = 4096
+)
+
 func (c *Client) catShardsFromClusterHealthFallback(ctx context.Context, index string, origErr error) ([]ShardInfo, error) {
 	reqPath := "/_cluster/health?level=shards"
 	if escaped := escapeIndexPattern(index); escaped != "" {
@@ -689,8 +694,12 @@ func (c *Client) catShardsFromClusterHealthFallback(ctx context.Context, index s
 	}
 	sort.Strings(idxNames)
 
-	out := make([]ShardInfo, 0, len(idxNames))
+	out := make([]ShardInfo, 0, min(len(idxNames), maxSynthesizedShardInitCap))
+	remaining := maxSynthesizedShardsPerCluster
 	for _, rawIdx := range idxNames {
+		if remaining <= 0 {
+			break
+		}
 		cleanIdx := redact.SanitizeInline(c.scrub(strings.TrimSpace(rawIdx)))
 		if cleanIdx == "" {
 			continue
@@ -715,17 +724,31 @@ func (c *Client) catShardsFromClusterHealthFallback(ctx context.Context, index s
 			return slots[i].num < slots[j].num
 		})
 		for _, ns := range slots {
-			out = append(out, synthesizeShardInfos(cleanIdx, ns.num, ns.slot)...)
+			if remaining <= 0 {
+				break
+			}
+			synth := synthesizeShardInfosBounded(cleanIdx, ns.num, ns.slot, remaining)
+			out = append(out, synth...)
+			remaining -= len(synth)
 		}
 	}
 	return out, nil
 }
 
-func synthesizeShardInfos(idxName string, shardNum int, slot clusterHealthShardSlot) []ShardInfo {
-	total := max(1, slot.ActiveShards+slot.InitializingShards+slot.UnassignedShards)
-	out := make([]ShardInfo, 0, total)
+func synthesizeShardInfosBounded(idxName string, shardNum int, slot clusterHealthShardSlot, budget int) []ShardInfo {
+	if budget <= 0 {
+		return nil
+	}
+	active := min(max(0, slot.ActiveShards), budget)
+	rem := max(0, budget-active)
+	initShards := min(max(0, slot.InitializingShards), rem)
+	rem = max(0, rem-initShards)
+	unassigned := min(max(0, slot.UnassignedShards), rem)
+
+	total := max(1, active+initShards+unassigned)
+	out := make([]ShardInfo, 0, min(total, maxSynthesizedShardInitCap))
 	if slot.PrimaryActive {
-		activeReplicas := max(0, slot.ActiveShards-1)
+		activeReplicas := max(0, active-1)
 		relocReplicas := min(max(0, slot.RelocatingShards), activeReplicas)
 		priState := "STARTED"
 		if slot.RelocatingShards > activeReplicas {
@@ -738,35 +761,35 @@ func synthesizeShardInfos(idxName string, shardNum int, slot clusterHealthShardS
 			PriRep:  "p",
 			State:   priState,
 		})
-		for i := 0; i < activeReplicas-relocReplicas; i++ {
+		for i := 0; i < activeReplicas-relocReplicas && len(out) < budget; i++ {
 			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "STARTED"})
 		}
-		for i := 0; i < relocReplicas; i++ {
+		for i := 0; i < relocReplicas && len(out) < budget; i++ {
 			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "RELOCATING"})
 		}
-		for i := 0; i < max(0, slot.InitializingShards); i++ {
+		for i := 0; i < initShards && len(out) < budget; i++ {
 			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "INITIALIZING"})
 		}
-		for i := 0; i < max(0, slot.UnassignedShards); i++ {
+		for i := 0; i < unassigned && len(out) < budget; i++ {
 			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "UNASSIGNED"})
 		}
 		return out
 	}
 
-	if slot.UnassignedShards > 0 {
+	if unassigned > 0 {
 		out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: true, PriRep: "p", State: "UNASSIGNED"})
-		for i := 0; i < slot.UnassignedShards-1; i++ {
+		for i := 0; i < unassigned-1 && len(out) < budget; i++ {
 			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "UNASSIGNED"})
 		}
-		for i := 0; i < max(0, slot.InitializingShards); i++ {
+		for i := 0; i < initShards && len(out) < budget; i++ {
 			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "INITIALIZING"})
 		}
 		return out
 	}
 
-	if slot.InitializingShards > 0 {
+	if initShards > 0 {
 		out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: true, PriRep: "p", State: "INITIALIZING"})
-		for i := 0; i < slot.InitializingShards-1; i++ {
+		for i := 0; i < initShards-1 && len(out) < budget; i++ {
 			out = append(out, ShardInfo{Index: idxName, Shard: shardNum, Primary: false, PriRep: "r", State: "INITIALIZING"})
 		}
 		return out
@@ -1296,6 +1319,8 @@ func (c *Client) SearchWithOptions(ctx context.Context, opts SearchOptions) (*Se
 		return nil, err
 	}
 
+	respBytes = c.scrubResponseJSONValues(respBytes)
+
 	var raw rawSearchPayload
 	if err := unmarshalJSONUseNumber(respBytes, &raw); err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, "decode search response", err)
@@ -1460,12 +1485,7 @@ func (c *Client) RawRequest(ctx context.Context, method, reqPath string, body []
 	if err != nil {
 		return nil, err
 	}
-	safeRespBody := respBytes
-	if status >= 200 && status < 300 && len(respBytes) > 0 && isSensitiveAdminMetadataPath(p) {
-		safeRespBody = redact.ScrubSensitiveJSON(respBytes)
-	} else if status >= 300 && len(respBytes) > 0 {
-		safeRespBody = []byte(c.scrub(string(respBytes)))
-	}
+	safeRespBody := c.scrubRawResponseBody(p, status, respBytes)
 	res := &RawResponse{
 		Method:     m,
 		Path:       c.scrub(redact.URL(p)),
@@ -1478,6 +1498,38 @@ func (c *Client) RawRequest(ctx context.Context, method, reqPath string, body []
 		return res, err
 	}
 	return res, nil
+}
+
+func (c *Client) scrubRawResponseBody(reqPath string, status int, respBytes []byte) []byte {
+	if len(respBytes) == 0 {
+		return respBytes
+	}
+	trimmed := bytes.TrimSpace(respBytes)
+	isJSONStart := len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
+
+	if status >= 200 && status < 300 && isSensitiveAdminMetadataPath(reqPath) {
+		if isJSONStart {
+			out := redact.ScrubSensitiveJSON(respBytes)
+			if c.containsAnyClientSecret(string(out)) {
+				if scrubbed, ok := redact.ScrubJSONValues(out, c.scrubClientSecretsOnly); ok {
+					return scrubbed
+				}
+			}
+			return out
+		}
+		yamlScrubbed := redact.ScrubSensitiveYAML(respBytes)
+		return []byte(c.scrub(string(yamlScrubbed)))
+	}
+
+	if !redact.MightContainSecret(string(respBytes)) && !c.containsAnyClientSecret(string(respBytes)) {
+		return respBytes
+	}
+	if isJSONStart {
+		if scrubbed, ok := redact.ScrubJSONValues(respBytes, c.scrub); ok {
+			return scrubbed
+		}
+	}
+	return []byte(c.scrub(string(respBytes)))
 }
 
 func isSensitiveAdminMetadataPath(rawPath string) bool {
@@ -1503,15 +1555,20 @@ func isSensitiveAdminMetadataPath(rawPath string) bool {
 	if len(segs) == 0 {
 		return false
 	}
+	last := segs[len(segs)-1]
 	switch {
 	case strings.HasPrefix(segs[0], "_snapshot"),
 		strings.HasPrefix(segs[0], "_nodes"),
 		strings.HasPrefix(segs[0], "_security"),
-		strings.HasPrefix(segs[0], "_watcher"):
+		strings.HasPrefix(segs[0], "_watcher"),
+		strings.HasPrefix(segs[0], "_ingest"),
+		strings.HasPrefix(segs[0], "_xpack"),
+		last == "_settings":
 		return true
-	case segs[0] == "_cluster" && len(segs) >= 2 && strings.HasPrefix(segs[1], "settings"):
+	case segs[0] == "_cluster" && len(segs) >= 2 && (strings.HasPrefix(segs[1], "settings") || strings.HasPrefix(segs[1], "state")):
 		return true
-	case (segs[0] == "_plugins" || segs[0] == "_opendistro") && len(segs) >= 2 && strings.HasPrefix(segs[1], "_security"):
+	case (segs[0] == "_plugins" || segs[0] == "_opendistro") && len(segs) >= 2 &&
+		(strings.HasPrefix(segs[1], "_security") || strings.HasPrefix(segs[1], "_alerting") || strings.HasPrefix(segs[1], "_notifications")):
 		return true
 	default:
 		return false

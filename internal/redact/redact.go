@@ -24,13 +24,20 @@ var (
 		`(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:aws4-hmac-sha256|digest|oauth)\s+)` +
 			`(?:[a-z0-9_.-]+=(?:"[^"\r\n]*"|[^\s,"']+)(?:(?:\s*,\s*|\s+)[a-z0-9_.-]+=(?:"[^"\r\n]*"|[^\s,"']+))*|[^\s"'<>` + "`" + `]+)`,
 	)
-	authHeaderRe      = regexp.MustCompile(`(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:bearer|apikey|basic|token|negotiate)\s+)[^\s"'<>` + "`" + `]+`)
-	sigv4ParamRe      = regexp.MustCompile(`(?i)(\b(?:x-amz-)?(?:credential|signature)=)[^\s,&"'<>` + "`" + `;]+`)
-	standaloneTokenRe = regexp.MustCompile(`(?i)(^|[^a-z0-9_-])((?:x-api-key|x-amz-security-token)\s*[:=]\s*)[^\s&"'<>` + "`" + `;,]+`)
-	proxyAuthRawRe    = regexp.MustCompile(`(?i)(^|[^a-z0-9_-])(proxy-authorization\s*[:=]\s*)([^\s&"'<>` + "`" + `;,]+)`)
-	cookieColonRe     = regexp.MustCompile(`(?i)(^|[^a-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n"'<>` + "`" + `]+`)
-	cookieEqualsRe    = regexp.MustCompile(`(?i)(^|[^a-z0-9_-])((?:set-)?cookie\s*=\s*)[^\s&"'<>` + "`" + `]+`)
-	queryParamRe      = buildSensitiveQueryParamRegexp()
+	authHeaderRe        = regexp.MustCompile(`(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:bearer|apikey|basic|token|negotiate)\s+)[^\s"'<>` + "`" + `]+`)
+	sigv4ParamRe        = regexp.MustCompile(`(?i)(\b(?:x-amz-)?(?:credential|signature)=)[^\s,&"'<>` + "`" + `;]+`)
+	standaloneTokenRe   = regexp.MustCompile(`(?i)(^|[^a-z0-9_-])((?:x-api-key|x-amz-security-token)\s*[:=]\s*)[^\s&"'<>` + "`" + `;,]+`)
+	proxyAuthRawRe      = regexp.MustCompile(`(?i)(^|[^a-z0-9_-])(proxy-authorization\s*[:=]\s*)([^\s&"'<>` + "`" + `;,]+)`)
+	cookieColonRe       = regexp.MustCompile(`(?i)(^|[^a-z0-9_-])((?:set-)?cookie\s*:\s*)[^\r\n"'<>` + "`" + `]+`)
+	cookieEqualsRe      = regexp.MustCompile(`(?i)(^|[^a-z0-9_-])((?:set-)?cookie\s*=\s*)[^\s&"'<>` + "`" + `]+`)
+	standaloneBearerRe  = regexp.MustCompile(`(?i)(\bbearer\s+)(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9._~+/=-]{16,})`)
+	jwtRe               = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	awsAccessKeyRe      = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+	providerKeyRe       = regexp.MustCompile(`\b(?:sk-(?:live|test|proj|ant|svcacct)-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}|rk-[A-Za-z0-9_-]{16,})\b`)
+	gitTokenRe          = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,})\b`)
+	slackTokenRe        = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)
+	schemelessWebhookRe = regexp.MustCompile(`(?i)\b(?:hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/|discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/|(?:[a-z0-9-]+\.)?webhook\.office\.com/|events\.pagerduty\.com/)[^\s"'<>` + "`" + `]+`)
+	queryParamRe        = buildSensitiveQueryParamRegexp()
 
 	oscANSIRe   = regexp.MustCompile(`\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)?`)
 	oscC1Re     = regexp.MustCompile(`\x{009d}[^\x07\x{009c}\n]*(?:\x07|\x{009c})`)
@@ -380,19 +387,274 @@ func Secret(val string) string {
 	return RedactedValue
 }
 
+const (
+	trigNone uint8 = iota
+	trigColon
+	trigDash
+	trigQuery
+	trigEqual
+	trigZ
+	trigK
+	trigUpperJ
+	trigUpperI
+	trigB
+	trigX
+	trigG
+	trigDot
+)
+
+var secretPreScreenTable = func() [256]uint8 {
+	var t [256]uint8
+	t[':'] = trigColon
+	t['-'] = trigDash
+	t['?'] = trigQuery
+	t['&'] = trigQuery
+	t['='] = trigEqual
+	t['z'] = trigZ
+	t['Z'] = trigZ
+	t['k'] = trigK
+	t['K'] = trigK
+	t['J'] = trigUpperJ
+	t['I'] = trigUpperI
+	t['b'] = trigB
+	t['B'] = trigB
+	t['x'] = trigX
+	t['X'] = trigX
+	t['g'] = trigG
+	t['.'] = trigDot
+	return t
+}()
+
+func hasASCIIPrefixFold(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIWhite(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
+
+func hasSensitiveQueryParamAt(s string) bool {
+	const maxKeyLen = 22
+	limit := len(s)
+	if limit > maxKeyLen+1 {
+		limit = maxKeyLen + 1
+	}
+	eq := -1
+	for i := 0; i < limit; i++ {
+		c := s[i]
+		if c == '=' {
+			eq = i
+			break
+		}
+		if c == '&' || c == '?' || c == '#' || c == ' ' || c == '"' || c == '\'' || c == '\n' || c == '\r' {
+			return false
+		}
+	}
+	if eq <= 0 || eq+1 >= len(s) {
+		return false
+	}
+	key := s[:eq]
+	switch eq {
+	case 3:
+		return hasASCIIPrefixFold(key, "jwt") || hasASCIIPrefixFold(key, "key") || hasASCIIPrefixFold(key, "sig")
+	case 4:
+		return hasASCIIPrefixFold(key, "auth")
+	case 5:
+		return hasASCIIPrefixFold(key, "token")
+	case 6:
+		return hasASCIIPrefixFold(key, "apikey") || hasASCIIPrefixFold(key, "bearer") || hasASCIIPrefixFold(key, "passwd") || hasASCIIPrefixFold(key, "secret")
+	case 7:
+		return hasASCIIPrefixFold(key, "api_key") || hasASCIIPrefixFold(key, "session")
+	case 8:
+		return hasASCIIPrefixFold(key, "id_token") || hasASCIIPrefixFold(key, "password")
+	case 9:
+		return hasASCIIPrefixFold(key, "auth_code") || hasASCIIPrefixFold(key, "signature") || hasASCIIPrefixFold(key, "x-api-key")
+	case 10:
+		return hasASCIIPrefixFold(key, "auth_token") || hasASCIIPrefixFold(key, "credential") || hasASCIIPrefixFold(key, "session_id")
+	case 11:
+		return hasASCIIPrefixFold(key, "access_code") || hasASCIIPrefixFold(key, "credentials") || hasASCIIPrefixFold(key, "private_key")
+	case 12:
+		return hasASCIIPrefixFold(key, "access_token")
+	case 13:
+		return hasASCIIPrefixFold(key, "client_secret") || hasASCIIPrefixFold(key, "refresh_token")
+	case 15:
+		return hasASCIIPrefixFold(key, "x-amz-signature")
+	case 16:
+		return hasASCIIPrefixFold(key, "x-amz-credential") || hasASCIIPrefixFold(key, "x-goog-signature")
+	case 17:
+		return hasASCIIPrefixFold(key, "x-goog-credential")
+	case 20:
+		return hasASCIIPrefixFold(key, "x-amz-security-token")
+	case 21:
+		return hasASCIIPrefixFold(key, "x-goog-security-token")
+	default:
+		return false
+	}
+}
+
+// MightContainSecret performs a zero-allocation linear pre-screen returning false
+// only when s cannot match any built-in secret pattern in ScrubSecrets.
+func MightContainSecret(s string) bool {
+	return mightContainSecret(s)
+}
+
+func mightContainSecret(s string) bool {
+	for i := 0; i < len(s); i++ {
+		m := secretPreScreenTable[s[i]]
+		if m != 0 && matchSecretTrigger(s, i, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSecretTrigger(s string, i int, m uint8) bool {
+	n := len(s)
+	switch m {
+	case trigColon:
+		return i+2 < n && s[i+1] == '/' && s[i+2] == '/'
+	case trigDash:
+		return matchDashTrigger(s, i, n)
+	case trigQuery:
+		return hasSensitiveQueryParamAt(s[i+1:])
+	case trigEqual:
+		return (i >= 10 && hasASCIIPrefixFold(s[i-10:], "credential")) ||
+			(i >= 9 && hasASCIIPrefixFold(s[i-9:], "signature"))
+	case trigZ:
+		return i >= 7 && hasASCIIPrefixFold(s[i-7:], "authorization")
+	case trigK:
+		return matchKTrigger(s, i, n)
+	case trigUpperJ:
+		return i >= 2 && s[i-2] == 'e' && s[i-1] == 'y'
+	case trigUpperI:
+		return i >= 2 && i+1 < n && s[i-2] == 'A' && (s[i-1] == 'K' || s[i-1] == 'S') && s[i+1] == 'A'
+	case trigB:
+		return i+6 < n && isASCIIWhite(s[i+6]) && hasASCIIPrefixFold(s[i:], "bearer")
+	case trigX:
+		return matchXTrigger(s, i, n)
+	case trigG:
+		return matchGTrigger(s, i, n)
+	case trigDot:
+		return matchWebhookDotTrigger(s, i)
+	default:
+		return false
+	}
+}
+
+func matchDashTrigger(s string, i, n int) bool {
+	if i+10 < n && s[i+1] == '-' && s[i+2] == '-' && s[i+3] == '-' && s[i+4] == '-' && hasASCIIPrefixFold(s[i+5:], "begin") {
+		return true
+	}
+	return i >= 5 && s[i-5] == 'g' && s[i-4] == 'l' && s[i-3] == 'p' && s[i-2] == 'a' && s[i-1] == 't'
+}
+
+func matchKTrigger(s string, i, n int) bool {
+	if i >= 3 && hasASCIIPrefixFold(s[i-3:], "cookie") {
+		return true
+	}
+	if s[i] == 'k' && i >= 1 && i+1 < n && (s[i+1] == '-' || s[i+1] == '_') {
+		prev := s[i-1]
+		return prev == 's' || prev == 'r' || prev == 'p'
+	}
+	return false
+}
+
+func matchXTrigger(s string, i, n int) bool {
+	if i+1 < n && s[i+1] == '-' && (hasASCIIPrefixFold(s[i:], "x-api-key") || hasASCIIPrefixFold(s[i:], "x-amz-security-token")) {
+		return true
+	}
+	return s[i] == 'x' && i+2 < n && s[i+1] == 'o' && s[i+2] == 'x'
+}
+
+func matchGTrigger(s string, i, n int) bool {
+	if i+3 >= n {
+		return false
+	}
+	if s[i+1] == 'h' && s[i+3] == '_' {
+		c := s[i+2]
+		return c == 'p' || c == 'o' || c == 'u' || c == 's' || c == 'r'
+	}
+	return s[i+1] == 'i' && strings.HasPrefix(s[i:], "github_pat_")
+}
+
+func matchWebhookDotTrigger(s string, i int) bool {
+	return (i >= 5 && hasASCIIPrefixFold(s[i-5:], "hooks.slack")) ||
+		(i >= 7 && hasASCIIPrefixFold(s[i-7:], "discord.com")) ||
+		(i >= 10 && hasASCIIPrefixFold(s[i-10:], "discordapp.com")) ||
+		(i >= 7 && hasASCIIPrefixFold(s[i-7:], "webhook.office.com")) ||
+		(i >= 6 && hasASCIIPrefixFold(s[i-6:], "events.pagerduty.com"))
+}
+
 // ScrubSecrets replaces PEM private keys, embedded URL credentials/tokens, authentication
-// headers, sensitive query parameters, and any non-empty secret strings in s with RedactedValue.
+// headers, sensitive query parameters, provider API keys, JWTs, and any non-empty secret
+// strings in s with RedactedValue.
 func ScrubSecrets(s string, secrets ...string) string {
-	out := pemPrivateKeyRe.ReplaceAllString(s, RedactedValue)
-	out = embeddedURLRe.ReplaceAllStringFunc(out, URL)
-	out = queryParamRe.ReplaceAllString(out, "${1}"+RedactedValue)
-	out = authMultiRe.ReplaceAllString(out, "${1}"+RedactedValue)
-	out = authHeaderRe.ReplaceAllString(out, "${1}"+RedactedValue)
-	out = sigv4ParamRe.ReplaceAllString(out, "${1}"+RedactedValue)
-	out = standaloneTokenRe.ReplaceAllString(out, "${1}${2}"+RedactedValue)
-	out = scrubStandaloneProxyAuth(out)
-	out = cookieColonRe.ReplaceAllString(out, "${1}${2}"+RedactedValue)
-	out = cookieEqualsRe.ReplaceAllString(out, "${1}${2}"+RedactedValue)
+	if s == "" {
+		return s
+	}
+	if !mightContainSecret(s) {
+		if len(secrets) == 0 {
+			return s
+		}
+		return replaceSecrets(s, secrets)
+	}
+	out := s
+	if strings.Contains(out, "-----BEGIN") {
+		out = pemPrivateKeyRe.ReplaceAllString(out, RedactedValue)
+	}
+	if strings.Contains(out, "://") {
+		out = embeddedURLRe.ReplaceAllStringFunc(out, URL)
+	}
+	if strings.ContainsAny(out, "?&") {
+		out = queryParamRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	}
+	if strings.ContainsAny(out, "zZ") {
+		out = authMultiRe.ReplaceAllString(out, "${1}"+RedactedValue)
+		out = authHeaderRe.ReplaceAllString(out, "${1}"+RedactedValue)
+		out = scrubStandaloneProxyAuth(out)
+	}
+	if strings.ContainsRune(out, '=') {
+		out = sigv4ParamRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	}
+	if strings.ContainsAny(out, "xX") {
+		out = standaloneTokenRe.ReplaceAllString(out, "${1}${2}"+RedactedValue)
+		out = slackTokenRe.ReplaceAllString(out, RedactedValue)
+	}
+	if strings.ContainsAny(out, "kK") {
+		out = cookieColonRe.ReplaceAllString(out, "${1}${2}"+RedactedValue)
+		out = cookieEqualsRe.ReplaceAllString(out, "${1}${2}"+RedactedValue)
+		out = providerKeyRe.ReplaceAllString(out, RedactedValue)
+	}
+	if strings.ContainsAny(out, "bB") {
+		out = standaloneBearerRe.ReplaceAllString(out, "${1}"+RedactedValue)
+	}
+	if strings.Contains(out, "eyJ") {
+		out = jwtRe.ReplaceAllString(out, RedactedValue)
+	}
+	if strings.Contains(out, "AKIA") || strings.Contains(out, "ASIA") {
+		out = awsAccessKeyRe.ReplaceAllString(out, RedactedValue)
+	}
+	if strings.ContainsRune(out, 'g') {
+		out = gitTokenRe.ReplaceAllString(out, RedactedValue)
+	}
+	if strings.ContainsRune(out, '.') {
+		out = schemelessWebhookRe.ReplaceAllStringFunc(out, URL)
+	}
+	if len(secrets) == 0 {
+		return out
+	}
 	return replaceSecrets(out, secrets)
 }
 
@@ -605,22 +867,189 @@ func scrubJSONFreeString(val string) (string, bool) {
 	if val == "" || val == RedactedValue {
 		return val, false
 	}
-	out := val
-	if strings.Contains(out, "PRIVATE KEY-----") {
-		out = pemPrivateKeyRe.ReplaceAllString(out, RedactedValue)
-	}
-	if strings.Contains(out, "://") || looksLikeSchemelessWebhook(out) {
+	out := ScrubSecrets(val)
+	if out == val && looksLikeSchemelessWebhook(out) {
 		trimmed := strings.TrimSpace(out)
 		if !strings.ContainsAny(trimmed, " \t\r\n\"'<>") {
 			out = URL(trimmed)
-		} else {
-			out = embeddedURLRe.ReplaceAllStringFunc(out, URL)
 		}
 	}
 	return out, out != val
 }
 
+// ScrubJSONValues walks a valid JSON or NDJSON payload and applies scrubFn to every
+// string value while keeping valid JSON structure and numeric precision intact.
+// It returns (scrubbed, true) when raw is valid JSON or NDJSON, or (nil, false) otherwise.
+func ScrubJSONValues(raw []byte, scrubFn func(string) string) ([]byte, bool) {
+	if scrubFn == nil {
+		return raw, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return raw, false
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		if out, changed, ok := scrubSingleJSONValues(trimmed, scrubFn); ok {
+			if !changed {
+				return raw, true
+			}
+			return out, true
+		}
+	}
+	if !bytes.ContainsRune(trimmed, '\n') {
+		return nil, false
+	}
+	lines := bytes.Split(raw, []byte{'\n'})
+	anyJSON := false
+	anyChanged := false
+	outLines := make([][]byte, len(lines))
+	for i, line := range lines {
+		lt := bytes.TrimSpace(line)
+		if len(lt) == 0 {
+			outLines[i] = line
+			continue
+		}
+		if lt[0] != '{' && lt[0] != '[' {
+			return nil, false
+		}
+		scrubbedLine, changed, ok := scrubSingleJSONValues(lt, scrubFn)
+		if !ok {
+			return nil, false
+		}
+		anyJSON = true
+		if changed {
+			anyChanged = true
+			outLines[i] = scrubbedLine
+		} else {
+			outLines[i] = line
+		}
+	}
+	if !anyJSON {
+		return nil, false
+	}
+	if !anyChanged {
+		return raw, true
+	}
+	return bytes.Join(outLines, []byte{'\n'}), true
+}
+
+func scrubSingleJSONValues(trimmed []byte, scrubFn func(string) string) ([]byte, bool, bool) {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return nil, false, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false, false
+	}
+	scrubbed, changed := walkJSONValues(root, scrubFn)
+	if !changed {
+		return trimmed, false, true
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(trimmed))
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(scrubbed); err != nil {
+		return nil, false, false
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), true, true
+}
+
+func walkJSONValues(node any, scrubFn func(string) string) (any, bool) {
+	switch v := node.(type) {
+	case map[string]any:
+		changed := false
+		for k, val := range v {
+			if strVal, ok := val.(string); ok {
+				if newStr := scrubFn(strVal); newStr != strVal {
+					v[k] = newStr
+					changed = true
+				}
+				continue
+			}
+			if newChild, childChanged := walkJSONValues(val, scrubFn); childChanged {
+				v[k] = newChild
+				changed = true
+			}
+		}
+		return v, changed
+	case []any:
+		changed := false
+		for i, item := range v {
+			if strVal, ok := item.(string); ok {
+				if newStr := scrubFn(strVal); newStr != strVal {
+					v[i] = newStr
+					changed = true
+				}
+				continue
+			}
+			if newItem, itemChanged := walkJSONValues(item, scrubFn); itemChanged {
+				v[i] = newItem
+				changed = true
+			}
+		}
+		return v, changed
+	default:
+		return node, false
+	}
+}
+
+// ScrubSensitiveYAML redacts scalar values of known credential keys in YAML admin
+// metadata responses (such as ?format=yaml on settings or cluster state endpoints).
+func ScrubSensitiveYAML(raw []byte) []byte {
+	if len(raw) == 0 {
+		return raw
+	}
+	lines := bytes.Split(raw, []byte{'\n'})
+	changed := false
+	for i, line := range lines {
+		colon := bytes.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		keyPart := strings.TrimSpace(string(line[:colon]))
+		keyPart = strings.TrimPrefix(keyPart, "-")
+		keyPart = strings.Trim(strings.TrimSpace(keyPart), `"'`)
+		if keyPart == "" {
+			continue
+		}
+		lowerKey := strings.ToLower(keyPart)
+		leaf := lowerKey
+		if dot := strings.LastIndexByte(lowerKey, '.'); dot >= 0 {
+			leaf = lowerKey[dot+1:]
+		}
+		_, alwaysSens := alwaysSensitiveJSONKeys[leaf]
+		_, ctxSens := contextualSensitiveJSONKeys[leaf]
+		if !alwaysSens && !ctxSens && !isSecurePrefixedSecretKey(leaf) {
+			continue
+		}
+		valPart := strings.TrimSpace(string(line[colon+1:]))
+		if valPart == "" || valPart == RedactedValue || valPart == `"`+RedactedValue+`"` ||
+			valPart == "null" || valPart == "~" || valPart == "{}" || valPart == "[]" ||
+			strings.HasPrefix(valPart, "#") {
+			continue
+		}
+		lines[i] = append(append([]byte(nil), line[:colon+1]...), []byte(" "+RedactedValue)...)
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	return bytes.Join(lines, []byte{'\n'})
+}
+
 func replaceSecrets(s string, secrets []string) string {
+	switch len(secrets) {
+	case 0:
+		return s
+	case 1:
+		if secrets[0] == "" {
+			return s
+		}
+		return strings.ReplaceAll(s, secrets[0], RedactedValue)
+	}
 	unique := make([]string, 0, len(secrets))
 	seen := make(map[string]struct{}, len(secrets))
 	for _, sec := range secrets {

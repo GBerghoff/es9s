@@ -1522,3 +1522,259 @@ func TestLeastPrivilegeRBACCatIndicesAndShardsFallbacks(t *testing.T) {
 		}
 	})
 }
+
+func TestReadOnlyGuardSQLQuotesSourceQueryPPLAndMalformedJSON(t *testing.T) {
+	// SQL quote-escape differentials must be blocked in both ANSI and backslash-escape directions.
+	quoteBypassBodies := []string{
+		`{"query":"SELECT 'x\\'; DELETE FROM logs; -- '"}`,
+		`{"query":"SELECT 'x\\''; DELETE FROM logs; -- '"}`,
+		`{"query":"SELECT \"x\\\"; DELETE FROM logs; -- \""}`,
+		`{"query":"SELECT \"x\\\"\"\"; DELETE FROM logs; -- \""}`,
+	}
+	for _, body := range quoteBypassBodies {
+		if err := CheckWriteGuardWithBody("POST", "/_sql", []byte(body), false); exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected SQL quote-escape payload blocked: body=%s err=%v", body, err)
+		}
+	}
+	// Legitimate ANSI doubled single quotes and escaped backslashes remain allowed.
+	for _, safeBody := range []string{
+		`{"query":"SELECT 'it''s fine' FROM logs"}`,
+		`{"query":"SELECT 'C:\\\\temp\\\\' FROM logs"}`,
+	} {
+		if err := CheckWriteGuardWithBody("POST", "/_sql", []byte(safeBody), false); err != nil {
+			t.Fatalf("expected safe SQL body allowed: body=%s err=%v", safeBody, err)
+		}
+	}
+
+	// GET/POST ?source= validation and endpoint restrictions.
+	sourceCases := []struct {
+		method string
+		path   string
+		body   string
+		allow  bool
+	}{
+		{"GET", "/_search?source=%7B%22query%22%3A%7B%22match_all%22%3A%7B%7D%7D%7D", "", true},
+		{"GET", "/logs/_count?source=%7B%22query%22%3A%7B%22match_all%22%3A%7B%7D%7D%7D", "", true},
+		{"GET", "/_resolve/index/logs*?source=%7B%7D", "", true},
+		{"GET", "/_sql?source=%7B%22query%22%3A%22SELECT+1%22%7D", "", true},
+		{"GET", "/_plugins/_ppl?source=%7B%22query%22%3A%22source%3Dlogs-*+%7C+head+5%22%7D", "", true},
+		{"GET", "/_query?source=%7B%22query%22%3A%22FROM+logs-+*+%7C+LIMIT+5%22%7D", "", true},
+		{"GET", "/app-logs/_doc?source=%7B%22a%22%3A1%7D", "", false},
+		{"GET", "/_bulk?source=%7B%7D", "", false},
+		{"GET", "/_cluster/settings?source=%7B%7D", "", false},
+		{"GET", "/_sql?source=%7B%22query%22%3A%22DELETE+FROM+logs%22%7D", "", false},
+		{"GET", "/_sql?source=%ZZ", "", false},
+		{"GET", "/_search?source=%7B%22keep_on_completion%22%3Atrue%7D", "", false},
+		{"GET", "/_search?source=%7B%22keep_alive%22%3A%225m%22%7D", "", false},
+		{"GET", "/_query?source=%7B%22query%22%3A%22FROM+logs%22%2C%22keep_on_completion%22%3Atrue%7D", "", false},
+		{"GET", "/_plugins/_ppl?source=%7B%22query%22%3A%22source%3Dlogs%22%2C%22keep_alive%22%3A%221m%22%7D", "", false},
+		{"POST", "/_sql?source=%7B%22query%22%3A%22DELETE+FROM+logs%22%7D", `{"query":"SELECT 1"}`, false},
+		{"POST", "/_sql?source=%7B%22query%22%3A%22SELECT+1%22%7D", `{"query":"DELETE FROM logs"}`, false},
+		{"POST", "/_sql?source=%7B%22query%22%3A%22SELECT+1%22%7D", "", true},
+		{"GET", "/_search?keep_on_completion=true", "", false},
+		{"GET", "/_search?wait_for_completion_timeout=1s", "", false},
+		{"POST", "/_sql", `{"query":"SELECT 1","keep_on_completion":true}`, false},
+		{"POST", "/_sql", `{"query":"SELECT 1","wait_for_completion_timeout":"1s"}`, false},
+		{"POST", "/_sql", `{"query":"SELECT 1","keep_alive":"5m"}`, false},
+		{"POST", "/_plugins/_ppl", `{"query":"source=logs-* | where status >= 500 | stats count() by service | head 10"}`, true},
+		{"POST", "/_opendistro/_ppl", `{"query":"source=logs-* | head 5"}`, true},
+		{"POST", "/_ppl", `{"query":"source=logs-* | head 5"}`, true},
+		{"POST", "/_plugins/_ppl", `{"query":""}`, false},
+		{"POST", "/_plugins/_ppl", `{}`, false},
+		{"POST", "/_plugins/_ppl", `{"query":"source=logs-*","keep_on_completion":true}`, false},
+		{"POST", "/_plugins/_ppl", `{"query":"source=logs-*","keep_alive":"5m"}`, false},
+		{"POST", "/_plugins/_ppl", `{"query":"source=logs-*","wait_for_completion_timeout":"1s"}`, false},
+	}
+	for _, tc := range sourceCases {
+		err := CheckWriteGuardWithBody(tc.method, tc.path, []byte(tc.body), false)
+		if tc.allow && err != nil {
+			t.Fatalf("expected allowed %s %s body=%s, got %v", tc.method, tc.path, tc.body, err)
+		}
+		if !tc.allow && exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected BadRequest for %s %s body=%s, got %v", tc.method, tc.path, tc.body, err)
+		}
+	}
+
+	// Malformed JSON bodies return "invalid JSON request body" rather than a mutating-query policy error.
+	malformedCases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{"POST", "/_sql", "{not-json"},
+		{"POST", "/_plugins/_sql", "plain-text"},
+		{"POST", "/_query", "{bad"},
+		{"POST", "/_plugins/_ppl", "[1,2,3]"},
+		{"GET", "/_sql?source=not-json", ""},
+		{"GET", "/_query?source=%7Bbad", ""},
+		{"GET", "/_ppl?source=%7Bbad", ""},
+	}
+	for _, tc := range malformedCases {
+		err := CheckWriteGuardWithBody(tc.method, tc.path, []byte(tc.body), false)
+		if exitcode.CodeOf(err) != exitcode.BadRequest {
+			t.Fatalf("expected BadRequest for malformed JSON %s %s, got %v", tc.method, tc.path, err)
+		}
+		if !strings.Contains(err.Error(), "invalid JSON request body") {
+			t.Fatalf("expected malformed JSON error message for %s %s, got %q", tc.method, tc.path, err.Error())
+		}
+	}
+}
+
+func TestSearchAndRawRequestSecretRedaction(t *testing.T) {
+	ctx := context.Background()
+	jwt := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMSJ9.secretJwtSig12345"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/logs/_search":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"took": 2,
+				"hits": {
+					"total": {"value": 1, "relation": "eq"},
+					"hits": [{
+						"_index": "logs",
+						"_id": "1",
+						"_source": {
+							"trace_id": 1734468010123456789,
+							"stripe_key": "sk-live-secret99887766",
+							"aws_key": "AKIAIOSFODNN7EXAMPLE",
+							"auth_header": "Bearer ` + jwt + `",
+							"dsn": "https://dbadmin:SuperSecretDB@pg.internal:5432/app",
+							"slack": "https://hooks.slack.com/services/T111/B222/SlackSecretHook999"
+						}
+					}]
+				}
+			}`))
+		case r.URL.Path == "/logs/_doc/1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"_index":"logs","_id":"1","_source":{"token":"sk-live-docsecret12345","aws":"AKIAIOSFODNN7EXAMPLE"}}`))
+		case r.URL.Path == "/_cluster/state" && r.URL.Query().Get("format") == "yaml":
+			w.Header().Set("Content-Type", "application/yaml")
+			_, _ = w.Write([]byte("metadata:\n  settings:\n    s3.client.default.secret_key: YamlClusterSecret\n    webhook: https://hooks.slack.com/services/T1/B2/YamlSlackSecret\n    auth: Bearer " + jwt + "\n"))
+		case r.URL.Path == "/_all/_settings":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"logs":{"settings":{"index":{"secret_key":"AllSettingsSecret"}}}}`))
+		case r.URL.Path == "/_ingest/pipeline":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"p1":{"processors":[{"set":{"field":"api_key","value":"sk-live-pipelineSecret99"}}]}}`))
+		case r.URL.Path == "/_plugins/_alerting/monitors":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"monitors":[{"webhook":{"url":"https://hooks.slack.com/services/T1/B2/AlertSecret"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	sr, err := c.Search(ctx, "logs", "*", nil, 10, "", nil)
+	if err != nil {
+		t.Fatalf("Search failed: %v", err)
+	}
+	if len(sr.Hits) != 1 {
+		t.Fatalf("expected 1 hit, got %d", len(sr.Hits))
+	}
+	encodedSource, _ := json.Marshal(sr.Hits[0].Source)
+	for _, leaked := range []string{"secret99887766", "AKIAIOSFODNN7EXAMPLE", "secretJwtSig12345", "SuperSecretDB", "SlackSecretHook999"} {
+		if strings.Contains(string(encodedSource), leaked) {
+			t.Fatalf("SearchHit.Source leaked %q: %s", leaked, encodedSource)
+		}
+		if strings.Contains(string(sr.RawResponse), leaked) {
+			t.Fatalf("SearchResponse.RawResponse leaked %q: %s", leaked, sr.RawResponse)
+		}
+	}
+	if !strings.Contains(string(encodedSource), "1734468010123456789") {
+		t.Fatalf("SearchHit.Source lost 64-bit integer precision: %s", encodedSource)
+	}
+	var validCheck map[string]any
+	if err := json.Unmarshal(sr.RawResponse, &validCheck); err != nil {
+		t.Fatalf("scrubbed SearchResponse.RawResponse is invalid JSON: %v", err)
+	}
+
+	rawDoc, err := c.RawRequest(ctx, "GET", "/logs/_doc/1", nil)
+	if err != nil {
+		t.Fatalf("RawRequest /logs/_doc/1 failed: %v", err)
+	}
+	if strings.Contains(string(rawDoc.Body), "docsecret12345") || strings.Contains(string(rawDoc.Body), "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("RawRequest /logs/_doc/1 leaked secret: %s", rawDoc.Body)
+	}
+	if err := json.Unmarshal(rawDoc.Body, &validCheck); err != nil {
+		t.Fatalf("scrubbed /logs/_doc/1 body is invalid JSON: %v", err)
+	}
+
+	rawYAML, err := c.RawRequest(ctx, "GET", "/_cluster/state?format=yaml", nil)
+	if err != nil {
+		t.Fatalf("RawRequest YAML failed: %v", err)
+	}
+	for _, leaked := range []string{"YamlClusterSecret", "YamlSlackSecret", "secretJwtSig12345"} {
+		if strings.Contains(string(rawYAML.Body), leaked) {
+			t.Fatalf("RawRequest YAML leaked %q: %s", leaked, rawYAML.Body)
+		}
+	}
+
+	for _, ep := range []struct {
+		path string
+		leak string
+	}{
+		{"/_all/_settings", "AllSettingsSecret"},
+		{"/_ingest/pipeline", "pipelineSecret99"},
+		{"/_plugins/_alerting/monitors", "AlertSecret"},
+	} {
+		resp, rerr := c.RawRequest(ctx, "GET", ep.path, nil)
+		if rerr != nil {
+			t.Fatalf("RawRequest %s failed: %v", ep.path, rerr)
+		}
+		if strings.Contains(string(resp.Body), ep.leak) {
+			t.Fatalf("RawRequest %s leaked %q: %s", ep.path, ep.leak, resp.Body)
+		}
+		if err := json.Unmarshal(resp.Body, &validCheck); err != nil {
+			t.Fatalf("RawRequest %s produced invalid JSON: %v", ep.path, err)
+		}
+	}
+}
+
+func TestBoundedShardSynthesisAndContentLengthPreallocCap(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/_cat/shards") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"forbidden"}}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/_cluster/health") {
+			_, _ = w.Write([]byte(`{"indices":{"bomb":{"shards":{"0":{"unassigned_shards":1000000000}}}}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c, err := New(config.Resolved{URL: srv.URL, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	shards, err := c.CatShards(ctx, "bomb")
+	if err != nil {
+		t.Fatalf("CatShards fallback failed: %v", err)
+	}
+	if len(shards) != maxSynthesizedShardsPerCluster {
+		t.Fatalf("expected synthesized shards capped at %d, got %d", maxSynthesizedShardsPerCluster, len(shards))
+	}
+
+	got, err := readBoundedResponseBody(strings.NewReader("hello"), maxResponseBytes)
+	if err != nil {
+		t.Fatalf("readBoundedResponseBody failed: %v", err)
+	}
+	if string(got) != "hello" {
+		t.Fatalf("readBoundedResponseBody = %q, want %q", got, "hello")
+	}
+}

@@ -233,43 +233,43 @@ var breakerOrder = map[string]int{
 	"fielddata":          2,
 	"request":            3,
 	"in_flight_requests": 4,
+	"inflight_requests":  4,
 	"accounting":         5,
+	"eql_sequence":       6,
+	"model_inference":    7,
+	"knn":                8,
 }
 
 type trippedNodeBreaker struct {
-	nodeName     string
-	tripped      int64
-	pct          float64
-	crit92       bool
-	warnPressure bool
+	nodeName string
+	tripped  int64
+	pct      float64
+	crit     bool
 }
 
 func shouldFlagBreaker(b client.CircuitBreakerStat) bool {
+	if b.Tripped > 0 {
+		return true
+	}
 	if b.LimitBytes <= 0 {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(b.Name)) {
 	case "parent", "fielddata":
-		return b.Tripped > 0 || b.EstimatedBytes*100 >= b.LimitBytes*90
-	case "request":
-		return b.Tripped > 0
+		return b.EstimatedBytes*100 >= b.LimitBytes*90
 	default:
-		return b.Tripped > 0 && b.EstimatedBytes*100 >= b.LimitBytes*75
+		return false
 	}
 }
 
-func hasElevatedBreakerPressure(name string, b client.CircuitBreakerStat) bool {
+func isCriticalBreakerPressure(name string, b client.CircuitBreakerStat) bool {
 	if b.LimitBytes <= 0 {
 		return false
 	}
-	switch name {
-	case "parent":
-		return b.EstimatedBytes*100 >= b.LimitBytes*70
-	case "fielddata", "request":
-		return b.EstimatedBytes*100 >= b.LimitBytes*25
-	default:
-		return b.EstimatedBytes*100 >= b.LimitBytes*75
+	if b.Tripped > 0 && b.EstimatedBytes*100 >= b.LimitBytes*85 {
+		return true
 	}
+	return name == "parent" && b.EstimatedBytes*100 >= b.LimitBytes*90
 }
 
 func checkCircuitBreakers(breakers []client.CircuitBreakerStat) []Finding {
@@ -287,21 +287,22 @@ func checkCircuitBreakers(breakers []client.CircuitBreakerStat) []Finding {
 		if name == "" || node == "" {
 			continue
 		}
-		pct := float64(b.EstimatedBytes) * 100.0 / float64(b.LimitBytes)
-		crit92 := name == "parent" && b.Tripped > 0 && b.EstimatedBytes*100 >= b.LimitBytes*92
-		warnPressure := hasElevatedBreakerPressure(name, b)
+		var pct float64
+		if b.LimitBytes > 0 {
+			pct = float64(b.EstimatedBytes) * 100.0 / float64(b.LimitBytes)
+		}
+		crit := isCriticalBreakerPressure(name, b)
 
 		if grouped[name] == nil {
 			grouped[name] = make(map[string]trippedNodeBreaker)
 		}
 		existing, ok := grouped[name][node]
-		if !ok || pct > existing.pct || b.Tripped > existing.tripped {
+		if !ok || pct > existing.pct || b.Tripped > existing.tripped || crit != existing.crit {
 			grouped[name][node] = trippedNodeBreaker{
-				nodeName:     node,
-				tripped:      max(b.Tripped, existing.tripped),
-				pct:          max(pct, existing.pct),
-				crit92:       crit92 || existing.crit92,
-				warnPressure: warnPressure || existing.warnPressure,
+				nodeName: node,
+				tripped:  max(b.Tripped, existing.tripped),
+				pct:      max(pct, existing.pct),
+				crit:     crit || existing.crit,
 			}
 		}
 	}
@@ -351,21 +352,16 @@ func buildCircuitBreakerFinding(breakerName string, byNode map[string]trippedNod
 
 	nodes := make([]string, 0, len(stats))
 	var totalTripped int64
-	anyCrit92 := false
-	anyWarnPressure := false
+	anyCrit := false
 	for _, s := range stats {
 		nodes = append(nodes, s.nodeName)
 		totalTripped += s.tripped
-		anyCrit92 = anyCrit92 || s.crit92
-		anyWarnPressure = anyWarnPressure || s.warnPressure
+		anyCrit = anyCrit || s.crit
 	}
 
-	sev := SeverityInfo
-	switch {
-	case anyCrit92:
+	sev := SeverityWarning
+	if anyCrit {
 		sev = SeverityCritical
-	case anyWarnPressure || totalTripped == 0:
-		sev = SeverityWarning
 	}
 
 	var title, expl string

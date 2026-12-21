@@ -12,6 +12,7 @@ import (
 	"github.com/GBerghoff/es9s/internal/client"
 	"github.com/GBerghoff/es9s/internal/doctor"
 	"github.com/GBerghoff/es9s/internal/redact"
+	"github.com/GBerghoff/es9s/internal/render"
 )
 
 type clusterDataStamp struct {
@@ -123,6 +124,12 @@ type inspectorWrapCacheKey struct {
 	darkBg          bool
 }
 
+type schemaFilterCacheKey struct {
+	firstPtr *render.FieldMapping
+	allLen   int
+	filter   string
+}
+
 type tuiRuntimeCache struct {
 	mu sync.Mutex
 
@@ -172,6 +179,10 @@ type tuiRuntimeCache struct {
 	queryWrapKey   inspectorWrapCacheKey
 	queryWrapValid bool
 	queryWrapped   []string
+
+	schemaKey    schemaFilterCacheKey
+	schemaValid  bool
+	schemaFields []render.FieldMapping
 
 	preparedHitsRing [hitsCacheSlots]atomic.Pointer[preparedSearchHitsEntry]
 	preparedHitsNext atomic.Uint32

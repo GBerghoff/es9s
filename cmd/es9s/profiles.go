@@ -221,6 +221,9 @@ func newProfileAddCmd(rt *cliRuntime) *cobra.Command {
 			if err := config.Save(cfgPath, file); err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("password") && rt.password != "" && rt.stderr != nil {
+				_, _ = fmt.Fprintln(rt.stderr, "warning: saving plaintext password in config.yaml (and shell history); prefer --password-env VAR_NAME or --api-key-env VAR_NAME")
+			}
 			if rt.useJSON() {
 				return rt.writeJSON(map[string]any{
 					"saved":  name,

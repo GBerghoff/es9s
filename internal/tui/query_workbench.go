@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/GBerghoff/es9s/internal/client"
+	"github.com/GBerghoff/es9s/internal/config"
 	"github.com/GBerghoff/es9s/internal/redact"
 	"github.com/GBerghoff/es9s/internal/render"
 	"github.com/GBerghoff/es9s/internal/ui"
@@ -189,11 +190,12 @@ func (m Model) ensureQuerySchemaCmd() tea.Cmd {
 	}
 	c := m.client
 	gen := m.profileGen
+	parentCtx := m.activeProfileContext()
 	return func() tea.Msg {
 		if c == nil {
 			return schemaLoadedMsg{profileGen: gen, target: target}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 8*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 8*time.Second))
 		defer cancel()
 		raw, err := c.IndexMappings(ctx, target)
 		if err != nil {
@@ -207,6 +209,35 @@ func (m Model) ensureQuerySchemaCmd() tea.Cmd {
 	}
 }
 
+func schemaFieldMatchesToken(f render.FieldMapping, lowerNeedle string) bool {
+	if containsFold(f.Path, lowerNeedle) || containsFold(f.Type, lowerNeedle) || containsFold(f.NestedParent, lowerNeedle) {
+		return true
+	}
+	for _, sf := range f.Subfields {
+		if containsFold(sf, lowerNeedle) {
+			return true
+		}
+	}
+	return false
+}
+
+func schemaFieldMatches(cf compiledFilter, f render.FieldMapping) bool {
+	if cf.empty {
+		return true
+	}
+	for _, tok := range cf.neg {
+		if schemaFieldMatchesToken(f, tok) {
+			return false
+		}
+	}
+	for _, tok := range cf.pos {
+		if !schemaFieldMatchesToken(f, tok) {
+			return false
+		}
+	}
+	return true
+}
+
 func (m Model) filteredSchemaFields() []render.FieldMapping {
 	target := strings.TrimSpace(m.targetInput.Text())
 	all := m.schemaCache[target]
@@ -217,12 +248,33 @@ func (m Model) filteredSchemaFields() []render.FieldMapping {
 	if q == "" {
 		return all
 	}
+	rc := m.activeRuntimeCache()
+	key := schemaFilterCacheKey{
+		firstPtr: sliceFirstPtr(all),
+		allLen:   len(all),
+		filter:   q,
+	}
+	rc.mu.Lock()
+	if rc.schemaValid && rc.schemaKey == key {
+		out := rc.schemaFields
+		rc.mu.Unlock()
+		return out
+	}
+	rc.mu.Unlock()
+
+	cf := compileFilter(q)
 	var out []render.FieldMapping
 	for _, f := range all {
-		if matchesFilter(q, f.Path, f.Type, strings.Join(f.Subfields, " "), f.NestedParent) {
+		if schemaFieldMatches(cf, f) {
 			out = append(out, f)
 		}
 	}
+
+	rc.mu.Lock()
+	rc.schemaKey = key
+	rc.schemaFields = out
+	rc.schemaValid = true
+	rc.mu.Unlock()
 	return out
 }
 
@@ -482,13 +534,15 @@ func (m *Model) executeWorkbenchRequest() tea.Cmd {
 func (m Model) runSearchWorkbenchCmd(index, input string, mode QueryMode) tea.Cmd {
 	c := m.client
 	gen := m.profileGen
+	hasColor := m.styles.Color
+	parentCtx := m.activeProfileContext()
 
 	return func() tea.Msg {
 		if c == nil {
 			return queryResultMsg{profileGen: gen, mode: mode, err: fmt.Errorf("no cluster client")}
 		}
 		start := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 15*time.Second))
 		defer cancel()
 
 		var lucene string
@@ -526,13 +580,21 @@ func (m Model) runSearchWorkbenchCmd(index, input string, mode QueryMode) tea.Cm
 		flags := ""
 		if sr.ShardFailed > 0 {
 			tone = ToneFail
-			flags += fmt.Sprintf(" · ✖ %d SHARD FAILURES", sr.ShardFailed)
+			failGlyph := "✖"
+			if !hasColor {
+				failGlyph = "X"
+			}
+			flags += fmt.Sprintf(" · %s %d SHARD FAILURES", failGlyph, sr.ShardFailed)
 		}
 		if sr.TimedOut {
 			if tone != ToneFail {
 				tone = ToneWarn
 			}
-			flags += " · ▲ TIMED_OUT"
+			warnGlyph := "▲"
+			if !hasColor {
+				warnGlyph = "!"
+			}
+			flags += " · " + warnGlyph + " TIMED_OUT"
 		}
 		env := fmt.Sprintf("200 OK · %dms (took %dms) · %s hits (%s)%s%s",
 			durMs, sr.Took, render.FormatCount(sr.TotalHits), rel, shardPart, flags)
@@ -679,6 +741,8 @@ func inspectPipeResponseMeta(raw []byte) (embeddedStatus int, embeddedErr string
 func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 	c := m.client
 	gen := m.profileGen
+	hasColor := m.styles.Color
+	parentCtx := m.activeProfileContext()
 	flavor := client.FlavorUnknown
 	if m.info != nil && m.info.Flavor != "" {
 		flavor = m.info.Flavor
@@ -690,7 +754,7 @@ func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 		if c == nil {
 			return queryResultMsg{profileGen: gen, mode: QueryModePipe, err: fmt.Errorf("no cluster client")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 15*time.Second))
 		defer cancel()
 
 		payload, _ := json.Marshal(map[string]string{"query": pipeQuery})
@@ -752,13 +816,17 @@ func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 		cols, rows := tabularResultToPipeStrings(tabRes, rawVectors)
 		tone := TonePass
 		flags := ""
+		warnGlyph := "▲"
+		if !hasColor {
+			warnGlyph = "!"
+		}
 		if shardsFailed > 0 {
 			tone = ToneWarn
-			flags += fmt.Sprintf(" · ▲ %d SHARD FAILURES", shardsFailed)
+			flags += fmt.Sprintf(" · %s %d SHARD FAILURES", warnGlyph, shardsFailed)
 		}
 		if isPartial {
 			tone = ToneWarn
-			flags += " · ▲ PARTIAL"
+			flags += " · " + warnGlyph + " PARTIAL"
 		}
 		env := fmt.Sprintf("HTTP %d · %dms · %d rows × %d cols%s", res.StatusCode, res.DurationMs, len(rows), len(cols), flags)
 		return queryResultMsg{
@@ -776,12 +844,13 @@ func (m Model) runPipeWorkbenchCmd(pipeQuery string) tea.Cmd {
 func (m Model) runRestWorkbenchCmd(method, reqPath, body string, wasWrite bool) tea.Cmd {
 	c := m.client
 	gen := m.profileGen
+	parentCtx := m.activeProfileContext()
 
 	return func() tea.Msg {
 		if c == nil {
 			return queryResultMsg{profileGen: gen, mode: QueryModeREST, err: fmt.Errorf("no cluster client")}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout(c, 15*time.Second))
+		ctx, cancel := context.WithTimeout(parentCtx, cmdTimeout(c, 15*time.Second))
 		defer cancel()
 
 		var bodyBytes []byte
@@ -1005,8 +1074,12 @@ func formatShardFailureBanner(sh *client.SearchShards, width int, st ui.Styles) 
 	if sh == nil || sh.Failed <= 0 {
 		return nil
 	}
+	failGlyph := "✖"
+	if !st.Color {
+		failGlyph = "X"
+	}
 	lines := []string{
-		st.Fail.Render(render.Truncate(fmt.Sprintf(" ✖ Partial shard failure: %d of %d shards failed", sh.Failed, sh.Total), width)),
+		st.Fail.Render(render.Truncate(fmt.Sprintf(" %s Partial shard failure: %d of %d shards failed", failGlyph, sh.Failed, sh.Total), width)),
 	}
 	seen := make(map[string]int)
 	var order []string
@@ -1301,7 +1374,7 @@ func buildSearchHitRowCells(h client.SearchHit, hasScore, showIdx bool, topKeys 
 		{Text: redact.SanitizeInline(h.ID), Tone: ToneBright, TruncMiddle: true},
 	}
 	if hasScore {
-		scStr := "—"
+		scStr := "-"
 		if h.Score != nil {
 			scStr = fmt.Sprintf("%.3f", *h.Score)
 		}
@@ -1464,6 +1537,9 @@ func (m Model) shouldShowQuerySchemaRail(w int) bool {
 	if !m.querySchemaOpen || m.queryRestMode || w < 78 {
 		return false
 	}
+	if w <= 92 && !m.querySchemaPinned && m.queryPane != QPaneSchema {
+		return false
+	}
 	target := strings.TrimSpace(m.targetInput.Text())
 	if m.queryMode == QueryModePipe && (target == "" || target == "_all" || target == "*") && len(m.schemaCache[target]) == 0 {
 		return false
@@ -1513,7 +1589,11 @@ func (m Model) renderQuerySchemaRail(width, height int) []string {
 
 	hdrTitle := fmt.Sprintf("SCHEMA (%d)", len(all))
 	if m.queryPane == QPaneSchema {
-		hdrTitle = "● " + hdrTitle
+		if st.Color {
+			hdrTitle = "● " + hdrTitle
+		} else {
+			hdrTitle = "* " + hdrTitle
+		}
 	}
 	hdr := renderBandBetween(hdrTitle, "Ctrl+B", width, st)
 	if height <= 1 {
@@ -1688,7 +1768,9 @@ func (m Model) renderQueryModeBar(width int) string {
 		}
 	}
 	histTag := "Ctrl+R run · ^G editor"
-	if len(m.queryHistory) > 0 {
+	if !m.shouldShowQuerySchemaRail(m.width) && !m.queryRestMode {
+		histTag = "Ctrl+B schema · Ctrl+R run"
+	} else if len(m.queryHistory) > 0 {
 		if m.queryHistoryIdx >= 0 && m.queryHistoryIdx < len(m.queryHistory) {
 			histTag = fmt.Sprintf("hist %d/%d · Ctrl+R run", m.queryHistoryIdx+1, len(m.queryHistory))
 		} else {
@@ -1954,10 +2036,6 @@ func (m *Model) saveQueryHistoryToDisk() {
 	if m.historyPath == "" {
 		return
 	}
-	dir := filepath.Dir(m.historyPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
-	}
 	var buf bytes.Buffer
 	for _, e := range m.queryHistory {
 		safe := QueryHistoryEntry{
@@ -1975,38 +2053,5 @@ func (m *Model) saveQueryHistoryToDisk() {
 			buf.WriteByte('\n')
 		}
 	}
-	_ = writeHistoryFileAtomic(m.historyPath, buf.Bytes())
-}
-
-func writeHistoryFileAtomic(targetPath string, data []byte) error {
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".history-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	_ = config.WriteAtomic0600(m.historyPath, buf.Bytes())
 }

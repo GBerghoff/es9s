@@ -17,6 +17,7 @@ import (
 
 func newReqCmd(rt *cliRuntime) *cobra.Command {
 	var bodyRaw string
+	var rawOut bool
 
 	cmd := &cobra.Command{
 		Use:   "req <METHOD> <PATH>",
@@ -24,7 +25,7 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 		Example: `  es9s req GET /_cluster/settings
   es9s req GET /_nodes/stats --compact --json
   es9s req POST /_query -d @esql.json
-  es9s req POST /vectors/_search --compact -d '{"size":5}'
+  es9s req POST /vectors/_search --raw -d '{"size":5}'
   echo '{"query":{"match_all":{}}}' | es9s req POST /logs-checkout/_search -d -
   echo '{"index":{"number_of_replicas":0}}' | es9s req PUT /billing-ledger/_settings --allow-write -d -`,
 		Args: cobra.ExactArgs(2),
@@ -52,11 +53,12 @@ func newReqCmd(rt *cliRuntime) *cobra.Command {
 
 			resp, reqErr := c.RawRequest(ctx, method, path, bodyBytes)
 			reqErr = appendPowerShellJSONHint(reqErr, bodyBytes)
-			return writeReqResult(rt, resp, reqErr)
+			return writeReqResult(rt, resp, reqErr, rawOut)
 		},
 	}
 
 	cmd.Flags().StringVarP(&bodyRaw, "data", "d", "", "JSON request body, @file path, or - for stdin")
+	cmd.Flags().BoolVar(&rawOut, "raw", false, "Keep full numeric vector arrays in output")
 	return cmd
 }
 
@@ -113,9 +115,9 @@ func validateReqBodyJSON(method, path string, allowWrite bool, body []byte) erro
 	return exitcode.New(exitcode.BadRequest, fmt.Sprintf("invalid JSON request body: %v %s", err, powershellQuoteHint), nil)
 }
 
-func writeReqResult(rt *cliRuntime, resp *client.RawResponse, reqErr error) error {
+func writeReqResult(rt *cliRuntime, resp *client.RawResponse, reqErr error, rawOut bool) error {
 	if resp != nil && len(bytes.TrimSpace(resp.Body)) > 0 {
-		werr := writeNonEmptyRawResponse(rt, resp)
+		werr := writeNonEmptyRawResponse(rt, resp, rawOut)
 		if reqErr == nil {
 			return werr
 		}
@@ -129,33 +131,13 @@ func writeReqResult(rt *cliRuntime, resp *client.RawResponse, reqErr error) erro
 	return nil
 }
 
-func writeNonEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
+func writeNonEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse, rawOut bool) error {
 	if rt.useJSON() {
 		trimmed := bytes.TrimSpace(resp.Body)
-		if json.Valid(trimmed) {
-			if rt.compactFlag {
-				compacted := render.CompactJSONBytesMinified(trimmed)
-				var outBuf bytes.Buffer
-				outBuf.Grow(len(compacted) + 1)
-				outBuf.Write(compacted)
-				outBuf.WriteByte('\n')
-				_, werr := rt.output().Write(outBuf.Bytes())
-				return werr
-			}
-			var outBuf bytes.Buffer
-			if !rt.jsonFlag {
-				if cerr := json.Compact(&outBuf, trimmed); cerr == nil {
-					outBuf.WriteByte('\n')
-					_, werr := rt.output().Write(redact.EscapeJSONControls(outBuf.Bytes()))
-					return werr
-				}
-			}
-			if ierr := json.Indent(&outBuf, trimmed, "", "  "); ierr == nil {
-				outBuf.WriteByte('\n')
-				_, werr := rt.output().Write(redact.EscapeJSONControls(outBuf.Bytes()))
-				return werr
-			}
-			return nil
+		minified := rt.compactFlag || !rt.jsonFlag
+		if formatted, ok := formatRawJSONBody(trimmed, minified, rawOut); ok {
+			_, werr := rt.output().Write(formatted)
+			return werr
 		}
 		if !rt.jsonFlag && !rt.compactFlag {
 			clean := redact.SanitizeTerminal(string(resp.Body))
@@ -174,8 +156,68 @@ func writeNonEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {
 		_, werr := rt.output().Write([]byte(render.RawShort(resp, rt.styles())))
 		return werr
 	}
-	_, werr := rt.output().Write([]byte(render.RawText(resp, rt.styles())))
+	displayResp := resp
+	if !rawOut {
+		if compacted := render.CompactJSONBytes(bytes.TrimSpace(resp.Body)); len(compacted) > 0 {
+			cp := *resp
+			cp.Body = compacted
+			displayResp = &cp
+		}
+	}
+	_, werr := rt.output().Write([]byte(render.RawText(displayResp, rt.styles())))
 	return werr
+}
+
+func formatRawJSONBody(trimmed []byte, minified, rawOut bool) ([]byte, bool) {
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	if rawOut {
+		var outBuf bytes.Buffer
+		var err error
+		if minified {
+			err = json.Compact(&outBuf, trimmed)
+		} else {
+			err = json.Indent(&outBuf, trimmed, "", "  ")
+		}
+		if err != nil {
+			return nil, false
+		}
+		outBuf.WriteByte('\n')
+		return redact.EscapeJSONControls(outBuf.Bytes()), true
+	}
+
+	var compacted []byte
+	if minified {
+		compacted = render.CompactJSONBytesMinified(trimmed)
+	} else {
+		compacted = render.CompactJSONBytes(trimmed)
+	}
+	if len(compacted) == 0 {
+		return nil, false
+	}
+	// render.CompactJSONBytes* returns the original slice unchanged when input is not valid JSON
+	// (or on a zero-copy fast path when input is already canonical JSON without vectors).
+	sameSlice := len(compacted) == len(trimmed) && &compacted[0] == &trimmed[0]
+	if sameSlice {
+		if !startsWithJSONValueByte(trimmed[0]) || !json.Valid(trimmed) {
+			return nil, false
+		}
+		compacted = redact.EscapeJSONControls(compacted)
+	}
+	out := make([]byte, len(compacted)+1)
+	copy(out, compacted)
+	out[len(compacted)] = '\n'
+	return out, true
+}
+
+func startsWithJSONValueByte(b byte) bool {
+	switch b {
+	case '{', '[', '"', 't', 'f', 'n', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return true
+	default:
+		return false
+	}
 }
 
 func writeEmptyRawResponse(rt *cliRuntime, resp *client.RawResponse) error {

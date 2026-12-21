@@ -846,12 +846,16 @@ func TestCLIStdinCollisionsAndPowerShellHints(t *testing.T) {
 	if code != exitcode.BadRequest || !strings.Contains(errOut, "Windows PowerShell 5.1 strips double quotes") {
 		t.Fatalf("expected PowerShell quote hint on req -d, got code=%d err=%q", code, errOut)
 	}
-	// Read-only guard still takes precedence over quote-stripped body on disallowed DELETE and mutating SQL POST.
+	// Read-only guard takes precedence over quote-stripped body on disallowed DELETE, while quote-stripped SQL POST surfaces the PowerShell JSON hint and valid mutating SQL POST surfaces the read-only guard block.
 	_, errOut, code = runTestCLI(cfgPath, false, "req", "DELETE", "/app-logs", "-d", "{query:1}", "--url", srv.URL)
 	if code != exitcode.BadRequest || !strings.Contains(errOut, "read-only mode blocked") {
 		t.Fatalf("expected read-only guard error on DELETE, got code=%d err=%q", code, errOut)
 	}
 	_, errOut, code = runTestCLI(cfgPath, false, "req", "POST", "/_plugins/_sql", "-d", "{query:DELETE FROM app-logs}", "--url", srv.URL)
+	if code != exitcode.BadRequest || !strings.Contains(errOut, "Windows PowerShell 5.1 strips double quotes") {
+		t.Fatalf("expected PowerShell quote hint on quote-stripped SQL POST, got code=%d err=%q", code, errOut)
+	}
+	_, errOut, code = runTestCLI(cfgPath, false, "req", "POST", "/_plugins/_sql", "-d", `{"query":"DELETE FROM app-logs"}`, "--url", srv.URL)
 	if code != exitcode.BadRequest || !strings.Contains(errOut, "read-only mode blocked") {
 		t.Fatalf("expected read-only guard error on mutating SQL POST, got code=%d err=%q", code, errOut)
 	}
@@ -1055,5 +1059,213 @@ func TestNormalizeReqPathMSYSGitBashAndWriteGuard(t *testing.T) {
 	err = executeCLI(rt2, []string{"--config", cfgPath, "--url", srv.URL, "req", "POST", "C:/Program Files/Git/logs/_flush"})
 	if exitcode.CodeOf(err) != exitcode.BadRequest {
 		t.Fatalf("expected MSYS-mangled mutating path to remain blocked by write guard, got err=%v", err)
+	}
+}
+
+func TestCLIReqDefaultVectorCompactionAndRaw(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	vec := make([]string, 64)
+	for i := range vec {
+		vec[i] = fmt.Sprintf("0.%03d", i+1)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_nodes/hot_threads" {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("::: {n1}\n  42% cpu\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"took":2,"hits":{"hits":[{"_id":"1","seq_no":9007199254740993,"_source":{"title":"vec-doc","embedding":[` + strings.Join(vec, ",") + `]}}]}}`))
+	}))
+	defer srv.Close()
+
+	// Default piped req compacts vectors and emits single-line JSON.
+	pipedOut, errOut, code := runTestCLI(cfgPath, false, "req", "POST", "/vectors/_search", "--url", srv.URL)
+	if code != exitcode.OK || errOut != "" || !json.Valid([]byte(pipedOut)) {
+		t.Fatalf("default piped req failed: code=%d err=%q out=%q", code, errOut, pipedOut)
+	}
+	if strings.Count(strings.TrimSpace(pipedOut), "\n") != 0 || !strings.Contains(pipedOut, "[<numeric_array len=64>]") || strings.Contains(pipedOut, "0.064") || !strings.Contains(pipedOut, "9007199254740993") {
+		t.Fatalf("default piped req did not compact vectors on one line:\n%s", pipedOut)
+	}
+
+	// Pretty --json req compacts vectors by default.
+	prettyOut, errOut, code := runTestCLI(cfgPath, false, "req", "POST", "/vectors/_search", "--url", srv.URL, "--json")
+	if code != exitcode.OK || errOut != "" || !json.Valid([]byte(prettyOut)) {
+		t.Fatalf("req --json failed: code=%d err=%q out=%q", code, errOut, prettyOut)
+	}
+	if !strings.Contains(prettyOut, `"took": 2`) || !strings.Contains(prettyOut, "[<numeric_array len=64>]") || strings.Contains(prettyOut, "0.064") {
+		t.Fatalf("req --json did not compact vectors:\n%s", prettyOut)
+	}
+
+	// Interactive --text req compacts vectors by default.
+	textOut, errOut, code := runTestCLI(cfgPath, true, "req", "POST", "/vectors/_search", "--url", srv.URL, "--text", "--no-color")
+	if code != exitcode.OK || errOut != "" || !strings.Contains(textOut, "[<numeric_array len=64>]") || strings.Contains(textOut, "0.064") {
+		t.Fatalf("req --text did not compact vectors (code=%d err=%q):\n%s", code, errOut, textOut)
+	}
+
+	// --raw preserves full vectors across piped default, --json, -c, and --text.
+	rawPiped, errOut, code := runTestCLI(cfgPath, false, "req", "POST", "/vectors/_search", "--url", srv.URL, "--raw")
+	if code != exitcode.OK || errOut != "" || !json.Valid([]byte(rawPiped)) || strings.Contains(rawPiped, "[<numeric_array len=64>]") || !strings.Contains(rawPiped, "0.064") || strings.Count(strings.TrimSpace(rawPiped), "\n") != 0 {
+		t.Fatalf("req --raw piped failed (code=%d err=%q):\n%s", code, errOut, rawPiped)
+	}
+	rawPretty, errOut, code := runTestCLI(cfgPath, false, "req", "POST", "/vectors/_search", "--url", srv.URL, "--json", "--raw")
+	if code != exitcode.OK || errOut != "" || !json.Valid([]byte(rawPretty)) || strings.Contains(rawPretty, "[<numeric_array len=64>]") || !strings.Contains(rawPretty, "0.064") || !strings.Contains(rawPretty, `"took": 2`) {
+		t.Fatalf("req --json --raw failed (code=%d err=%q):\n%s", code, errOut, rawPretty)
+	}
+	rawCompact, errOut, code := runTestCLI(cfgPath, true, "req", "POST", "/vectors/_search", "--url", srv.URL, "-c", "--raw")
+	if code != exitcode.OK || errOut != "" || !json.Valid([]byte(rawCompact)) || strings.Contains(rawCompact, "[<numeric_array len=64>]") || !strings.Contains(rawCompact, "0.064") || strings.Count(strings.TrimSpace(rawCompact), "\n") != 0 {
+		t.Fatalf("req -c --raw failed (code=%d err=%q):\n%s", code, errOut, rawCompact)
+	}
+	rawText, errOut, code := runTestCLI(cfgPath, true, "req", "POST", "/vectors/_search", "--url", srv.URL, "--text", "--raw", "--no-color")
+	if code != exitcode.OK || errOut != "" || strings.Contains(rawText, "[<numeric_array len=64>]") || !strings.Contains(rawText, "0.064") {
+		t.Fatalf("req --text --raw failed (code=%d err=%q):\n%s", code, errOut, rawText)
+	}
+
+	// Plain-text endpoint with --raw --json still wraps cleanly in JSON envelope.
+	plainRawJSON, errOut, code := runTestCLI(cfgPath, true, "req", "GET", "/_nodes/hot_threads", "--url", srv.URL, "--json", "--raw")
+	if code != exitcode.OK || errOut != "" || !json.Valid([]byte(plainRawJSON)) || !strings.Contains(plainRawJSON, "42% cpu") {
+		t.Fatalf("req --json --raw on plain text failed (code=%d err=%q):\n%s", code, errOut, plainRawJSON)
+	}
+}
+
+func TestCLIDoctorExitZero(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "missing.yaml")
+
+	t.Run("yellow cluster exits 0 with --exit-zero", func(t *testing.T) {
+		srv := newCLIMockServer(mockCLIServerOpts{flavor: "opensearch", status: "yellow"})
+		defer srv.Close()
+
+		out, errOut, code := runTestCLI(cfgPath, false, "doctor", "--url", srv.URL, "--exit-zero", "--short", "--no-color")
+		if code != exitcode.OK || errOut != "" || !strings.Contains(out, "SINGLE_NODE_REPLICA") {
+			t.Fatalf("expected exit 0 with yellow findings, got code=%d err=%q out=%s", code, errOut, out)
+		}
+	})
+
+	t.Run("red cluster exits 0 with --exit-zero", func(t *testing.T) {
+		srv := newCLIMockServer(mockCLIServerOpts{flavor: "elasticsearch", status: "red"})
+		defer srv.Close()
+
+		out, errOut, code := runTestCLI(cfgPath, true, "doctor", "--url", srv.URL, "--exit-zero", "--text", "--no-color")
+		if code != exitcode.OK || errOut != "" || !strings.Contains(out, "[CRIT]") {
+			t.Fatalf("expected exit 0 with critical findings, got code=%d err=%q out=%s", code, errOut, out)
+		}
+	})
+
+	t.Run("connection and auth errors still exit non-zero with --exit-zero", func(t *testing.T) {
+		_, _, connCode := runTestCLI(cfgPath, false, "doctor", "--url", "http://127.0.0.1:1", "--exit-zero", "--json")
+		if connCode != exitcode.Connection {
+			t.Fatalf("expected connection error exit 3 with --exit-zero, got %d", connCode)
+		}
+
+		authSrv := newCLIMockServer(mockCLIServerOpts{requireKey: "Bearer expected"})
+		defer authSrv.Close()
+		_, _, authCode := runTestCLI(cfgPath, false, "doctor", "--url", authSrv.URL, "--exit-zero", "--json")
+		if authCode != exitcode.Auth {
+			t.Fatalf("expected auth error exit 4 with --exit-zero, got %d", authCode)
+		}
+	})
+}
+
+func TestCLIPPLHintAndAuthErrorHints(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	t.Run("PPL on Elasticsearch appends ES|QL hint across missing endpoints", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			if r.URL.Path == "/_ppl" {
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_index_name_exception","reason":"Invalid index name [_ppl], must not start with '_'"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "no handler found for uri [" + r.URL.Path + "] and method [POST]"})
+		}))
+		defer srv.Close()
+
+		_, errOut, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-* | head 5")
+		if code != exitcode.BadRequest || !strings.Contains(errOut, pplOpenSearchHint) {
+			t.Fatalf("expected exit 5 with PPL OpenSearch hint, got code=%d err=%q", code, errOut)
+		}
+	})
+
+	t.Run("PPL 405 across all endpoints appends ES|QL hint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		defer srv.Close()
+
+		_, errOut, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=logs-* | head 5")
+		if code != exitcode.BadRequest || !strings.Contains(errOut, pplOpenSearchHint) {
+			t.Fatalf("expected exit 5 with PPL OpenSearch hint on 405, got code=%d err=%q", code, errOut)
+		}
+	})
+
+	t.Run("PPL specific index 404 does not append OpenSearch hint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			if r.URL.Path == "/_plugins/_ppl" {
+				_, _ = w.Write([]byte(`{"error":{"type":"IndexNotFoundException","reason":"no such index [missing-idx]"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "no handler found for uri [" + r.URL.Path + "]"})
+		}))
+		defer srv.Close()
+
+		_, errOut, code := runTestCLI(cfgPath, false, "query", "--url", srv.URL, "--ppl", "source=missing-idx")
+		if code != exitcode.BadRequest || strings.Contains(errOut, pplOpenSearchHint) || !strings.Contains(errOut, "missing-idx") {
+			t.Fatalf("expected index 404 without OpenSearch hint, got code=%d err=%q", code, errOut)
+		}
+	})
+
+	t.Run("HTTP 401 and 403 surface actionable auth hint", func(t *testing.T) {
+		statusToReturn := http.StatusUnauthorized
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(statusToReturn)
+			_, _ = w.Write([]byte(`{"error":{"type":"security_exception","reason":"access denied"}}`))
+		}))
+		defer srv.Close()
+
+		// 401 without credentials.
+		out, errOut, code := runTestCLI(cfgPath, false, "doctor", "--url", srv.URL, "--json")
+		if code != exitcode.Auth || !strings.Contains(errOut, authErrorHint) || !strings.Contains(out, authErrorHint) || strings.Count(errOut, "(hint:") != 1 {
+			t.Fatalf("expected single auth hint on 401 without creds, got code=%d err=%q out=%q", code, errOut, out)
+		}
+
+		// 401 with invalid credentials supplied.
+		_, errOut, code = runTestCLI(cfgPath, false, "doctor", "--url", srv.URL, "-u", "elastic", "-p", "wrong")
+		if code != exitcode.Auth || !strings.Contains(errOut, authErrorHint) || strings.Count(errOut, "(hint:") != 1 {
+			t.Fatalf("expected auth hint on 401 with wrong creds, got code=%d err=%q", code, errOut)
+		}
+
+		// 403 Forbidden.
+		statusToReturn = http.StatusForbidden
+		_, errOut, code = runTestCLI(cfgPath, false, "indices", "--url", srv.URL, "-u", "readonly", "-p", "pass")
+		if code != exitcode.Auth || !strings.Contains(errOut, authErrorHint) || strings.Count(errOut, "(hint:") != 1 {
+			t.Fatalf("expected auth hint on 403, got code=%d err=%q", code, errOut)
+		}
+	})
+}
+
+func TestCLIProfileAddPlaintextPasswordWarning(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	out, errOut, code := runTestCLI(cfgPath, false, "profile", "add", "plain", "--url", "https://es.internal:9200", "-u", "elastic", "-p", "mysecret")
+	if code != exitcode.OK || !json.Valid([]byte(out)) {
+		t.Fatalf("profile add with -p failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if !strings.Contains(errOut, "--password-env") || !strings.Contains(errOut, "--api-key-env") {
+		t.Fatalf("expected plaintext password warning on stderr, got %q", errOut)
+	}
+
+	_, errOut, code = runTestCLI(cfgPath, false, "profile", "add", "envprof", "--url", "https://es.internal:9200", "-u", "elastic", "--password-env", "ES_PASS")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("expected no warning for --password-env, got code=%d err=%q", code, errOut)
+	}
+
+	_, errOut, code = runTestCLIWithStdin(cfgPath, "stdinsecret\n", false, "profile", "add", "stdinprof", "--url", "https://es.internal:9200", "-u", "elastic", "--password-stdin")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("expected no warning for --password-stdin, got code=%d err=%q", code, errOut)
 	}
 }

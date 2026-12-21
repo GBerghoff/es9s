@@ -20,6 +20,7 @@ import (
 type LineEditor struct {
 	runes  []rune
 	cursor int
+	text   string
 }
 
 // NewLineEditor constructs a LineEditor initialized with text and cursor at the end.
@@ -34,10 +35,17 @@ func (e *LineEditor) SetText(s string) {
 	clean := redact.SanitizeInline(s)
 	e.runes = []rune(clean)
 	e.cursor = len(e.runes)
+	e.text = clean
 }
 
-// Text returns the current string value.
+// Text returns the current string value without allocating.
 func (e *LineEditor) Text() string {
+	if len(e.runes) == 0 {
+		return ""
+	}
+	if e.text != "" {
+		return e.text
+	}
 	return string(e.runes)
 }
 
@@ -45,6 +53,7 @@ func (e *LineEditor) Text() string {
 func (e *LineEditor) Clear() {
 	e.runes = nil
 	e.cursor = 0
+	e.text = ""
 }
 
 // InsertText inserts sanitized inline text at the current cursor position.
@@ -61,6 +70,7 @@ func (e *LineEditor) InsertText(s string) {
 	out = append(out, e.runes[e.cursor:]...)
 	e.runes = out
 	e.cursor += len(ins)
+	e.text = string(e.runes)
 }
 
 func (e *LineEditor) clamp() {
@@ -106,6 +116,7 @@ func (e *LineEditor) HandleKey(msg tea.KeyPressMsg) bool {
 		return true
 	case ks == "ctrl+k":
 		e.runes = e.runes[:e.cursor]
+		e.text = string(e.runes)
 		return true
 	case ks == "ctrl+w", k.Code == tea.KeyBackspace && k.Mod&tea.ModAlt != 0:
 		e.deleteWordBack()
@@ -114,11 +125,13 @@ func (e *LineEditor) HandleKey(msg tea.KeyPressMsg) bool {
 		if e.cursor > 0 {
 			e.runes = append(e.runes[:e.cursor-1], e.runes[e.cursor:]...)
 			e.cursor--
+			e.text = string(e.runes)
 		}
 		return true
 	case k.Code == tea.KeyDelete, ks == "ctrl+d":
 		if e.cursor < len(e.runes) {
 			e.runes = append(e.runes[:e.cursor], e.runes[e.cursor+1:]...)
+			e.text = string(e.runes)
 		}
 		return true
 	}
@@ -154,6 +167,7 @@ func (e *LineEditor) deleteWordBack() {
 	e.moveWordLeft()
 	if e.cursor < orig {
 		e.runes = append(e.runes[:e.cursor], e.runes[orig:]...)
+		e.text = string(e.runes)
 	}
 }
 

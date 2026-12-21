@@ -2,9 +2,11 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,15 +21,21 @@ import (
 
 	"github.com/GBerghoff/es9s/internal/config"
 	"github.com/GBerghoff/es9s/internal/exitcode"
+	"github.com/GBerghoff/es9s/internal/redact"
 )
 
-const sigv4Algorithm = "AWS4-HMAC-SHA256"
+const (
+	sigv4Algorithm                 = "AWS4-HMAC-SHA256"
+	upperHexDigits                 = "0123456789ABCDEF"
+	maxCredentialsFileBytes        = 4 << 20
+	maxECSCredentialsResponseBytes = 1 << 20
+	maxECSTokenFileBytes           = 64 << 10
+)
 
-const upperHexDigits = "0123456789ABCDEF"
-
-const maxCredentialsFileBytes = 4 << 20
-
-var errCredentialsFileTooLarge = errors.New("AWS credentials file exceeds 4 MiB limit")
+var (
+	errCredentialsFileTooLarge = errors.New("AWS credentials file exceeds 4 MiB limit")
+	ecsRelativeMetadataHost    = "http://169.254.170.2"
+)
 
 // AWSCredentials holds resolved static or temporary AWS IAM credentials for SigV4 signing.
 type AWSCredentials struct {
@@ -84,6 +92,16 @@ func resolveAWSCredentials(cfg config.Resolved, env func(string) string) (AWSCre
 		return AWSCredentials{}, exitcode.New(exitcode.BadRequest, "incomplete AWS environment credentials: set both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY", nil)
 	}
 
+	hasContainerCredEnv := strings.TrimSpace(env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")) != "" ||
+		strings.TrimSpace(env("AWS_CONTAINER_CREDENTIALS_FULL_URI")) != ""
+	explicitProfileOrFile := strings.TrimSpace(cfg.AWSProfile) != "" ||
+		strings.TrimSpace(env("AWS_PROFILE")) != "" ||
+		strings.TrimSpace(env("AWS_SHARED_CREDENTIALS_FILE")) != ""
+
+	if hasContainerCredEnv && !explicitProfileOrFile {
+		return resolveECSContainerCredentials(cfg, env)
+	}
+
 	if credsPath != "" {
 		creds, ok, err := loadAWSSharedCredentials(credsPath, profName)
 		if errors.Is(err, errCredentialsFileTooLarge) {
@@ -94,11 +112,172 @@ func resolveAWSCredentials(cfg config.Resolved, env func(string) string) (AWSCre
 		}
 	}
 
+	if hasContainerCredEnv {
+		return resolveECSContainerCredentials(cfg, env)
+	}
+
 	return AWSCredentials{}, exitcode.New(
 		exitcode.BadRequest,
 		fmt.Sprintf("AWS SigV4 credentials not found: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY or configure [%s] in ~/.aws/credentials", profName),
 		nil,
 	)
+}
+
+func resolveECSContainerCredentials(cfg config.Resolved, env func(string) string) (AWSCredentials, error) {
+	targetURL, err := resolveECSContainerCredentialsURL(env)
+	if err != nil {
+		return AWSCredentials{}, err
+	}
+	authHeader, err := resolveECSContainerAuthHeader(env)
+	if err != nil {
+		return AWSCredentials{}, err
+	}
+
+	timeout := 5 * time.Second
+	if cfg.Timeout > 0 && cfg.Timeout < timeout {
+		timeout = cfg.Timeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		safeErr := errors.New(redact.SanitizeInline(redact.ScrubSecrets(err.Error(), authHeader)))
+		return AWSCredentials{}, exitcode.New(exitcode.BadRequest, "build ECS container credentials request", safeErr)
+	}
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+
+	hc := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: nil,
+			DialContext: (&net.Dialer{
+				Timeout: timeout,
+			}).DialContext,
+		},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		safeErr := errors.New(redact.SanitizeInline(redact.ScrubSecrets(err.Error(), authHeader)))
+		return AWSCredentials{}, exitcode.New(exitcode.Connection, "fetch AWS container credentials", safeErr)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxECSCredentialsResponseBytes+1))
+	if err != nil {
+		safeErr := errors.New(redact.SanitizeInline(redact.ScrubSecrets(err.Error(), authHeader)))
+		return AWSCredentials{}, exitcode.New(exitcode.Connection, "read AWS container credentials response", safeErr)
+	}
+	if len(body) > maxECSCredentialsResponseBytes {
+		return AWSCredentials{}, exitcode.New(exitcode.Connection, "AWS container credentials response exceeded 1 MiB limit", nil)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return AWSCredentials{}, exitcode.New(exitcode.Auth, fmt.Sprintf("AWS container credentials endpoint returned HTTP %d", resp.StatusCode), nil)
+	}
+
+	var payload struct {
+		AccessKeyID     string `json:"AccessKeyId"`
+		SecretAccessKey string `json:"SecretAccessKey"`
+		Token           string `json:"Token"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return AWSCredentials{}, exitcode.New(exitcode.BadRequest, "decode AWS container credentials response", nil)
+	}
+	accessKey := strings.TrimSpace(payload.AccessKeyID)
+	secretKey := strings.TrimSpace(payload.SecretAccessKey)
+	if accessKey == "" || secretKey == "" {
+		return AWSCredentials{}, exitcode.New(exitcode.BadRequest, "AWS container credentials response missing AccessKeyId or SecretAccessKey", nil)
+	}
+	return AWSCredentials{
+		AccessKeyID:     accessKey,
+		SecretAccessKey: secretKey,
+		SessionToken:    strings.TrimSpace(payload.Token),
+	}, nil
+}
+
+func resolveECSContainerCredentialsURL(env func(string) string) (string, error) {
+	if rel := strings.TrimSpace(env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")); rel != "" {
+		if hasControlByte(rel) || !strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "//") || strings.ContainsAny(rel, "\\@") {
+			return "", exitcode.New(exitcode.BadRequest, "invalid AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", nil)
+		}
+		return strings.TrimRight(ecsRelativeMetadataHost, "/") + rel, nil
+	}
+
+	full := strings.TrimSpace(env("AWS_CONTAINER_CREDENTIALS_FULL_URI"))
+	if full == "" {
+		return "", exitcode.New(exitcode.BadRequest, "missing AWS container credentials URI", nil)
+	}
+	if hasControlByte(full) {
+		return "", exitcode.New(exitcode.BadRequest, "invalid AWS_CONTAINER_CREDENTIALS_FULL_URI: control characters not allowed", nil)
+	}
+	u, err := url.Parse(full)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", exitcode.New(exitcode.BadRequest, "invalid AWS_CONTAINER_CREDENTIALS_FULL_URI", nil)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", exitcode.New(exitcode.BadRequest, "invalid AWS_CONTAINER_CREDENTIALS_FULL_URI scheme: expected http or https", nil)
+	}
+	if !isAllowedECSFullURIHost(u.Hostname()) {
+		return "", exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("AWS_CONTAINER_CREDENTIALS_FULL_URI host %q is not allowed (must be loopback, 169.254.170.2, or 169.254.170.23)", redact.SanitizeInline(u.Hostname())),
+			nil,
+		)
+	}
+	return u.String(), nil
+}
+
+func isAllowedECSFullURIHost(hostname string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() ||
+		ip.Equal(net.ParseIP("169.254.170.2")) ||
+		ip.Equal(net.ParseIP("169.254.170.23")) ||
+		ip.Equal(net.ParseIP("fd00:ec2::23"))
+}
+
+func resolveECSContainerAuthHeader(env func(string) string) (string, error) {
+	if tokenFile := strings.TrimSpace(env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")); tokenFile != "" {
+		f, err := os.Open(tokenFile)
+		if err != nil {
+			return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE %s", redact.SanitizeInline(tokenFile)), err)
+		}
+		defer func() { _ = f.Close() }()
+		data, err := io.ReadAll(io.LimitReader(f, maxECSTokenFileBytes+1))
+		if err != nil {
+			return "", exitcode.New(exitcode.BadRequest, fmt.Sprintf("read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE %s", redact.SanitizeInline(tokenFile)), err)
+		}
+		if len(data) > maxECSTokenFileBytes {
+			return "", exitcode.New(exitcode.BadRequest, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE exceeds 64 KiB limit", nil)
+		}
+		tok := strings.TrimRight(string(data), "\r\n")
+		if tok == "" || hasControlByte(tok) {
+			return "", exitcode.New(exitcode.BadRequest, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE is empty or contains control characters", nil)
+		}
+		return tok, nil
+	}
+	if tok := strings.TrimSpace(env("AWS_CONTAINER_AUTHORIZATION_TOKEN")); tok != "" {
+		if hasControlByte(tok) {
+			return "", exitcode.New(exitcode.BadRequest, "AWS_CONTAINER_AUTHORIZATION_TOKEN contains control characters", nil)
+		}
+		return tok, nil
+	}
+	return "", nil
 }
 
 func loadAWSSharedCredentials(path, profileName string) (AWSCredentials, bool, error) {
@@ -225,7 +404,7 @@ func signRequestSigV4(req *http.Request, body []byte, creds AWSCredentials, regi
 	}
 
 	canonicalReq := method + "\n" +
-		canonicalSigV4URI(req.URL) + "\n" +
+		canonicalSigV4URIForService(req.URL, service) + "\n" +
 		canonicalSigV4Query(rawQuery) + "\n" +
 		canonicalHeaders + "\n" +
 		signedHeaders + "\n" +
@@ -263,32 +442,60 @@ func canonicalSigV4Host(req *http.Request) string {
 			}
 		}
 	}
-	return host
+	return strings.ToLower(host)
 }
 
 func canonicalSigV4URI(u *url.URL) string {
+	return canonicalSigV4URIForService(u, "es")
+}
+
+func canonicalSigV4URIForService(u *url.URL, service string) string {
 	if u == nil {
 		return "/"
 	}
 	escaped := u.EscapedPath()
-	if escaped == "" {
+	if escaped == "" || escaped == "/" {
 		return "/"
 	}
-	segs := strings.Split(escaped, "/")
-	encoded := make([]string, len(segs))
-	for i, seg := range segs {
-		if seg == "" {
+	singleEncode := strings.EqualFold(strings.TrimSpace(service), "s3")
+	hasTrailingSlash := strings.HasSuffix(escaped, "/")
+	rawSegs := strings.Split(escaped, "/")
+	stack := make([]string, 0, len(rawSegs))
+	endedWithDot := false
+	for _, seg := range rawSegs {
+		switch seg {
+		case "":
 			continue
+		case ".":
+			endedWithDot = true
+		case "..":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			endedWithDot = true
+		default:
+			stack = append(stack, seg)
+			endedWithDot = false
 		}
-		unesc, err := url.PathUnescape(seg)
-		if err != nil {
-			unesc = seg
-		}
-		encoded[i] = rfc3986Encode(unesc)
 	}
-	res := strings.Join(encoded, "/")
-	if !strings.HasPrefix(res, "/") {
-		res = "/" + res
+	if len(stack) == 0 {
+		return "/"
+	}
+	encoded := make([]string, len(stack))
+	for i, seg := range stack {
+		if singleEncode {
+			unesc, err := url.PathUnescape(seg)
+			if err != nil {
+				unesc = seg
+			}
+			encoded[i] = rfc3986Encode(unesc)
+		} else {
+			encoded[i] = rfc3986Encode(seg)
+		}
+	}
+	res := "/" + strings.Join(encoded, "/")
+	if hasTrailingSlash || endedWithDot {
+		res += "/"
 	}
 	return res
 }
